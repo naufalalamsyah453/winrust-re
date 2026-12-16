@@ -32,7 +32,11 @@ pub(crate) const fn own_version() -> &'static str {
 
 /// `v0.5.4` -> [0, 5, 4]; compared lexicographically.
 pub(crate) fn ver(s: &str) -> Option<Vec<u64>> {
-    s.strip_prefix('v')?.split('.').map(|p| p.parse().ok()).collect()
+    let v: Vec<u64> = s.strip_prefix('v')?.split('.').map(|p| {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        p.parse().ok()
+    }).collect::<Option<_>>()?;
+    (v.len() == 3).then_some(v)
 }
 
 /// curl -f failed because the page does not exist: a repository with no release yet has no `latest` to download. That is not
@@ -139,6 +143,9 @@ mod tests {
         assert!(ver("v0.5.4") == ver("v0.5.4"));
         assert_eq!(ver("0.5.4"), None);
         assert_eq!(ver("v1.x"), None);
+        assert_eq!(ver("latest"), None);
+        assert_eq!(ver("v1.2"), None);
+        assert_eq!(ver("v1.2.3.4"), None);
     }
 
     #[test]

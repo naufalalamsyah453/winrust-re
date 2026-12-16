@@ -14,7 +14,7 @@ pub(crate) use swap::swap_all; // also the installer's update of the terminal, w
 
 /// The owner's ed25519 public key (`winrust-sign keygen`). The private half never enters the repository.
 const KEY: &str = include_str!("../../update-key.pub");
-pub(crate) const BASE: &str = "https://github.com/limeflash/winrust-re/releases";
+pub(crate) const BASE: &str = "https://github.com/naufalalamsyah453/winrust-re/releases";
 const TASK: &str = "WinRust-update";
 /// The "Installed apps" entry: WinRust can be removed from Windows Settings even when the downloaded exe is gone (#178).
 const ARP: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinRust";
@@ -255,7 +255,7 @@ fn check(work: &Path) -> Result<String, String> {
     {
         return Err(tf!("{}: релиз старше установленного, отказ", "{}: older than the installed release, refused", ja: "{}: インストール済みのリリースより古いため拒否しました", pt: "{}: mais antiga que a versão instalada, recusada", zh: "{}：比已安装的版本旧，已拒绝", m.version));
     }
-    if recorded.as_ref() == Some(&new_v) {
+    if recorded.as_ref() == Some(&new_v) && ver(own_version()).as_ref() == Some(&new_v) {
         return Ok(tf!("{}: всё актуально", "{}: up to date", ja: "{}: 最新です", pt: "{}: atualizado", zh: "{}：已是最新", m.version));
     }
     let (mut done, mut errs) = (vec![], vec![]);
@@ -266,7 +266,8 @@ fn check(work: &Path) -> Result<String, String> {
             continue; // not installed, or already this version
         }
         let tmp = work.join(name);
-        // GitHub turns spaces in asset names into dots
+        // Download from the signed numeric release, never the mutable latest alias.
+        // GitHub turns spaces in asset names into dots.
         let got = fetch(&format!("{BASE}/download/{}/{}", m.version, name.replace(' ', ".")), &tmp).and_then(|_| {
             let b = fs::read(&tmp).map_err(|e| e.to_string())?;
             if sha256_hex(&b) == *sha { Ok(()) } else { Err(tf!("{name}: хеш не совпадает с манифестом", "{name}: hash does not match the manifest", ja: "{name}: ハッシュがマニフェストと一致しません", pt: "{name}: o hash não corresponde ao manifesto", zh: "{name}：哈希与清单不匹配")) }
@@ -351,6 +352,12 @@ fn enable() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_channel_is_the_fork() {
+        assert_eq!(BASE, "https://github.com/naufalalamsyah453/winrust-re/releases");
+        assert_eq!(KEY.trim().len(), 64);
+    }
 
     #[test]
     fn every_released_file_has_a_place_to_be_updated_in() {

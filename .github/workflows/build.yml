@@ -1,10 +1,13 @@
-# Builds and tests pushes to main and pull requests. Only pushes to main retain the installer artifact.
+# Build/test main and PRs; publish signed fork releases only after a successful main push.
 name: build
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -24,7 +27,29 @@ jobs:
         run: cargo test
         working-directory: plugins/rust-search
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         with:
           name: WinRust
           path: target/release/plugin-launcher.exe
+  publish:
+    needs: build
+    if: github.repository == 'naufalalamsyah453/winrust-re' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: winrust-latest-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: WinRust
+          path: dist
+      - name: Sign and replace latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WINRUST_SIGNING_KEY: ${{ secrets.WINRUST_SIGNING_KEY }}
+        run: bash scripts/publish-latest.sh

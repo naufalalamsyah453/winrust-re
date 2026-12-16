@@ -6,9 +6,9 @@
   <img alt="Windows 10 and 11, x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-14b8a6?style=flat-square&logo=windows&logoColor=white&labelColor=0f172a">
   <img alt="Written in Rust, 2024 edition" src="https://img.shields.io/badge/Rust-2024%20edition-14b8a6?style=flat-square&logo=rust&logoColor=white&labelColor=0f172a">
   <img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-14b8a6?style=flat-square&labelColor=0f172a">
-  <a href="https://github.com/limeflash/winrust-re/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/limeflash/winrust-re?style=flat-square&label=release&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/releases"><img alt="Downloads of every release" src="https://img.shields.io/github/downloads/limeflash/winrust-re/total?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/limeflash/winrust-re?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-re/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/naufalalamsyah453/winrust-re?style=flat-square&label=release&color=14b8a6&labelColor=0f172a"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-re/releases"><img alt="Downloads of every release" src="https://img.shields.io/github/downloads/naufalalamsyah453/winrust-re/total?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-re/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/naufalalamsyah453/winrust-re?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   The taskbar, Start, File Explorer, Settings, Task Manager and Windows Search, redone as small native programs drawn on the GPU, plus a terminal of our own. No .NET, no WebView: every window opens in tens of milliseconds, all of them share one design in light or dark, and whatever the installer changes comes back with one button.
 </p>
 
-<h3 align="center"><a href="https://github.com/limeflash/winrust-re/releases/latest"><ins>Download WinRust RE</ins></a> &nbsp;·&nbsp; <a href="#install"><ins>Install</ins></a> &nbsp;·&nbsp; <a href="#features"><ins>Take the tour →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-re/releases/latest"><ins>Download WinRust RE</ins></a> &nbsp;·&nbsp; <a href="#install"><ins>Install</ins></a> &nbsp;·&nbsp; <a href="#features"><ins>Take the tour →</ins></a></h3>
 
 <p align="center">
   <picture>
@@ -35,7 +35,7 @@
 > [!WARNING]
 > WinRust RE turns off Windows Search, hides the taskbar and can take Explorer's place as the shell. The exe is not code-signed, so SmartScreen will warn you. A restore point is made before install if System Protection is on, and every change is undone on uninstall, but try it on a spare machine or a VM first.
 >
-> **Download only from [GitHub Releases](https://github.com/limeflash/winrust-re/releases).** WinRust RE has no website: `winrust.com` is not ours.
+> **Download only from [GitHub Releases](https://github.com/naufalalamsyah453/winrust-re/releases).** WinRust RE has no website: `winrust.com` is not ours.
 
 ## Features
 
@@ -240,13 +240,13 @@ Switch on the programs you want, with a live preview of each, in one of five lan
 
 ## Install
 
-1. Download `WinRust.exe` from the [latest release](https://github.com/limeflash/winrust-re/releases/latest) (Windows 10 or 11, x64), or [build it](#build).
+1. Download `WinRust.exe` from the [latest release](https://github.com/naufalalamsyah453/winrust-re/releases/latest) (Windows 10 or 11, x64), or [build it](#build).
 2. Run it as administrator. SmartScreen warns about an unsigned exe: **More info → Run anyway**.
 3. The window opens with the recommended programs switched on: the bar, search, Task Manager, Settings, the Terminal, WinRust Disk, the photo viewer and the video player, with Explorer left in place. Switch on rust-explorer to make it the shell, switch off what you don't want, and press **Install**. Components go in the right order; one that fails does not stop the others, and the last page lists each with its result.
 
 If UAC asks for another administrator's password, your own settings still go to the user who is signed in; if the installer cannot tell who that is, it stops before changing anything.
 
-**Updates.** A `WinRust-update` scheduled task checks for a new release at boot and once a day. A running program switches to the new version the next time it starts. To turn it off, run `plugin-launcher autoupdate off` (`on` brings it back; the choice is kept in `HKLM\...\Uninstall\WinRust\AutoUpdate` and survives a re-install); to update by hand, run a newer `WinRust.exe` and press **Update**. Log: `%ProgramData%\plugin-launcher\install.log`.
+**Updates.** This fork uses its own Ed25519 signing key and versioned releases. Install the fork's new installer once to migrate from the upstream update channel. The `latest` tag is a download alias; the signed manifest uses numeric versions. A `WinRust-update` scheduled task checks for a new release at boot and once a day. A running program switches to the new version the next time it starts. To turn it off, run `plugin-launcher autoupdate off` (`on` brings it back; the choice is kept in `HKLM\...\Uninstall\WinRust\AutoUpdate` and survives a re-install); to update by hand, run a newer `WinRust.exe` and press **Update**. Log: `%ProgramData%\plugin-launcher\install.log`.
 
 **Remove.** **Remove all** in the installer, or **Settings → Apps → Installed apps → WinRust → Uninstall**, brings back Windows Search, the taskbar, Explorer and the services. One component: `plugin-launcher uninstall <name>`. Left without a taskbar or a desktop? Ctrl+Alt+Del → Task Manager → Run new task → `explorer.exe`, then run the installer and press Remove all.
 
@@ -368,7 +368,7 @@ Adding a plugin: a crate in `plugins/`, a line in `payload.txt`, an install/unin
 
 ## Credits
 
-WinRust RE is a fork of [WinRust by Lemxy](https://github.com/Lemxy/WinRust). The installer's foundations, rust-search, the file copier and much of the system work come from that project and its [contributors](CONTRIBUTORS.md). Bugs and ideas for WinRust RE go to [our issues](https://github.com/limeflash/winrust-re/issues).
+WinRust RE is a fork of [WinRust by Lemxy](https://github.com/Lemxy/WinRust). The installer's foundations, rust-search, the file copier and much of the system work come from that project and its [contributors](CONTRIBUTORS.md). Bugs and ideas for WinRust RE go to [our issues](https://github.com/naufalalamsyah453/winrust-re/issues).
 
 ## License
 
