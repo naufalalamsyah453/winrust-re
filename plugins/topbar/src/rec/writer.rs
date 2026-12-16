@@ -149,7 +149,7 @@ mod tests {
         let path = Temp(std::env::temp_dir().join(format!("winrust-rec-test-{}-{hardware}.mp4", std::process::id())));
         {
             let device = hardware.then(|| device());
-            let mut writer = Writer::open(&path.0, 640, 360, 30, true, device.as_ref()).unwrap();
+            let mut writer = Writer::open(&path.0, 640, 360, 30, true, 0, device.as_ref()).unwrap();
             let mut frame = vec![0u8; 640 * 360 * 4];
             for n in 0..60usize {
                 for y in 0..180usize {
@@ -210,11 +210,11 @@ mod tests {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
             let path = std::env::temp_dir().join("winrust-rec-no-such-dir").join("x.mp4");
-            assert!(Writer::new(&path, 640, 360, 30, false, None).is_err());
+            assert!(Writer::new(&path, 640, 360, 30, false, 0, None).is_err());
             assert!(!path.exists());
             // an odd size is not accepted by the encoder; the writer must say so instead of writing garbage
             let odd = Temp(std::env::temp_dir().join(format!("winrust-rec-odd-{}.mp4", std::process::id())));
-            assert!(Writer::new(&odd.0, 641, 359, 30, false, None).is_err());
+            assert!(Writer::new(&odd.0, 641, 359, 30, false, 0, None).is_err());
             assert!(!odd.0.exists());
             MFShutdown().unwrap();
             CoUninitialize();
