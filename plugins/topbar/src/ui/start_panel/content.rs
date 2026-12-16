@@ -280,7 +280,7 @@ impl Content for StartPanel {
                 return Some(RECENT + n as i32);
             }
         }
-        Some(if self.home_scroll_max() > 0.0 { F_BOX } else { VEIL })
+        Some(VEIL)
     }
 
     fn click(&mut self, id: i32, b: Button, cx: &mut Cx) {
@@ -617,11 +617,12 @@ impl Content for StartPanel {
             return true;
         }
         if plain && (vk == VK_PRIOR || vk == VK_NEXT) {
-            if self.home_scroll_max() > 0.0 {
+            if self.pages() == 1 && self.home_scroll_max() > 0.0 {
                 let step = self.home_view().h.max(1.0);
                 self.home_scroll = (self.home_scroll + if vk == VK_PRIOR { -step } else { step }).clamp(0.0, self.home_scroll_max());
             } else {
                 self.page = if vk == VK_PRIOR { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
+                self.home_scroll = 0.0;
             }
             return true;
         }
@@ -703,10 +704,17 @@ impl Content for StartPanel {
             self.tabs_scroll = (self.tabs_scroll + if up { -120.0 } else { 120.0 }).clamp(0.0, (self.chips_w - room).max(0.0));
         } else if self.home_view().contains(x, y) {
             let max = self.home_scroll_max();
-            if max > 0.0 {
+            let g = self.lay.grid();
+            let grid_fits = g.y + g.h <= self.home_view().y + self.home_view().h;
+            // Preserve paging on a full-size grid. A narrow/short grid and compact mode scroll vertically;
+            // the gutter and the recommendations also scroll, even when the paged grid itself fits.
+            if self.pages() > 1 && grid_fits && g.contains(x, y + self.home_scroll) {
+                if self.wheel_gate.turn(super::anim::now_ms()) {
+                    self.page = if up { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
+                    self.home_scroll = 0.0;
+                }
+            } else if max > 0.0 {
                 self.home_scroll = (self.home_scroll + if up { -96.0 } else { 96.0 }).clamp(0.0, max);
-            } else if self.lay.grid().contains(x, y) && self.wheel_gate.turn(super::anim::now_ms()) {
-                self.page = if up { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
             }
         }
     }
