@@ -7,7 +7,7 @@ impl App for Tm {
     }
 
     fn min_size(&self) -> (f32, f32) {
-        (860.0, 560.0)
+        (800.0, 560.0)
     }
 
     fn caption_height(&self) -> f32 {

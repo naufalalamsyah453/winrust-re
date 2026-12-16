@@ -17,7 +17,7 @@ use crate::{
     Box4, Cmd, Drive, Extra, Fill, Hero, Hue, Line, Op, Row, Tile, Tone, WU_PAGE, is_seg, wupage,
     pair::{self, Fail, Left, Stage},
     app::{
-        Fid, ID_FIRST_SELECT, ID_ARR, ID_BACK, ID_DLG_KEEP, ID_DLG_REVERT, ID_DLG_SCRIM, ID_GACT, ID_HERO, ID_HIT, ID_IDENTIFY, ID_MENU_TAB, ID_NAV, ID_PAIR_DLG, ID_PAIR_PIN, ID_PAIR_PRI, ID_PAIR_SCRIM, ID_PAIR_SEC, ID_PROFILE, ID_SCROLL, ID_SEARCH, ID_WALL, ID_AQ, ID_RD_NO, ID_RD_OK, ID_RD_SCRIM, P_ACT, P_BODY, P_CTL, P_FIELD, P_MUTE, P_SEG, Settings, row_id,
+        Fid, ID_FIRST_SELECT, ID_ARR, ID_BACK, ID_DLG_KEEP, ID_DLG_REVERT, ID_DLG_SCRIM, ID_GACT, ID_HERO, ID_HIT, ID_IDENTIFY, ID_MENU_TAB, ID_NAV, ID_PAIR_DLG, ID_PAIR_PIN, ID_PAIR_PRI, ID_PAIR_SCRIM, ID_PAIR_SEC, ID_PROFILE, ID_SCROLL, ID_SIDE_SCROLL, ID_SEARCH, ID_WALL, ID_AQ, ID_RD_NO, ID_RD_OK, ID_RD_SCRIM, P_ACT, P_BODY, P_CTL, P_FIELD, P_MUTE, P_SEG, Settings, row_id,
         style_search,
     },
     look::{self, AMBER, CARD, GREEN, RED, SIDE, T1, T2, T3, T4, WIN, acc, acc_at, ink},
@@ -37,6 +37,8 @@ pub(crate) use parts::battery_words;
 pub(crate) use wu::{ID_WU, ID_WUCHIP};
 
 const SIDE_W: f32 = 236.0;
+fn side_width(w: f32) -> f32 { if w < 900.0 { 176.0 } else { SIDE_W } }
+fn page_pad(w: f32) -> f32 { if w < 900.0 { 16.0 } else { 32.0 } }
 const HEAD_H: f32 = 56.0;
 const VIEW_W: f32 = 640.0;
 const GAP: f32 = 22.0;
@@ -251,7 +253,7 @@ impl Settings {
     fn layout(&self) -> Lay {
         let mut y = 4.0; // the scroll area's padding
         let mut groups = Vec::new();
-        let vw = VIEW_W.min((self.win.0 - SIDE_W - 64.0 - BAR_W).max(0.0)); // the column, as `paint_content` places it beside a scrollbar
+        let vw = VIEW_W.min((self.win.0 - side_width(self.win.0) - 2.0 * page_pad(self.win.0) - BAR_W).max(1.0)); // the column, as `paint_content` places it beside a scrollbar
         for (gi, g) in self.pg.groups.iter().enumerate() {
             let head = !g.title.is_empty() || g.act.is_some();
             let top = y;
@@ -321,7 +323,8 @@ impl Settings {
             self.pick = None;
         }
         c.fill(Rect::new(0.0, 0.0, w, h), 0.0, WIN);
-        self.paint_content(c, f, Rect::new(SIDE_W, HEAD_H, w - SIDE_W, h - HEAD_H));
+        let side = side_width(w);
+        self.paint_content(c, f, Rect::new(side, HEAD_H, w - side, (h - HEAD_H).max(1.0)));
         self.paint_header(c, f, w);
         self.paint_sidebar(c, f, h);
         if self.confirm.is_some() {
@@ -342,17 +345,18 @@ impl Settings {
     }
 
     fn paint_sidebar(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, h: f32) {
-        c.fill(Rect::new(0.0, 0.0, SIDE_W, h), 0.0, SIDE);
-        c.fill(Rect::new(SIDE_W - 1.0, 0.0, 1.0, h), 0.0, ink(0.06));
-        // the search box
-        let s = Rect::new(10.0, 14.0, 215.0, 34.0);
+        let side = side_width(self.win.0);
+        c.fill(Rect::new(0.0, 0.0, side, h), 0.0, SIDE);
+        c.fill(Rect::new(side - 1.0, 0.0, 1.0, h), 0.0, ink(0.06));
+        // the search box and profile stay fixed above the independently scrollable pages
+        let s = Rect::new(10.0, 14.0, side - 21.0, 34.0);
         let ring = f.tween(ID_SEARCH, 8, f32::from(!self.q.text.trim().is_empty()), 160, EASE);
         field_with(c, f, ID_SEARCH, s, &mut self.q, t!("Поиск", "Search"), &style_search());
         if ring > 0.0 {
             c.ring(s, 9.0, 1.0, acc_at(0.6 * ring));
         }
         // the profile
-        let p = Rect::new(10.0, 60.0, 215.0, 52.0);
+        let p = Rect::new(10.0, 60.0, side - 21.0, 52.0);
         let hot = f.focusable(ID_PROFILE, p);
         f.hand();
         c.fill(p, 10.0, ink(0.05 * hot.hover));
@@ -367,9 +371,14 @@ impl Settings {
         // the pages
         let searching = !self.q.text.trim().is_empty();
         let wu_count = self.wu_badge;
+        let vp = Rect::new(0.0, 118.0, side, (h - 118.0).max(1.0));
+        let content_h = 4.0 + 36.0 * PAGES as f32 + 30.0 + 4.0;
+        let mut sc = std::mem::take(&mut self.side_scroll);
+        scroll::scroll(c, f, ID_SIDE_SCROLL, vp, &mut sc, content_h, |c, f, view| {
+        let item_w = side - 21.0 - if content_h > vp.h { 8.0 } else { 0.0 };
         for i in 0..PAGES {
-            let y = 122.0 + 36.0 * i as f32 + 10.0 * [5, 11, 13].iter().filter(|&&g| i >= g).count() as f32;
-            let r = Rect::new(10.0, y, 215.0, 34.0);
+            let y = view.at(4.0 + 36.0 * i as f32 + 10.0 * [5, 11, 13].iter().filter(|&&g| i >= g).count() as f32);
+            let r = Rect::new(10.0, y, item_w, 34.0);
             let cur = !searching && i == self.page;
             let hot = f.focusable(ID_NAV + i as Id, r);
             f.hand();
@@ -391,11 +400,14 @@ impl Settings {
                 c.ring(r.inset(-3.0), 11.0, 2.0, winrust_ui::widgets::look::focus_ring().fade(0.9));
             }
         }
+        });
+        self.side_scroll = sc;
     }
 
     fn paint_header(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, w: f32) {
+        let side = side_width(w);
         // the back button
-        let b = Rect::new(SIDE_W + 22.0, 14.0, 28.0, 28.0);
+        let b = Rect::new(side + 22.0, 14.0, 28.0, 28.0);
         let can = !self.hist.is_empty();
         let hot = f.focusable(ID_BACK, b);
         if can {
@@ -408,7 +420,7 @@ impl Settings {
             c.ring(b.inset(-3.0), 11.0, 2.0, winrust_ui::widgets::look::focus_ring().fade(0.9));
         }
         let title = if self.q.text.trim().is_empty() { crate::page_title(self.page) } else { t!("Поиск", "Search").into() };
-        c.text(&title, Rect::new(SIDE_W + 62.0, 0.0, (w - SIDE_W - 62.0 - 120.0).max(0.0), HEAD_H), Font::new(18.0, 600).tracking(-0.01), T1, Align::Start);
+        c.text_fit(&title, Rect::new(side + 62.0, 0.0, (w - side - 62.0 - 120.0).max(0.0), HEAD_H), Font::new(18.0, 600).tracking(-0.01), T1, Align::Start);
         // the window's buttons, as `winBtns` of every mockup
         let x0 = w - 12.0 - 94.0;
         for (i, (id, d)) in [(WIN_MIN, "M6 12h12"), (WIN_MAX, if f.maximized() { "M8.5 8.5h9v9h-9zM6 15V6h9" } else { "M6.5 6.5h11v11h-11z" }), (WIN_CLOSE, "M7 7l10 10M17 7L7 17")].into_iter().enumerate() {
@@ -446,9 +458,10 @@ impl Settings {
             sc.scroll_to((y + h / 2.0 - vp.h / 2.0).max(0.0), now);
         }
         let scrollable = lay.h > vp.h;
-        let avail = vp.w - 64.0 - if scrollable { BAR_W } else { 0.0 };
+        let pad = page_pad(self.win.0);
+        let avail = (vp.w - 2.0 * pad - if scrollable { BAR_W } else { 0.0 }).max(1.0);
         let vw = VIEW_W.min(avail);
-        let x = vp.x + 32.0 + ((avail - vw) / 2.0).max(0.0);
+        let x = vp.x + pad + ((avail - vw) / 2.0).max(0.0);
         scroll::scroll(c, f, ID_SCROLL, vp, &mut sc, lay.h, |c, f, view| {
             if searching {
                 self.paint_hits(c, f, view, x, vw, &lay);
@@ -1192,5 +1205,18 @@ impl Settings {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod responsive_layout_tests {
+    use super::*;
+    #[test]
+    fn narrow_settings_keeps_more_room_for_the_page() {
+        assert_eq!(side_width(720.0), 176.0);
+        assert_eq!(page_pad(720.0), 16.0);
+        assert!(720.0 - side_width(720.0) - 2.0 * page_pad(720.0) - BAR_W > 480.0);
+        assert_eq!(side_width(1000.0), SIDE_W);
+        assert_eq!(page_pad(1000.0), 32.0);
     }
 }

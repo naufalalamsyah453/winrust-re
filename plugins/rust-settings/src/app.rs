@@ -46,6 +46,7 @@ pub const ID_SEARCH: Id = 200; // and 201, its clear button
 pub const ID_AQ: Id = 202; // the Apps page's own search box, and 203, its clear button
 pub const ID_NAV: Id = 10; // + the page
 pub const ID_SCROLL: Id = 40; // and 41, its bar
+pub const ID_SIDE_SCROLL: Id = 42; // and 43, independent sidebar scrollbar
 pub const ID_RD_NO: Id = 33; // the "Restart now?" dialog's buttons, and 35, its scrim
 pub const ID_RD_OK: Id = 34;
 pub const ID_RD_SCRIM: Id = 35;
@@ -159,6 +160,7 @@ pub struct Settings {
     pub found: Vec<search::Found>,
     index: Option<Vec<Page>>,
     pub scroll: Scroll,
+    pub side_scroll: Scroll,
     /// The line the search sent us to: flashes, and is scrolled to once the page is laid out.
     pub flash: Option<(String, u64)>,
     pub reveal: Option<String>,
@@ -247,6 +249,7 @@ impl Settings {
             found: Vec::new(),
             index: None,
             scroll: Scroll::default(),
+            side_scroll: Scroll::default(),
             flash: None,
             reveal: None,
             open: None,

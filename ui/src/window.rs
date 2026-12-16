@@ -173,15 +173,39 @@ fn half_tile(client: RECT, work: RECT) -> bool {
             || (near(client.left, mid) && near(client.right, work.right)))
 }
 
-fn tiled(hwnd: HWND) -> bool {
+fn monitor_work(hwnd: HWND) -> Option<RECT> {
     let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
     mi.cbSize = size_of::<MONITORINFO>() as u32;
-    if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) } == 0 {
-        return false;
-    }
+    (unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0).then_some(mi.rcWork)
+}
+
+fn tiled(hwnd: HWND) -> bool {
+    let Some(work) = monitor_work(hwnd) else { return false };
     let (x, y) = client_origin(hwnd);
     let (w, h) = client_px(hwnd);
-    half_tile(RECT { left: x, top: y, right: x + w, bottom: y + h }, mi.rcWork)
+    half_tile(RECT { left: x, top: y, right: x + w, bottom: y + h }, work)
+}
+
+/// Minimum physical client size must never forbid the smaller of a monitor's two half-screen tiles.
+/// Fixed-size tools keep their declared size; only resizable app windows use this limit.
+fn responsive_min_px(min: (f32, f32), dpi_scale: f32, work: Option<RECT>) -> (i32, i32) {
+    let mut w = (min.0 * dpi_scale).round().max(1.0) as i32;
+    let mut h = (min.1 * dpi_scale).round().max(1.0) as i32;
+    if let Some(r) = work {
+        w = w.min(((r.right - r.left) / 2).max(1));
+        h = h.min((r.bottom - r.top).max(1));
+    }
+    (w, h)
+}
+
+/// Keep the user's DPI whenever the responsive layout fits. For unusually small tiles,
+/// fit the app's minimum logical viewport as a fallback rather than clipping controls.
+/// Discrete steps avoid recreating Direct2D caches for every pixel while resizing.
+fn responsive_scale(dpi_scale: f32, client: (i32, i32), min: (f32, f32)) -> f32 {
+    let fit = dpi_scale.min(client.0 as f32 / min.0.max(1.0)).min(client.1 as f32 / min.1.max(1.0));
+    if fit >= dpi_scale { return dpi_scale; }
+    let step = (fit * 16.0).floor() / 16.0;
+    if step > 0.0 { step } else { fit.max(f32::MIN_POSITIVE) }
 }
 
 fn set_dwm(hwnd: HWND, attr: i32, v: u32) {
@@ -210,7 +234,19 @@ impl Host {
         if w <= 0 || h <= 0 {
             return;
         }
-        let s = self.core.scale;
+        let native_scale = self.dpi.max(1) as f32 / 96.0;
+        let s = if self.core.app.fixed_size().is_some() {
+            native_scale
+        } else {
+            responsive_scale(native_scale, (w, h), self.core.app.min_size())
+        };
+        if self.core.scale != s {
+            let ratio = self.core.scale / s;
+            self.core.pointer = self.core.pointer.map(|(x, y)| (x * ratio, y * ratio));
+            self.core.scale = s;
+            self.gfx.set_scale(s);
+            self.shadow_key = (0, 0, 0, 0, 0);
+        }
         self.core.size = (w as f32 / s, h as f32 / s);
         // full screen is drawn as a maximized window is: square, no ring, no shadow
         self.core.maximized = is_zoomed(self.hwnd) || self.stand == Stand::Full;
@@ -431,7 +467,7 @@ impl Host {
             ((mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom), (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom))
         };
         let fr = if self.composed { frame_px(self.dpi) } else { 0 };
-        let rect = stand_rect(want, monitor, work, self.core.scale, fr)?;
+        let rect = stand_rect(want, monitor, work, self.dpi as f32 / 96.0, fr)?;
         if self.stand == Stand::Normal {
             let mut wp = current_placement(self.hwnd);
             // what a restore must do: a window that was maximized comes back maximized, one that was minimized comes back shown
@@ -740,14 +776,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_GETMINMAXINFO => {
             if let Some((mw, mh, fr, composed, full, fixed)) = with(hwnd, |h| {
                 let fixed = h.core.app.fixed_size();
-                let (mw, mh) = fixed.unwrap_or_else(|| h.core.app.min_size());
-                (mw * h.core.scale, mh * h.core.scale, frame_px(h.dpi), h.composed, (h.stand == Stand::Full).then_some(h.full_size), fixed.is_some())
+                let dpi_scale = h.dpi.max(1) as f32 / 96.0;
+                let (mw, mh) = if let Some((w, h)) = fixed {
+                    ((w * dpi_scale).round() as i32, (h * dpi_scale).round() as i32)
+                } else {
+                    responsive_min_px(h.core.app.min_size(), dpi_scale, monitor_work(hwnd))
+                };
+                (mw, mh, frame_px(h.dpi), h.composed, (h.stand == Stand::Full).then_some(h.full_size), fixed.is_some())
             }) {
                 // SAFETY: lParam points to this message's MINMAXINFO.
                 unsafe {
                     let mm = lp as *mut MINMAXINFO;
                     let side = if composed { 2 * fr } else { 0 };
-                    (*mm).ptMinTrackSize = POINT { x: mw.round() as i32 + side, y: mh.round() as i32 + if composed { fr } else { 0 } };
+                    (*mm).ptMinTrackSize = POINT { x: mw + side, y: mh + if composed { fr } else { 0 } };
                     if let Some((w, h)) = full {
                         // Windows would not let the window be larger than the primary monitor
                         (*mm).ptMaxTrackSize = POINT { x: w, y: h };
@@ -1507,5 +1548,34 @@ mod half_tile_tests {
         assert!(half_tile(RECT { left: -961, top: 40, right: 0, bottom: 1040 }, work));
         assert!(!half_tile(RECT { left: -1913, top: 40, right: -900, bottom: 1032 }, work));
         assert!(!half_tile(RECT { left: -1921, top: 60, right: -961, bottom: 1040 }, work));
+    }
+}
+
+#[cfg(test)]
+mod responsive_tile_tests {
+    use super::*;
+
+    #[test]
+    fn half_screen_is_available_at_each_dpi() {
+        for (width, height) in [(1366, 720), (1920, 1032), (2560, 1392), (3840, 2112)] {
+            let work = RECT { left: -width, top: 0, right: 0, bottom: height };
+            for dpi in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+                for min in [(720.0, 460.0), (800.0, 560.0), (560.0, 380.0), (380.0, 300.0)] {
+                    let (mw, mh) = responsive_min_px(min, dpi, Some(work));
+                    assert!(mw <= width / 2 && mh <= height);
+                    let s = responsive_scale(dpi, (width / 2, height), min);
+                    assert!(s > 0.0 && s <= dpi);
+                    assert!(width as f32 / 2.0 / s + 0.01 >= min.0);
+                    assert!(height as f32 / s + 0.01 >= min.1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_ample_window_retains_the_requested_dpi() {
+        assert_eq!(responsive_scale(1.5, (1200, 1000), (720.0, 460.0)), 1.5);
+        assert_eq!(responsive_min_px((380.0, 300.0), 1.5, None), (570, 450));
+        assert_eq!(responsive_scale(2.0, (1920, 1080), (720.0, 460.0)), 2.0);
     }
 }

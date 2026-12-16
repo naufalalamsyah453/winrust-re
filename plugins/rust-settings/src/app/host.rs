@@ -9,7 +9,7 @@ impl App for Settings {
     }
 
     fn min_size(&self) -> (f32, f32) {
-        (720.0, 696.0) // the sidebar of fifteen pages ends at 690: every page stays in reach
+        (720.0, 460.0) // the sidebar has its own scrollbar on short windows
     }
 
     fn caption_height(&self) -> f32 {
@@ -51,6 +51,9 @@ impl App for Settings {
             i if i == scroll::bar_id(ID_SCROLL) => {
                 scroll::bar_down(&mut self.scroll, y, now);
             }
+            i if i == scroll::bar_id(ID_SIDE_SCROLL) => {
+                scroll::bar_down(&mut self.side_scroll, y, now);
+            }
             i if (ID_ARR..ID_ARR + 8).contains(&i) => {
                 let idx = (i - ID_ARR) as usize;
                 if let (Some(bx), Some(m)) = (self.arr_box, self.mons.get(idx)) {
@@ -74,6 +77,7 @@ impl App for Settings {
             ID_SEARCH => self.q.mouse_drag(x, now),
             ID_AQ => self.aq.mouse_drag(x, now),
             i if i == scroll::bar_id(ID_SCROLL) => scroll::bar_drag(&mut self.scroll, y, now),
+            i if i == scroll::bar_id(ID_SIDE_SCROLL) => scroll::bar_drag(&mut self.side_scroll, y, now),
             i if (ID_ARR..ID_ARR + 8).contains(&i) => {
                 if let Some(bx) = self.arr_box {
                     let (px, py) = crate::arr_map(&self.mons, bx).desk(x as i32, y as i32);
@@ -103,6 +107,7 @@ impl App for Settings {
             ID_SEARCH => self.q.mouse_up(),
             ID_AQ => self.aq.mouse_up(),
             i if i == scroll::bar_id(ID_SCROLL) => scroll::bar_up(&mut self.scroll),
+            i if i == scroll::bar_id(ID_SIDE_SCROLL) => scroll::bar_up(&mut self.side_scroll),
             _ => {}
         }
         self.hold = None;
@@ -231,7 +236,11 @@ impl App for Settings {
         if self.pair_shown() {
             return;
         }
-        scroll::wheel(&mut self.scroll, cx.pointer, dy, 48.0, anim::now_ms());
+        let now = anim::now_ms();
+        if !scroll::wheel(&mut self.side_scroll, cx.pointer, dy, 36.0, now) {
+            scroll::wheel(&mut self.scroll, cx.pointer, dy, 48.0, now);
+        }
+        cx.invalidate();
     }
 
     fn command(&mut self, tag: u32, choice: usize, cx: &mut Cx) {

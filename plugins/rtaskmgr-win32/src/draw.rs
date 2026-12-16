@@ -34,6 +34,7 @@ pub use userpage::*;
 
 pub const HEAD_H: f32 = 64.0;
 pub const SIDE_W: f32 = 228.0;
+fn side_width(w: f32) -> f32 { if w < 1000.0 { 64.0 } else { SIDE_W } }
 const F13: Font = Font::new(13.0, 400);
 const F13M: Font = Font::new(13.0, 500);
 const F12: Font = Font::new(12.0, 400);
@@ -209,10 +210,11 @@ impl Tm {
         self.size = (w, h);
         self.apply_theme();
         c.fill(Rect::new(0.0, 0.0, w, h), 0.0, WIN);
+        let side = side_width(w);
         self.sidebar(c, f, h);
-        let mw = w - SIDE_W;
-        self.head(c, f, SIDE_W, mw);
-        let body = Rect::new(SIDE_W, HEAD_H, mw, h - HEAD_H);
+        let mw = w - side;
+        self.head(c, f, side, mw);
+        let body = Rect::new(side, HEAD_H, mw, h - HEAD_H);
         match self.page {
             Page::Processes => self.page_processes(c, f, body),
             Page::Performance => self.page_perf(c, f, body),
@@ -244,20 +246,24 @@ impl Tm {
     }
 
     fn sidebar(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, h: f32) {
-        c.fill(Rect::new(0.0, 0.0, SIDE_W, h), 0.0, SIDE);
-        c.fill(Rect::new(SIDE_W - 1.0, 0.0, 1.0, h), 0.0, ink(0.05));
+        let side = side_width(self.size.0);
+        let compact = side < SIDE_W;
+        c.fill(Rect::new(0.0, 0.0, side, h), 0.0, SIDE);
+        c.fill(Rect::new(side - 1.0, 0.0, 1.0, h), 0.0, ink(0.05));
         // the title: 22 px mark and "Task Manager"
-        let mark = Rect::new(20.0, 23.0, 22.0, 22.0);
+        let mark = Rect::new(if compact { (side - 22.0) / 2.0 } else { 20.0 }, 23.0, 22.0, 22.0);
         tile(c, mark, T_WIN);
         c.icon(NAV_PERF, (mark.cx(), mark.cy()), 14.0, 2.4, Rgba::pure_white(1.0), 0.0);
-        c.text(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器"), Rect::new(52.0, 16.0, 150.0, 36.0), Font::new(14.0, 600), T1, Align::Start);
+        if !compact {
+            c.text(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器"), Rect::new(52.0, 16.0, 150.0, 36.0), Font::new(14.0, 600), T1, Align::Start);
+        }
         let icons = [NAV_PROC, NAV_PERF, NAV_HIST, NAV_START, NAV_USERS, NAV_DET, NAV_SVC, NAV_BOOST, NAV_SLOW, NAV_RULES, NAV_SET];
         for (i, &p) in NAV_PAGES.iter().enumerate() {
             let y = if i < 7 { 66.0 + i as f32 * 38.0 } else { 355.0 + (i - 7) as f32 * 38.0 };
             if i == 7 {
-                c.fill(Rect::new(24.0, 342.0, SIDE_W - 49.0, 1.0), 0.0, ink(0.06));
+                c.fill(Rect::new(if compact { 12.0 } else { 24.0 }, 342.0, side - if compact { 24.0 } else { 49.0 }, 1.0), 0.0, ink(0.06));
             }
-            let r = Rect::new(12.0, y, SIDE_W - 25.0, 36.0);
+            let r = Rect::new(if compact { 8.0 } else { 12.0 }, y, side - if compact { 16.0 } else { 25.0 }, 36.0);
             let cur = p == self.page;
             let hot = f.focusable(ID_NAV + i as Id, r);
             f.hand();
@@ -265,10 +271,14 @@ impl Tm {
             c.fill(r, 10.0, ink(0.05 * hot.hover * (1.0 - on)));
             c.fill(r, 10.0, accent().alpha(0.16 * on));
             let col = T2.mix(T1, on.max(0.0));
-            c.icon(icons[i], (r.x + 12.0 + 8.5, r.cy()), 17.0, 1.8, col, 0.0);
-            c.text(nav_label(p), Rect::new(r.x + 41.0, r.y, 130.0, r.h), F13M, col, Align::Start);
+            c.icon(icons[i], (if compact { r.cx() } else { r.x + 12.0 + 8.5 }, r.cy()), 17.0, 1.8, col, 0.0);
+            if compact {
+                f.tip(nav_label(p));
+            } else {
+                c.text(nav_label(p), Rect::new(r.x + 41.0, r.y, 130.0, r.h), F13M, col, Align::Start);
+            }
             let n = self.nav_count(p);
-            if !n.is_empty() {
+            if !compact && !n.is_empty() {
                 c.text(&n, Rect::new(r.x, r.y, r.w - 12.0, r.h), F12.tabular(), T3, Align::End);
             }
             if hot.focus {
@@ -276,7 +286,9 @@ impl Tm {
             }
         }
         // the card at the bottom: two meters and the counts
-        let card = Rect::new(12.0, h - 16.0 - 139.0, SIDE_W - 25.0, 139.0);
+        // Never put the summary card over the last navigation items.
+        if compact || h < 680.0 { return; }
+        let card = Rect::new(12.0, h - 16.0 - 139.0, side - 25.0, 139.0);
         c.fill(card, 12.0, ink(0.04));
         let (cpu, mem) = (self.d.cpu_total, self.d.mem_pct);
         for (k, (label, v)) in [(t!("ЦП", "CPU", ja: "CPU", pt: "CPU", zh: "CPU"), cpu), (t!("Память", "Memory", ja: "メモリ", pt: "Memória", zh: "内存"), mem)].into_iter().enumerate() {
@@ -304,7 +316,6 @@ impl Tm {
         let title = nav_label(self.page);
         let tfont = Font::new(20.0, 600).tracking(-0.01);
         let tw = c.measure(title, tfont).ceil();
-        c.text(title, Rect::new(x0 + 24.0, 0.0, tw + 4.0, HEAD_H), tfont, T1, Align::Start);
         // the window's buttons: 26 round, 8 apart, 12 from the edge
         let right = x0 + mw - 12.0;
         let bx = right - 94.0;
@@ -370,10 +381,13 @@ impl Tm {
             }
         }
         self.head_rects = rects;
-        // the search box
+        // Title and search share the remaining space, after the action and window buttons.
+        let room = (rx - x0 - 32.0).max(0.0);
+        let title_w = if self.page_has_search() { tw.min((room - 120.0).max(0.0)) } else { tw.min(room) };
+        c.text_fit(title, Rect::new(x0 + 24.0, 0.0, title_w + 4.0, HEAD_H), tfont, T1, Align::Start);
         if self.page_has_search() {
-            let sx = x0 + 24.0 + tw + 16.0;
-            let sw = 280.0f32.min((rx - sx - 8.0).max(160.0));
+            let sx = x0 + 24.0 + title_w + 16.0;
+            let sw = 280.0f32.min((rx - sx - 8.0).max(1.0));
             let r = Rect::new(sx, 15.0, sw, 34.0);
             let ph = match self.page {
                 Page::Services => t!("Поиск служб", "Search services", ja: "サービスを検索", pt: "Pesquisar serviços", zh: "搜索服务"),
@@ -459,4 +473,15 @@ pub fn fmt_mem_mb(b: u64) -> String {
 /// A user's memory: gigabytes from one up, megabytes below.
 pub fn fmt_mem_gb(b: u64) -> String {
     if b >= 1_073_741_824 { format!("{:.1} GB", b as f64 / 1_073_741_824.0) } else { format!("{} MB", (b as f64 / 1_048_576.0).round()) }
+}
+
+#[cfg(test)]
+mod responsive_sidebar_tests {
+    use super::*;
+    #[test]
+    fn a_half_screen_keeps_navigation_without_wasting_the_body() {
+        assert_eq!(side_width(800.0), 64.0);
+        assert!(800.0 - side_width(800.0) >= 720.0);
+        assert_eq!(side_width(1280.0), SIDE_W);
+    }
 }
