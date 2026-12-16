@@ -1,0 +1,25 @@
+name: Publish tested installer
+on:
+  push:
+    branches: [release/latest]
+    paths:
+      - '.github/workflows/publish-latest.yml'
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish already tested Windows installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GH_REPO/actions/runs/49914404038 --jq .head_sha)" = '1414db0d3843c071ae6649f6c40ff00f6b28c3bc'
+          test "$(gh api repos/$GH_REPO/actions/runs/49914404038 --jq .conclusion)" = success
+          gh run download 49914404038 --name WinRust --dir dist
+          test -s dist/plugin-launcher.exe
+          gh release create latest dist/plugin-launcher.exe --target '1414db0d3843c071ae6649f6c40ff00f6b28c3bc' --title 'WinRust Latest' --latest --notes 'Latest tested Windows installer. Includes DPI-aware tiling, responsive Start menu with vertical scrollbars, fixes to context-menu dismissal, app-only Start registration, and Show in folder routing to Rust Explorer. Built and tested in Actions run 49914404038.'
