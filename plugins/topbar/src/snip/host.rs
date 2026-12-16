@@ -356,7 +356,10 @@ impl Host {
             p.busy = true;
             p.raising = Some(w);
             if IsIconic(win) != 0 {
-                ShowWindow(win, SW_RESTORE);
+                let mut placement: WINDOWPLACEMENT = zeroed();
+                placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+                let flags = if GetWindowPlacement(win, &mut placement) != 0 { placement.flags } else { 0 };
+                ShowWindowAsync(win, crate::restore_cmd(flags));
             }
             super::force_fg(win);
             SetTimer(self.ctl, T_RAISED, 320, None); // the restore animation

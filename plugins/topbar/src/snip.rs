@@ -480,7 +480,7 @@ unsafe extern "system" fn pick_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             0
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if msg == WM_KEYDOWN || wp == 0x43 => {
             with(|h| h.on_key(wp as u32));
             0
         }

@@ -1642,8 +1642,9 @@ impl Content for SettingsPanel {
     }
 
     fn nav(&self, from: Option<i32>, dir: Dir) -> Option<i32> {
-        let order: Vec<i32> = self.items.iter().filter(|it| it.id != 0).map(|it| it.id).collect();
+        let order: Vec<i32> = self.items.iter().filter(|it| it.id != 0 && it.r.y + it.r.h > self.scroll && it.r.y < self.scroll + self.size.1).map(|it| it.id).collect();
         let n = order.len();
+        if n == 0 { return None; }
         let at = from.and_then(|f| order.iter().position(|&o| o == f));
         let i = match (at, dir) {
             (_, Dir::First) | (None, Dir::Down | Dir::Right) => 0,

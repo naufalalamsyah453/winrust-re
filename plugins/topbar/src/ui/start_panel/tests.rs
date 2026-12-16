@@ -1303,3 +1303,15 @@ fn a_game_goes_into_a_tab_and_a_folder_by_its_address() {
     choose_in_sub(&mut p, G_NEW_FOLDER);
     assert!(p.tabs.all.iter().any(|it| matches!(it, tabs::Item::Folder(f) if f.apps == ["steam://rungameid/990003"])));
 }
+
+#[test]
+fn fullscreen_pinned_home_is_flat_and_all_apps_remain_available() {
+    let mut p = panel();
+    p.pinned_home = true;
+    p.fill();
+    assert!(p.cells.iter().all(|c| matches!(c, Cell::App(_))));
+    assert_eq!(p.cells.len(), p.base.len().min(12));
+    p.pinned_home = false;
+    p.fill();
+    assert!(!p.cells.is_empty());
+}

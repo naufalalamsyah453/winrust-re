@@ -133,13 +133,11 @@ fn listen(tx: &Sender<Ask>, rx: &Receiver<Ask>, run: u64, hwnd: isize, msg: u32)
             media = true;
         }
         track = heard.as_ref().and_then(|h| read(&h.s, track.filter(|_| !media)));
-        // Quick settings' player shows the same
-        *crate::quick::MEDIA.lock().unwrap() = track.as_ref().map(|t| crate::quick::Media { title: t.title.clone(), artist: t.artist.clone(), playing: t.playing });
         {
             let mut now = NOW.lock().unwrap();
-            if RUN.load(Relaxed) != run {
-                break;
-            }
+            if RUN.load(Relaxed) != run { break; }
+            // Publish only from the current listener, never from one that was stopped.
+            *crate::quick::MEDIA.lock().unwrap() = track.as_ref().map(|t| crate::quick::Media { title: t.title.clone(), artist: t.artist.clone(), playing: t.playing });
             now.clone_from(&track);
         }
         // SAFETY: a message to a window of ours; one that is gone gets nothing.
