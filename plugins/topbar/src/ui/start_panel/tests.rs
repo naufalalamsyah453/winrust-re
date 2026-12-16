@@ -60,7 +60,7 @@ fn compact_start_fits_above_the_bar_and_uses_two_recommendation_columns() {
     p.compact = true;
     p.fit((1440.0, 900.0));
     assert_eq!(p.screen, (720.0, 760.0));
-    assert_eq!(p.place().along, Along::Center);
+    assert_eq!(Content::place(&p).along, Along::Center);
     assert_eq!(p.lay.cols, 6);
     assert!(!p.lay.desks);
     assert!(p.lay.shelf);
