@@ -15,6 +15,8 @@ pub struct App {
 }
 
 static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new());
+// Disk-search results are transient, never registered in the Start grid.
+static LOOSE_EXES: Mutex<(String, Vec<(String, Vec<u16>)>)> = Mutex::new((String::new(), Vec::new()));
 static RANKS: Mutex<Option<HashMap<Vec<u16>, u8>>> = Mutex::new(None); // by path: where the app stands in the launcher's "All apps"
 static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // paths of .lnk / .exe files, in the order they were added
 static JUST: Mutex<(String, u64)> = Mutex::new((String::new(), 0)); // the app pinned last and when: its tile pulses
@@ -40,6 +42,43 @@ pub fn pinned_load() {
 
 // ---------- the app list ----------
 
+/// Launchable program targets, not documents, folder shortcuts or web links.
+fn executable_target(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|x| {
+        ["exe", "com", "msc", "cmd", "bat"].iter().any(|ext| x.eq_ignore_ascii_case(*ext))
+    })
+}
+
+fn app_shortcut(path: &std::path::Path) -> bool {
+    link_info(path).is_some_and(|(target, directory)| !directory && executable_target(&target))
+}
+
+fn app_id(id: &str) -> bool {
+    let id = id.to_lowercase();
+    id.contains('!') || id.ends_with(".exe") || id.starts_with("microsoft.windows.")
+}
+
+/// A manually pinned app can be outside Start Menu Programs, but must still be launchable.
+fn pinnable(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    if let Some(id) = lower.strip_prefix(r"shell:appsfolder\") {
+        return app_id(id);
+    }
+    if steam_id(&wide(path)).is_some() {
+        return true;
+    }
+    let p = std::path::Path::new(path);
+    p.is_file() && (executable_target(path) || (p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) && app_shortcut(p)))
+}
+
+pub fn loose_apps(q: &str) -> Vec<App> {
+    let found = LOOSE_EXES.lock().unwrap();
+    if found.0 != q.trim().to_lowercase() {
+        return Vec::new();
+    }
+    found.1.iter().map(|a| App { name: a.0.clone(), path: a.1.clone() }).collect()
+}
+
 /// Background: collects the Start menu shortcuts and the Store apps, then warms the icons of what is pinned.
 pub fn load() {
     fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, Vec<u16>)>) {
@@ -47,7 +86,7 @@ pub fn load() {
             let p = e.path();
             if p.is_dir() && depth < 4 {
                 walk(&p, depth + 1, out);
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+            } else if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) && app_shortcut(&p) {
                 let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
                 if !name.to_lowercase().contains("uninstall") {
                     out.push((name, wide(&p.to_string_lossy())));
@@ -55,6 +94,8 @@ pub fn load() {
             }
         }
     }
+    // apps_folder initializes COM on this loader thread before resolving .lnk targets.
+    let shell_apps = apps_folder();
     let mut v = Vec::new();
     for (var, sub) in [("ProgramData", r"Microsoft\Windows\Start Menu\Programs"), ("APPDATA", r"Microsoft\Windows\Start Menu\Programs")] {
         if let Some(b) = std::env::var_os(var) {
@@ -63,8 +104,8 @@ pub fn load() {
     }
     // Store apps (Settings, Calculator, Terminal, Photos...) have no .lnk: the shell's Apps folder lists them
     let have: std::collections::HashSet<String> = v.iter().map(|a| a.0.to_lowercase()).collect();
-    for (name, id) in apps_folder() {
-        let ok = id.contains('!') || id.to_lowercase().ends_with(".exe") || id.starts_with("Microsoft.Windows."); // apps, not docs / web links
+    for (name, id) in shell_apps {
+        let ok = app_id(&id); // apps, not docs / web links
         if ok && !have.contains(&name.to_lowercase()) && !name.to_lowercase().contains("uninstall") {
             v.push((name, wide(&format!(r"shell:AppsFolder\{id}"))));
         }
@@ -193,7 +234,8 @@ pub fn search(q: &str) -> Vec<App> {
     }
     let fq = flip_layout(&q);
     let (apps, panels) = (APPS.lock().unwrap(), PANELS.lock().unwrap());
-    let all: Vec<&(String, Vec<u16>)> = apps.iter().chain(panels.iter()).collect(); // the classic panels after the apps (#307)
+    let loose: Vec<_> = loose_apps(&q).into_iter().filter(|a| !apps.iter().any(|b| b.1 == a.path)).map(|a| (a.name, a.path)).collect();
+    let all: Vec<&(String, Vec<u16>)> = apps.iter().chain(panels.iter()).chain(loose.iter()).collect(); // loose executables are search-only
     let mut v: Vec<(u8, u32, usize)> = all
         .iter()
         .enumerate()
@@ -487,7 +529,11 @@ pub fn pinned() -> Vec<App> {
         .iter()
         .filter(|p| {
             let w = wide(p);
-            p.to_lowercase().starts_with("shell:") || if steam_id(&w).is_some() { apps.iter().any(|a| a.1 == w) } else { std::path::Path::new(p).exists() }
+            if steam_id(&w).is_some() {
+                apps.iter().any(|a| a.1 == w)
+            } else {
+                pinnable(p)
+            }
         })
         .collect();
     here.into_iter()
@@ -513,7 +559,8 @@ pub fn start_toggle(path: &str) {
     let mut p = PINNED.lock().unwrap();
     match p.iter().position(|x| x.eq_ignore_ascii_case(path)) {
         Some(i) => drop(p.remove(i)),
-        None => p.push(path.to_string()),
+        None if pinnable(path) => p.push(path.to_string()),
+        None => return,
     }
     let _ = std::fs::write(pin_file(), p.join("\n"));
     GEN.fetch_add(1, Rlx); // an open Start menu takes the new list
@@ -521,7 +568,7 @@ pub fn start_toggle(path: &str) {
 
 /// Adds the app to the Start menu unless it is already there (a drop on the Start button or the panel). true = it was added.
 pub fn start_pin(path: &str) -> bool {
-    if start_pinned(path) {
+    if start_pinned(path) || !pinnable(path) {
         return false;
     }
     start_toggle(path);
@@ -559,7 +606,7 @@ pub fn current_note() -> Option<String> {
 }
 
 /// Programs that have no Start menu shortcut (a loose loliland.exe): asks rust-search for .exe files matching what is typed
-/// and adds them to the app list, where the normal ranking picks them up. Debounced; panels repaint when they arrive.
+/// and keeps them in a query-scoped cache, separate from the installed app list. Debounced; panels repaint when they arrive.
 pub fn find_loose_exes(q: &str) {
     let q = q.trim().to_string();
     let gen_ = EXE_GEN.fetch_add(1, Rlx) + 1;
@@ -577,22 +624,23 @@ pub fn find_loose_exes(q: &str) {
         if EXE_GEN.load(Rlx) != gen_ {
             return; // the answer took long enough for the query to move on: its exes are not what is typed now
         }
-        let mut apps = APPS.lock().unwrap();
-        let mut added = false;
+        let mut matches = Vec::new();
         for line in found.iter().filter(|l| l.to_lowercase().ends_with(".exe")).take(12) {
             let w = wide(line);
-            if apps.iter().any(|a| a.1 == w) {
+            if matches.iter().any(|a: &(String, Vec<u16>)| a.1 == w) || !std::path::Path::new(line).is_file() {
                 continue;
             }
             let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
-            apps.push((name, w));
-            added = true;
+            matches.push((name, w));
         }
-        drop(apps);
-        if added {
-            GEN.fetch_add(1, Rlx);
-            ui::panel::refresh();
+        let mut cache = LOOSE_EXES.lock().unwrap();
+        if EXE_GEN.load(Rlx) != gen_ {
+            return;
         }
+        *cache = (q.to_lowercase(), matches);
+        drop(cache);
+        GEN.fetch_add(1, Rlx);
+        ui::panel::refresh();
     });
 }
 
@@ -1334,6 +1382,16 @@ pub fn add_demo_builtins() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_program_targets_belong_in_the_app_list() {
+        for p in [r"C:\Apps\Firefox.EXE", r"C:\Windows\System32\diskmgmt.msc", r"C:\Apps\launcher.cmd"] {
+            assert!(executable_target(p), "{p}");
+        }
+        for p in [r"C:\Apps\Folder", r"C:\Apps\Manual.pdf", r"C:\Apps\readme.txt", r"C:\Apps\Website.url"] {
+            assert!(!executable_target(p), "{p}");
+        }
+    }
 
     #[test]
     fn search_finds_the_classic_panels_the_machine_has_once() {

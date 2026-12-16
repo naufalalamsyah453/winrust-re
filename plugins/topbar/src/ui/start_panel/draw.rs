@@ -204,6 +204,17 @@ impl StartPanel {
     }
 
     fn draw_tabs(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, accent: Rgba) {
+        if self.compact_home() {
+            let row = self.lay.tabs_row();
+            let pinned = t!("Закреплённые", "Pinned", ja: "ピン留め済み", pt: "Fixados", zh: "已固定");
+            let (heading, action) = if self.compact_all { (Self::all_label(), pinned) } else { (pinned, Self::all_label()) };
+            c.text_fit(heading, Rect::new(row.x + 8.0, row.y, row.w - 132.0, row.h), Font::new(15.0, 600), INK, Align::Start);
+            let button = self.compact_apps_rect();
+            c.fill(button, 6.0, Rgba::white(0.08 + 0.10 * f.hover(COMPACT_APPS, 160, EASE)));
+            c.ring(button, 6.0, 1.0, Rgba::white(0.10));
+            c.text_fit(action, Rect::new(button.x + 6.0, button.y, button.w - 12.0, button.h), Font::new(13.0, 500), INK, Align::Center);
+            return;
+        }
         // the chips' widths as the text really is: the hit tests read them from the next click on
         let font = Font::new(13.0, 500);
         let mut texts: Vec<String> = std::iter::once(Self::all_label().to_string()).chain(self.tabs.tabs.iter().map(|t| t.name.clone())).collect();
@@ -359,7 +370,7 @@ impl StartPanel {
         let opacity = if dragged { 0.35 } else if ticked == Some(false) { 0.5 + 0.35 * hot } else { 1.0 };
         c.faded(opacity, |c| {
             c.transformed(cx, cy, scale, 0.0, -3.0 * hot, |c| match &self.cells[i] {
-                Cell::App(a) => Self::draw_art(c, self.art(a), (cx, cy), TILE),
+                Cell::App(a) => Self::draw_art(c, self.art(a), (cx, cy), if self.compact { 44.0 } else { TILE }),
                 Cell::Folder { apps, .. } => self.draw_folder_tile(c, apps, (cx, cy)),
             });
         });
@@ -585,7 +596,8 @@ impl StartPanel {
     /// "Recent": the four files opened last, in a row of cards.
     fn draw_shelf(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>) {
         let head = self.shelf_head();
-        c.text(t!("Недавние", "Recent", ja: "最近", pt: "Recentes", zh: "最近"), head, Font::new(13.0, 600), INK, Align::Start);
+        let heading = if self.compact { t!("Рекомендуемые", "Recommended", ja: "おすすめ", pt: "Recomendados", zh: "推荐") } else { t!("Недавние", "Recent", ja: "最近", pt: "Recentes", zh: "最近") };
+        c.text(heading, head, Font::new(13.0, 600), INK, Align::Start);
         if self.recent.is_empty() {
             let r = Rect::new(head.x, head.y + 34.0, head.w, 60.0);
             c.dashed_round(r, 14.0, 1.5, 3.0, 2.5, Rgba::white(0.18));
@@ -620,6 +632,11 @@ impl StartPanel {
     /// The foot: the account, what the keys do, the settings and the power button.
     fn draw_foot(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, accent: Rgba) {
         let foot = self.lay.foot();
+        if self.compact {
+            let a = self.lay.area;
+            c.fill(Rect::new(a.x, foot.y - 8.0, a.w, a.y + a.h - foot.y + 8.0), 0.0, Rgba::white(0.035));
+            c.fill(Rect::new(a.x, foot.y - 8.0, a.w, 1.0), 0.0, Rgba::white(0.09));
+        }
         let cy = foot.cy();
         let (name, sub) = (&self.user.0, &self.user.1);
         let (nf, sf) = (Font::new(13.0, 500), Font::new(12.0, 400));
@@ -717,6 +734,11 @@ impl StartPanel {
                         None => self.draw_tabs(c, f, accent),
                     }
                     self.draw_grid(c, f, accent);
+                    if self.compact_home() && !self.compact_all && self.cells.is_empty() {
+                        let g = self.lay.grid();
+                        let msg = t!("Закрепите приложения из списка всех приложений", "Pin apps from All apps", ja: "すべてのアプリからピン留め", pt: "Fixe apps em Todos os apps", zh: "从所有应用中固定应用");
+                        c.text_fit(msg, g, Font::new(14.0, 400), MUTED, Align::Center);
+                    }
                     if self.empty_tab() {
                         self.draw_empty(c, f, accent);
                     }

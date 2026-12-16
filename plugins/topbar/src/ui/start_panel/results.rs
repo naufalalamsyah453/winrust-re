@@ -356,6 +356,12 @@ impl StartPanel {
         // the classic panels Windows' own search finds (#307), by their names in every language and their file; one the list has
         // already (pinned, or a shortcut of the same name) is not there twice. The made-up machine has none.
         if !self.fixed {
+            for a in apps::loose_apps(&self.query) {
+                if !self.base.iter().any(|b| b.path == a.path) {
+                    let name = a.name.clone();
+                    v.push(cand(Kind::App, &name, String::new(), 0, Thing::new(app, Do::App(a))));
+                }
+            }
             let panel = t!("Панель управления", "Control Panel", ja: "コントロール パネル", pt: "Painel de Controle", zh: "控制面板");
             for a in apps::panels() {
                 if self.base.iter().any(|b| b.path == a.path || b.name.eq_ignore_ascii_case(&a.name)) {

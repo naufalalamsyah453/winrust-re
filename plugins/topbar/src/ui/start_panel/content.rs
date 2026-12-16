@@ -9,6 +9,9 @@ impl Content for StartPanel {
     /// The veil: `rgba(5,7,12,.56)` over the screen blurred 32 and saturated 1.25 (denser on the light style: `--veilA`). The
     /// cards on it have no glass of their own: what is under them is blurred already.
     fn look(&self) -> Look {
+        if self.compact {
+            return Look::dense(12.0, Shadow { dy: 12.0, blur: 36.0, color: Rgba::css(0, 0, 0, 0.44) });
+        }
         Look {
             radius: 0.0,
             tint: Rgba::css(5, 7, 12, if style::light() { 0.84 } else { 0.56 }),
@@ -24,11 +27,16 @@ impl Content for StartPanel {
 
     /// The whole screen: the bar stays above it (and takes its own clicks), the launcher keeps to the rest.
     fn place(&self) -> Place {
-        Place { along: Along::Fill, gap: 0.0 }
+        if self.compact { Place { along: Along::Center, gap: 10.0 } } else { Place { along: Along::Fill, gap: 0.0 } }
     }
 
     fn fit(&mut self, screen: (f32, f32)) {
-        self.screen = screen;
+        self.screen = if self.compact {
+            let available = if self.side == Side::Bottom { (screen.0, screen.1 - self.bar) } else { (screen.0 - self.bar, screen.1) };
+            ((available.0 - 24.0).clamp(1.0, 720.0), (available.1 - 24.0).clamp(1.0, 760.0))
+        } else {
+            screen
+        };
         self.relay();
         self.fill();
         if self.searching() {
@@ -220,6 +228,9 @@ impl Content for StartPanel {
             // the list's own card is not the veil: a click between its rows does not close the launcher
             return Some(if self.list_rect().contains(x, y) { F_BOX } else { VEIL });
         }
+        if self.compact_home() && self.lay.tabs_row().contains(x, y) {
+            return Some(if self.compact_apps_rect().contains(x, y) { COMPACT_APPS } else { F_BOX });
+        }
         match (self.picking, self.chip_at(x, y)) {
             (Some(_), _) if self.pick_done_rect().contains(x, y) => return Some(PICK_DONE),
             (None, Some(None)) => return Some(if matches!(self.edit, Edit::NewTab { .. }) { EDIT } else { TAB_ADD }),
@@ -288,6 +299,10 @@ impl Content for StartPanel {
             CLEAR => {
                 self.all = false;
                 self.set_query(String::new());
+            }
+            COMPACT_APPS if b == Button::Left => {
+                self.compact_all = !self.compact_all;
+                self.show_tab(None);
             }
             EDIT | F_BOX => {}
             F_DIM | F_CLOSE => self.close_folder(),
@@ -418,6 +433,10 @@ impl Content for StartPanel {
     /// The pointer moves with the button down on an app: past six pixels it is a drag, and the app follows the pointer over
     /// the chips and the other apps.
     fn drag(&mut self, _id: i32, x: f32, y: f32) {
+        if self.compact_home() {
+            // Compact mode does not create folder tiles by dragging one app onto another.
+            return;
+        }
         let Some(d) = &mut self.drag else { return };
         let from = *d.from.get_or_insert((x, y));
         d.at = (x, y);
@@ -557,6 +576,11 @@ impl Content for StartPanel {
             return true;
         }
         let plain = matches!(self.edit, Edit::None) && self.menu.is_none() && self.folder.is_none() && !self.searching() && !self.recent_view;
+        if plain && vk == VK_TAB && self.compact_home() {
+            self.compact_all = !self.compact_all;
+            self.show_tab(None);
+            return true;
+        }
         if plain && (vk == VK_PRIOR || vk == VK_NEXT) {
             self.page = if vk == VK_PRIOR { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
             return true;

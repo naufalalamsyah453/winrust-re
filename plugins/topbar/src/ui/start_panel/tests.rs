@@ -55,6 +55,34 @@ fn choose(p: &mut StartPanel, icon: &str) -> Cx {
 }
 
 #[test]
+fn compact_start_fits_above_the_bar_and_uses_two_recommendation_columns() {
+    let mut p = panel();
+    p.compact = true;
+    p.fit((1440.0, 900.0));
+    assert_eq!(p.screen, (720.0, 760.0));
+    assert_eq!(p.place().along, Along::Center);
+    assert_eq!(p.lay.cols, 6);
+    assert!(!p.lay.desks);
+    assert!(p.lay.shelf);
+    assert!(p.compact_home());
+    assert!(p.cells.iter().all(|c| matches!(c, Cell::App(_))));
+    let button = p.compact_apps_rect();
+    assert_eq!(p.hit(button.cx(), button.cy()), Some(COMPACT_APPS));
+    p.click(COMPACT_APPS, Button::Left, &mut Cx::default());
+    assert!(p.compact_all);
+    assert_eq!(p.cells.len(), p.base.len());
+    let a = p.shelf_card(0);
+    let b = p.shelf_card(1);
+    let c = p.shelf_card(2);
+    assert_eq!(a.y, b.y);
+    assert!(b.x > a.x && c.y > a.y);
+    assert!(p.shelf_card(3).y + p.shelf_card(3).h <= p.lay.foot().y);
+    p.fit((800.0, 600.0));
+    assert_eq!(p.screen, (720.0, 520.0));
+    assert!(p.lay.grid().y + p.lay.grid().h <= p.lay.foot().y);
+}
+
+#[test]
 fn everything_stands_where_the_design_has_it_on_its_own_screen() {
     let l = Lay::new((1440.0, 900.0), Side::Bottom, 56.0, true);
     assert_eq!((l.area.w, l.area.h, l.cx), (1440.0, 844.0, 720.0));

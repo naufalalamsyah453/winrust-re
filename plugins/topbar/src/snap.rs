@@ -44,13 +44,27 @@ pub(crate) unsafe extern "system" fn snap_proc(_: windows_sys::Win32::UI::Access
         return;
     }
     let (m, a) = (mi.rcMonitor, mi.rcWork);
-    let half = (a.right - a.left) / 2;
     if pt.y <= m.top + 1 {
         ShowWindow(w, SW_MAXIMIZE);
-    } else if pt.x <= m.left + 1 {
-        SetWindowPos(w, null_mut(), a.left, a.top, half, a.bottom - a.top, SWP_NOZORDER | SWP_NOACTIVATE);
-    } else if pt.x >= m.right - 2 {
-        SetWindowPos(w, null_mut(), a.left + half, a.top, half, a.bottom - a.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    } else if pt.x <= m.left + 1 || pt.x >= m.right - 2 {
+        let mut outer: RECT = zeroed();
+        if GetWindowRect(w, &mut outer) == 0 {
+            return;
+        }
+        let target = snap_outer(a, outer, frame(w), pt.x >= m.right - 2);
+        SetWindowPos(w, null_mut(), target.left, target.top, target.right - target.left, target.bottom - target.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Convert a visible half of the work area to the outer rectangle SetWindowPos expects.
+fn snap_outer(work: RECT, outer: RECT, visible: RECT, right: bool) -> RECT {
+    let mid = work.left + (work.right - work.left) / 2;
+    let (left, end) = if right { (mid, work.right) } else { (work.left, mid) };
+    RECT {
+        left: left + outer.left - visible.left,
+        top: work.top + outer.top - visible.top,
+        right: end + outer.right - visible.right,
+        bottom: work.bottom + outer.bottom - visible.bottom,
     }
 }
 
@@ -134,6 +148,18 @@ unsafe fn magnet_window(w: HWND, r: RECT) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snap_visible_halves_cover_an_odd_width_negative_origin_work_area() {
+        use windows_sys::Win32::Foundation::RECT;
+        let work = RECT { left: -1921, top: 40, right: 0, bottom: 1040 };
+        let outer = RECT { left: 92, top: 100, right: 808, bottom: 608 };
+        let visible = RECT { left: 100, top: 100, right: 800, bottom: 600 };
+        let l = super::snap_outer(work, outer, visible, false);
+        let r = super::snap_outer(work, outer, visible, true);
+        assert_eq!((l.left + 8, l.top, l.right - 8, l.bottom - 8), (-1921, 40, -961, 1040));
+        assert_eq!((r.left + 8, r.top, r.right - 8, r.bottom - 8), (-961, 40, 0, 1040));
+    }
+
     #[test]
     fn magnet_picks_the_nearest_edge_within_reach() {
         let r = windows_sys::Win32::Foundation::RECT { left: 105, top: 50, right: 505, bottom: 350 };

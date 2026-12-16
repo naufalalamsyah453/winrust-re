@@ -303,6 +303,10 @@ pub trait Content {
     fn draw(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>);
     /// The item under a point; its number is whatever the content chooses.
     fn hit(&self, x: f32, y: f32) -> Option<i32>;
+    /// Some menus reserve transparent room for submenus; only the cards should count as inside.
+    fn contains_pointer(&self, _x: f32, _y: f32) -> bool {
+        true
+    }
     fn click(&mut self, _id: i32, _b: Button, _cx: &mut Cx) {}
     /// The left button went down on item `id` at `(x, y)`: true = the item can be dragged elsewhere, so it is not clicked
     /// now; it gets `drag` while the button is held and decides in `released` whether the press was a click after all.
@@ -513,7 +517,7 @@ impl Popup {
         let s = g.scale();
         let (look, place) = (content.look(), content.place());
         let act = content.activates();
-        if place.along == Along::Fill {
+        if place.along == Along::Fill || content.id() == Id::Start {
             content.fit((anchor.screen.0 as f32 / s, anchor.screen.1 as f32 / s));
         }
         let modal = content.modal();
@@ -660,6 +664,12 @@ impl Popup {
     #[must_use]
     pub fn rect(&self) -> (i32, i32, i32, i32) {
         (self.at.0, self.at.1, (self.size.0 * self.scale).round() as i32, (self.size.1 * self.scale).round() as i32)
+    }
+
+    fn contains_screen_point(&self, pt: POINT) -> bool {
+        let (x, y, w, h) = self.rect();
+        pt.x >= x && pt.y >= y && pt.x < x + w && pt.y < y + h
+            && self.content.contains_pointer((pt.x - x) as f32 / self.scale, (pt.y - y) as f32 / self.scale)
     }
 
     #[must_use]

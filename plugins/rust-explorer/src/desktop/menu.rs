@@ -56,7 +56,10 @@ pub unsafe fn track(h: HWND, m: HMENU) -> i32 {
     SetMenuInfo(m, &info);
     let mut pt: POINT = std::mem::zeroed();
     GetCursorPos(&mut pt);
+    // The owner must be foreground for TrackPopupMenu to dismiss on a click elsewhere.
+    winrust_common::fg::force(h);
     let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, std::ptr::null());
+    PostMessageW(h, WM_NULL, 0, 0);
     DestroyMenu(m);
     DeleteObject(bg as _);
     ITEMS.with_borrow_mut(|v| v.clear());

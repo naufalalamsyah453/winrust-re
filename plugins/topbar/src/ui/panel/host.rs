@@ -1,10 +1,31 @@
 //! The windows of the panels: the panel's own, its shadow's and the scrim's, the one panel open at a time with its opening,
 //! closing and timers, and the window procedure that hands the pointer and the keys to the [`Popup`].
 use super::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_XBUTTONDOWN};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+const OUTSIDE_CLICK: u32 = 0x8000 + 91;
+
+// The hook only runs while an interactive popup is open. It never consumes input or performs rendering.
+unsafe extern "system" fn outside_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        let pt = unsafe { (*(lp as *const MSLLHOOKSTRUCT)).pt };
+        let target = with(|h| {
+            h.popup.as_ref().filter(|p| p.activates() && !p.is_modal() && !p.is_closing() && !p.contains_screen_point(pt) && h.under == 0)
+                .map(|_| (h.panel, h.generation))
+        }).flatten();
+        if let Some((window, generation)) = target {
+            unsafe { PostMessageW(window, OUTSIDE_CLICK, generation, 0) };
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wp, lp) }
+}
 
 struct Host {
     gfx: Gfx,
     popup: Option<Popup>,
+    outside_hook: HHOOK,
+    generation: usize,
     grab: Surface,
     panel: HWND,
     shadow: HWND,
@@ -210,6 +231,8 @@ pub fn init(hi: HINSTANCE, scale: f32, bar: HWND, notify: fn()) -> bool {
     HOST.set(Some(Host {
         gfx,
         popup: None,
+        outside_hook: std::ptr::null_mut(),
+        generation: 0,
         grab: Surface::new(),
         panel,
         shadow,
@@ -245,6 +268,7 @@ pub fn open(content: Box<dyn Content>, anchor: Anchor) {
         grab.free(); // the pixels went to the popup; a Task view's screen is 14 MB that nothing needs until the next opening
         let dims = p.has_scrim();
         let act = p.activates();
+        h.generation = h.generation.wrapping_add(1);
         h.popup = Some(p);
         h.shown = (0, 0, 0, 0, 0, 0);
         h.scrim_shown = 0;
@@ -265,7 +289,11 @@ pub fn open(content: Box<dyn Content>, anchor: Anchor) {
         }
         h.stack();
         if act && !NO_FOCUS.load(Relaxed) {
-            winrust_common::fg::force(h.panel); // WM_ACTIVATE tells us when the user clicks elsewhere, and Esc needs the focus
+            winrust_common::fg::force(h.panel); // WM_ACTIVATE still handles keyboard and ordinary focus changes
+            if h.popup.as_ref().is_some_and(|p| !p.is_modal()) {
+                // A click on a no-activate window may not produce WM_ACTIVATE. Observe it without swallowing the click.
+                h.outside_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(outside_mouse), GetModuleHandleW(std::ptr::null()), 0) };
+            }
         }
         h.live();
         (h.notify)();
@@ -446,6 +474,10 @@ impl Host {
 
     fn hide(&mut self) {
         let tipped = self.popup.as_ref().is_some_and(|p| p.hovered().is_some()); // its tooltip must not outlive it (Esc while one shows)
+        if !self.outside_hook.is_null() {
+            unsafe { UnhookWindowsHookEx(self.outside_hook) };
+            self.outside_hook = std::ptr::null_mut();
+        }
         let had = self.popup.take().is_some(); // its surfaces go off the windows' visuals with it
         (self.lent, self.under) = (None, 0);
         if tipped {
@@ -502,6 +534,11 @@ fn xy(lp: LPARAM) -> (i32, i32) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        OUTSIDE_CLICK => {
+            // An earlier click must never close a replacement popup opened by that same click.
+            let current = with(|h| h.generation == wp && h.popup.as_ref().is_some_and(|p| !p.is_closing() && !p.is_modal())).unwrap_or(false);
+            if current { lost_focus(); }
+        }
         WM_ERASEBKGND => return 1,
         // a panel that only shows something (previews, the switcher) must not take the focus from the app under it
         WM_MOUSEACTIVATE if with(|h| h.popup.as_ref().is_some_and(|p| !p.activates())).unwrap_or(false) => return 3, // MA_NOACTIVATE

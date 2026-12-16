@@ -745,6 +745,11 @@ impl Content for FileMenu {
         self.draw_tip(c, f);
     }
 
+    fn contains_pointer(&self, x: f32, y: f32) -> bool {
+        let st = self.st.borrow();
+        self.card(st.more).contains(x, y) || self.sub_card_with(&st).is_some_and(|(card, _, _, _)| card.contains(x, y))
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<i32> {
         let st = self.st.borrow();
         // the submenu stands over everything

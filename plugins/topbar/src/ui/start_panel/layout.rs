@@ -42,6 +42,22 @@ impl Lay {
         Self { area, cx: (area.x + area.w / 2.0).round(), cols, rows, desks, shelf, top: area.y + 28.0 + (spare * 0.3).floor() }
     }
 
+    /// Windows 11-like floating launcher: app grid, two-column recommendations and account footer.
+    pub(super) fn compact(screen: (f32, f32)) -> Self {
+        let area = Rect::new(0.0, 0.0, screen.0, screen.1);
+        let cols = (((area.w - 32.0) / CELL).floor() as usize).clamp(2, 6);
+        let need = |rows: usize, shelf: bool| 24.0 + FIELD_H + 12.0 + 44.0 + 16.0 + rows as f32 * CELL + 26.0 + if shelf { 168.0 } else { 0.0 } + 12.0 + 48.0 + 16.0;
+        let mut rows = 3;
+        while rows > 1 && need(rows, true) > area.h { rows -= 1; }
+        let shelf = need(rows, true) <= area.h;
+        if !shelf {
+            rows = 3;
+            while rows > 1 && need(rows, false) > area.h { rows -= 1; }
+        }
+        let spare = (area.h - need(rows, shelf)).max(0.0);
+        Self { area, cx: (area.w / 2.0).round(), cols, rows, desks: false, shelf, top: 24.0 + (spare * 0.15).floor() }
+    }
+
     pub(super) fn per_page(&self) -> usize {
         self.cols * self.rows
     }
@@ -143,6 +159,15 @@ impl StartPanel {
     /// The label of the "+" chip while there is no tab yet ("New tab"); just the plus after that.
     pub(super) fn add_label(&self) -> Option<&'static str> {
         self.tabs.tabs.is_empty().then(|| t!("Новая вкладка", "New tab", ja: "新しいタブ", pt: "Nova aba", zh: "新建标签页"))
+    }
+
+    pub(super) fn compact_apps_rect(&self) -> Rect {
+        let row = self.lay.tabs_row();
+        Rect::new(row.x + row.w - 116.0, row.y + 4.0, 108.0, 36.0)
+    }
+
+    pub(super) fn compact_home(&self) -> bool {
+        self.compact && self.tab.is_none() && self.picking.is_none() && matches!(self.edit, Edit::None)
     }
 
     pub(super) fn all_label() -> &'static str {
@@ -249,8 +274,13 @@ impl StartPanel {
     /// The four cards of the files opened last.
     pub(super) fn shelf_card(&self, n: usize) -> Rect {
         let h = self.shelf_head();
-        let w = (h.w - 36.0) / 4.0;
-        Rect::new(h.x + n as f32 * (w + 12.0), h.y + 34.0, w, 60.0)
+        if self.compact {
+            let w = (h.w - 12.0) / 2.0;
+            Rect::new(h.x + (n % 2) as f32 * (w + 12.0), h.y + 34.0 + (n / 2) as f32 * 64.0, w, 60.0)
+        } else {
+            let w = (h.w - 36.0) / 4.0;
+            Rect::new(h.x + n as f32 * (w + 12.0), h.y + 34.0, w, 60.0)
+        }
     }
 
     pub(super) fn shelf_shown(&self) -> bool {

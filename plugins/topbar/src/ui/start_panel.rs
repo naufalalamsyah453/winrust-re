@@ -65,6 +65,7 @@ const CLEAR: i32 = 10_001;
 const TAB: i32 = 11_000; // 0 = All apps, 1.. = the user's tabs
 const TAB_ADD: i32 = 11_900;
 const EDIT: i32 = 11_901; // the chip being typed in
+const COMPACT_APPS: i32 = 11_902; // switch between pinned and all apps in the floating launcher
 const DOT: i32 = 12_000; // + page
 const PICK_DONE: i32 = 12_500;
 const CHOOSE: i32 = 12_501;
@@ -301,7 +302,26 @@ struct Toast {
     still: bool,
 }
 
+static COMPACT_START: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xff);
+
+pub(super) fn compact_start() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if COMPACT_START.load(Relaxed) == 0xff {
+        let on = std::fs::read_to_string(crate::appdata_file("topbar-start-layout.txt")).is_ok_and(|s| s.trim() == "compact");
+        COMPACT_START.store(u8::from(on), Relaxed);
+    }
+    COMPACT_START.load(Relaxed) == 1
+}
+
+pub(super) fn set_compact_start(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = std::fs::write(crate::appdata_file("topbar-start-layout.txt"), if on { "compact" } else { "fullscreen" });
+    COMPACT_START.store(u8::from(on), Relaxed);
+}
+
 pub struct StartPanel {
+    compact: bool,
+    compact_all: bool,
     tabs: Tabs,
     /// The data is made up: nothing of the machine is read, shown or started.
     fixed: bool,
@@ -524,6 +544,8 @@ impl StartPanel {
     pub fn new(side: Side, bar: f32, desks: Vec<Desk>, can_add_desk: bool, on_desk: impl Fn(DeskPick) + 'static) -> Self {
         let data = Data { tabs: Tabs::load(), apps: None, recent: apps::recent(60), user: apps::user(), desks, can_add_desk, on_desk: Rc::new(on_desk) };
         let mut p = Self::with_data(data, side, bar);
+        p.compact = compact_start();
+        p.compact_all = p.compact && !p.base.iter().any(|a| apps::start_pinned(&key_of(a)));
         p.term = winrust_common::terminal::exe();
         p.claude = results::has_claude(|key| winrust_common::reg::exists(key, None), &p.base);
         p.removal = crate::uninstall::removal;
@@ -536,6 +558,8 @@ impl StartPanel {
     pub fn with_data(data: Data, side: Side, bar: f32) -> Self {
         let screen = (1440.0, 900.0);
         let mut p = Self {
+            compact: false,
+            compact_all: false,
             tabs: data.tabs,
             fixed: data.apps.is_some(),
             base: data.apps.unwrap_or_default(),
@@ -644,11 +668,11 @@ impl StartPanel {
 
     /// The onboarding card stands in for the recent files until it is dismissed.
     fn welcome(&self) -> bool {
-        !self.tabs.seen && self.picking.is_none()
+        !self.compact && !self.tabs.seen && self.picking.is_none()
     }
 
     fn relay(&mut self) {
-        self.lay = Lay::new(self.screen, self.side, self.bar, !self.desks.is_empty());
+        self.lay = if self.compact { Lay::compact(self.screen) } else { Lay::new(self.screen, self.side, self.bar, !self.desks.is_empty()) };
         self.lay_chips();
     }
 
@@ -677,6 +701,17 @@ impl StartPanel {
         self.cells = if self.picking.is_some() {
             let q = self.query.trim().to_lowercase();
             self.base.iter().filter(|a| picks(&a.name, &q)).cloned().map(Cell::App).collect()
+        } else if self.compact && self.tab.is_none() {
+            // The compact home is flat: user-created groups remain available in fullscreen.
+            if self.compact_all {
+                let mut list = self.base.clone();
+                list.sort_by_cached_key(|a| a.name.to_lowercase());
+                list.into_iter().map(Cell::App).collect()
+            } else if self.fixed {
+                self.base.iter().take(12).cloned().map(Cell::App).collect()
+            } else {
+                self.base.iter().filter(|a| apps::start_pinned(&key_of(a))).cloned().map(Cell::App).collect()
+            }
         } else if let Some(t) = self.tab {
             let app = |id: &String| by_name(id).map(|i| self.base[i].clone());
             self.tabs.tabs[t]

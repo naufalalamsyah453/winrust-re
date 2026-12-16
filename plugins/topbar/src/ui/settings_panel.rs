@@ -128,6 +128,7 @@ const APP_ICON: i32 = 680; // + the place in `style::APP_ICON_SIZES`
 const AUTOHIDE: i32 = 690; // + the place in `style::AutoHide::ALL`
 const ISLAND: i32 = 693; // the Dynamic Island
 const ISLAND_FOLD: i32 = 694; // its "fold to a thin line"
+const START_LAYOUT: i32 = 697; // + 0 fullscreen, 1 Windows 11
 const ISLAND_SHAPE: i32 = 695; // + 0 island, 1 notch
 const CANCEL: i32 = 700;
 const YES: i32 = 701;
@@ -1016,6 +1017,11 @@ impl SettingsPanel {
                 label: t!("Значки программ", "App icons", ja: "アプリのアイコン", pt: "Ícones dos aplicativos", zh: "应用图标"),
                 opts: vec![t!("Авто", "Auto", ja: "自動", pt: "Auto", zh: "自动"), "16 px", "20 px", "24 px", "28 px", "32 px"],
                 cur: style::APP_ICON_SIZES.iter().position(|&s| s == style::app_icon()).unwrap_or(0),
+            }, R::Seg {
+                base: START_LAYOUT,
+                label: t!("Меню Пуск", "Start menu layout", ja: "スタートメニューのレイアウト", pt: "Layout do menu Iniciar", zh: "开始菜单布局"),
+                opts: vec![t!("Полноэкранный", "Fullscreen", ja: "全画面", pt: "Tela inteira", zh: "全屏"), "Windows 11"],
+                cur: usize::from(super::start_panel::compact_start()),
             }] }],
         };
         vec![layout, widgets, windows, keys, system, help, buttons]
@@ -1479,6 +1485,9 @@ impl Content for SettingsPanel {
                 style::set_bar_size((i - SIZE) as u8);
                 self.relook(cx);
             }
+            i if (START_LAYOUT..START_LAYOUT + 2).contains(&i) => {
+                super::start_panel::set_compact_start(i == START_LAYOUT + 1);
+            }
             i if (BEHAVIOR..BEHAVIOR + SWITCHES).contains(&i) => self.toggle((i - BEHAVIOR) as usize, cx),
             SHOW_ALL => {
                 let on = !style::bar_on_all_displays();
@@ -1525,6 +1534,7 @@ impl Content for SettingsPanel {
                 super::qs_order::reset(); // the quick settings tiles go back to the design's order too
                 crate::reset_shown(); // the tray icons kept on the bar: none
                 crate::set_stick(false); // windows do not stick to edges
+                super::start_panel::set_compact_start(false);
                 self.tiled = false;
                 self.go(Page::Main, false);
                 self.relook(cx);
