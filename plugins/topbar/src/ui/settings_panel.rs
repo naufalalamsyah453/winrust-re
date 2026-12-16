@@ -128,6 +128,8 @@ const APP_ICON: i32 = 680; // + the place in `style::APP_ICON_SIZES`
 const AUTOHIDE: i32 = 690; // + the place in `style::AutoHide::ALL`
 const ISLAND: i32 = 693; // the Dynamic Island
 const ISLAND_FOLD: i32 = 694; // its "fold to a thin line"
+const START_HOME: i32 = 960;
+const SETTINGS_SCROLL: i32 = 980;
 const START_LAYOUT: i32 = 697; // + 0 fullscreen, 1 Windows 11
 const ISLAND_SHAPE: i32 = 695; // + 0 island, 1 notch
 const CANCEL: i32 = 700;
@@ -474,6 +476,9 @@ pub struct SettingsPanel {
     query: String,
     items: Vec<Item>,
     size: (f32, f32),
+    height_limit: f32,
+    content_height: f32,
+    scroll: f32,
     sys: System,
     /// What the layout was made for: the language (texts), so a new language relays out.
     built: Option<(Page, Lang, bool)>,
@@ -499,6 +504,9 @@ impl SettingsPanel {
             query: String::new(),
             items: Vec::new(),
             size: (W, MAIN_H),
+            height_limit: f32::INFINITY,
+            content_height: MAIN_H,
+            scroll: 0.0,
             sys,
             built: None,
         }
@@ -527,8 +535,17 @@ impl SettingsPanel {
         self
     }
 
+    fn scrollbar(&self) -> Option<(Rect, Rect)> {
+        if self.content_height <= self.size.1 || self.size.1 < 20.0 { return None; }
+        let track = Rect::new(W - 7.0, 6.0, 5.0, self.size.1 - 12.0);
+        let h = (track.h * self.size.1 / self.content_height).clamp(12.0_f32.min(track.h), track.h);
+        let y = track.y + (track.h - h) * self.scroll / (self.content_height - self.size.1);
+        Some((track, Rect::new(track.x, y, track.w, h)))
+    }
+
     fn go(&mut self, page: Page, forward: bool) {
         self.page = page;
+        self.scroll = 0.0;
         self.query.clear();
         self.dir = Some(forward);
         self.page_at = None;
@@ -1022,7 +1039,7 @@ impl SettingsPanel {
                 label: t!("Меню Пуск", "Start menu layout", ja: "スタートメニューのレイアウト", pt: "Layout do menu Iniciar", zh: "开始菜单布局"),
                 opts: vec![t!("Полноэкранный", "Fullscreen", ja: "全画面", pt: "Tela inteira", zh: "全屏"), "Windows 11"],
                 cur: usize::from(super::start_panel::compact_start()),
-            }] }],
+            }, R::Seg { base: START_HOME, label: "Start menu home", opts: vec!["Pinned apps", "All apps"], cur: usize::from(super::start_panel::start_home_all()) }] }],
         };
         vec![layout, widgets, windows, keys, system, help, buttons]
     }
@@ -1258,16 +1275,20 @@ impl Content for SettingsPanel {
         Exit::reveal(40.0, Inset::new(self.size.1 - 40.0, W - 44.0, 0.0, 4.0, 10.0), 0.5, 220)
     }
 
+    fn fit(&mut self, screen: (f32, f32)) { self.height_limit = (screen.1 - 24.0).max(1.0); }
+
     fn size(&mut self, g: &mut Gfx) -> (f32, f32) {
         let (items, h) = self.build(&mut |s, f| g.measure(s, f));
         self.items = items;
-        self.size = (W, h);
+        self.content_height = h;
+        self.size = (W, h.min(self.height_limit));
+        self.scroll = self.scroll.clamp(0.0, (h - self.size.1).max(0.0));
         self.built = Some((self.page, lang(), self.tiled));
         self.size
     }
 
     fn max_size(&mut self, _g: &mut Gfx) -> Option<(f32, f32)> {
-        Some((W, 840.0)) // the layout page, with room for its notes under the switches a dock greys out
+        Some((W, 1200.0_f32.min(self.height_limit).max(self.size.1)))
     }
 
     /// The main page has the search field: what is typed goes to it.
@@ -1305,7 +1326,9 @@ impl Content for SettingsPanel {
     fn resized(&mut self, g: &mut Gfx, _now: u64) -> Option<(f32, f32)> {
         let (items, h) = self.build(&mut |s, f| g.measure(s, f));
         self.items = items;
-        let new = (W, h);
+        self.content_height = h;
+        let new = (W, h.min(self.height_limit));
+        self.scroll = self.scroll.clamp(0.0, (h - new.1).max(0.0));
         (new != std::mem::replace(&mut self.size, new)).then_some(new)
     }
 
@@ -1333,8 +1356,8 @@ impl Content for SettingsPanel {
             None => (1.0, 0.0),
         };
         let items = &self.items;
-        c.faded(po, |c| {
-            c.transformed(0.0, 0.0, 1.0, pdx, 0.0, |c| {
+        c.clipped(Rect::new(0.0, 0.0, W, self.size.1), |c| c.faded(po, |c| {
+            c.transformed(0.0, 0.0, 1.0, pdx, -self.scroll, |c| {
                 let mut i = 0;
                 while i < items.len() {
                     // one run of items of the same stage rises together
@@ -1361,11 +1384,36 @@ impl Content for SettingsPanel {
                     i = j;
                 }
             });
-        });
+        }));
+        if let Some((track, thumb)) = self.scrollbar() {
+            c.fill(track, 3.0, Rgba::white(0.06));
+            c.fill(thumb, 3.0, Rgba::white(0.36 + 0.18 * f.hover(SETTINGS_SCROLL, 120, EASE)));
+        }
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<i32> {
-        self.items.iter().rev().find(|it| it.id != 0 && it.r.contains(x, y)).map(|it| it.id)
+        if y < 0.0 || y >= self.size.1 { return None; }
+        if self.scrollbar().is_some_and(|(track, _)| track.inset(-3.0).contains(x, y)) { return Some(SETTINGS_SCROLL); }
+        self.items.iter().rev().find(|it| it.id != 0 && it.r.contains(x, y + self.scroll)).map(|it| it.id)
+    }
+
+    fn wheel(&mut self, _x: f32, _y: f32, up: bool) {
+        self.scroll = (self.scroll + if up { -80.0 } else { 80.0 }).clamp(0.0, (self.content_height - self.size.1).max(0.0));
+    }
+
+    fn drag(&mut self, id: i32, _x: f32, y: f32) {
+        if id == SETTINGS_SCROLL {
+            if let Some((track, thumb)) = self.scrollbar() {
+                self.scroll = ((y - track.y - thumb.h / 2.0) / (track.h - thumb.h).max(1.0)).clamp(0.0, 1.0) * (self.content_height - self.size.1).max(0.0);
+            }
+        }
+    }
+
+    fn key(&mut self, vk: u32, _cx: &mut Cx) -> bool {
+        let max = (self.content_height - self.size.1).max(0.0);
+        if max <= 0.0 { return false; }
+        self.scroll = match vk { 0x21 => self.scroll - self.size.1 * 0.8, 0x22 => self.scroll + self.size.1 * 0.8, 0x24 => 0.0, 0x23 => max, _ => return false }.clamp(0.0, max);
+        true
     }
 
     fn click(&mut self, id: i32, b: Button, cx: &mut Cx) {
@@ -1485,6 +1533,7 @@ impl Content for SettingsPanel {
                 style::set_bar_size((i - SIZE) as u8);
                 self.relook(cx);
             }
+            i if (START_HOME..START_HOME + 2).contains(&i) => { super::start_panel::set_start_home_all(i == START_HOME + 1); }
             i if (START_LAYOUT..START_LAYOUT + 2).contains(&i) => {
                 super::start_panel::set_compact_start(i == START_LAYOUT + 1);
             }
@@ -1535,6 +1584,7 @@ impl Content for SettingsPanel {
                 crate::reset_shown(); // the tray icons kept on the bar: none
                 crate::set_stick(false); // windows do not stick to edges
                 super::start_panel::set_compact_start(false);
+                super::start_panel::set_start_home_all(false);
                 self.tiled = false;
                 self.go(Page::Main, false);
                 self.relook(cx);

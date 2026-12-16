@@ -117,14 +117,21 @@ fn listen(tx: &Sender<Ask>, rx: &Receiver<Ask>, run: u64, hwnd: isize, msg: u32)
         let _ = other.send(Ask::Session);
         Ok(())
     }));
+    let other = tx.clone();
+    let sessions_token = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = other.send(Ask::Session);
+        Ok(())
+    }));
     let mut heard: Option<Heard> = None;
     let mut track: Option<Track> = None;
     let mut asks = vec![Ask::Session];
     while !asks.contains(&Ask::Stop) {
-        if asks.contains(&Ask::Session) {
-            heard = manager.GetCurrentSession().ok().map(|s| Heard::new(s, tx));
+        let mut media = asks.iter().any(|a| *a != Ask::Place);
+        let selected = select_session(&manager);
+        if heard.as_ref().map(|h| &h.s) != selected.as_ref() {
+            heard = selected.map(|s| Heard::new(s, tx));
+            media = true;
         }
-        let media = asks.iter().any(|a| *a != Ask::Place);
         track = heard.as_ref().and_then(|h| read(&h.s, track.filter(|_| !media)));
         // Quick settings' player shows the same
         *crate::quick::MEDIA.lock().unwrap() = track.as_ref().map(|t| crate::quick::Media { title: t.title.clone(), artist: t.artist.clone(), playing: t.playing });
@@ -137,31 +144,52 @@ fn listen(tx: &Sender<Ask>, rx: &Receiver<Ask>, run: u64, hwnd: isize, msg: u32)
         }
         // SAFETY: a message to a window of ours; one that is gone gets nothing.
         unsafe { PostMessageW(hwnd as _, msg, 0, 0) };
-        let Ok(first) = rx.recv() else { break };
+        let first = match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(a) => a,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ask::Session,
+            Err(_) => break,
+        };
         if first != Ask::Stop {
             std::thread::sleep(SETTLE);
         }
         asks = std::iter::once(first).chain(rx.try_iter()).collect();
     }
-    if let Ok(t) = token {
-        let _ = manager.RemoveCurrentSessionChanged(t);
+    if let Ok(t) = token { let _ = manager.RemoveCurrentSessionChanged(t); }
+    if let Ok(t) = sessions_token { let _ = manager.RemoveSessionsChanged(t); }
+}
+
+/// Prefer any playing session over a stale paused or stopped default session.
+pub(crate) fn select_session(manager: &Manager) -> Option<Session> {
+    let current = manager.GetCurrentSession().ok();
+    let status = |s: &Session| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok();
+    if current.as_ref().is_some_and(|s| status(s) == Some(Status::Playing)) { return current; }
+    let sessions = manager.GetSessions().ok();
+    if let Some(all) = &sessions {
+        if let Some(s) = all.into_iter().find(|s| status(s) == Some(Status::Playing)) { return Some(s); }
     }
+    let available = |s: &Session| !matches!(status(s), Some(Status::Closed | Status::Stopped));
+    current.filter(available).or_else(|| sessions.and_then(|all| all.into_iter().find(available)))
+}
+
+pub(crate) fn source_name(s: &Session) -> String {
+    s.SourceAppUserModelId().map(|v| v.to_string()).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "Media".into())
 }
 
 /// What the session says; `known`: the same track as before, whose names and cover need not be read again.
 fn read(s: &Session, known: Option<Track>) -> Option<Track> {
-    let status = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok()?;
-    if status == Status::Closed || status == Status::Stopped {
+    let status = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok();
+    if matches!(status, Some(Status::Closed | Status::Stopped)) {
         return None;
     }
-    let playing = status == Status::Playing;
+    let playing = status == Some(Status::Playing);
     let names = || {
         let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
         let text = |t: windows::core::Result<windows::core::HSTRING>| t.map(|t| t.to_string().trim().to_string()).unwrap_or_default();
         let cover = p.Thumbnail().ok().and_then(|t| cover(&t)).map(Arc::new);
         Some(Track { title: text(p.Title()), artist: text(p.Artist()), cover, ..Track::default() })
     };
-    let t = known.or_else(names)?;
+    let mut t = known.or_else(names).unwrap_or_default();
+    if t.title.is_empty() { t.title = source_name(s); }
     Some(Track { playing, place: place(s, playing), ..t })
 }
 

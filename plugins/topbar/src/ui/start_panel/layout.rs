@@ -277,6 +277,10 @@ impl StartPanel {
         self.compact && self.tab.is_none() && self.picking.is_none() && matches!(self.edit, Edit::None)
     }
 
+    pub(super) fn home_label(&self) -> &'static str {
+        if !self.fixed && !self.compact { if self.pinned_home { "Pinned apps ⇄" } else { "All apps ⇄" } } else { Self::all_label() }
+    }
+
     pub(super) fn all_label() -> &'static str {
         t!("Все приложения", "All apps", ja: "すべてのアプリ", pt: "Todos os apps", zh: "所有应用")
     }
@@ -290,7 +294,7 @@ impl StartPanel {
     pub(super) fn lay_chips(&mut self) {
         let mut x = 0.0;
         let mut chips = Vec::with_capacity(self.tabs.tabs.len() + 1);
-        let names = std::iter::once(Self::all_label().to_string()).chain(self.tabs.tabs.iter().map(|t| t.name.clone()));
+        let names = std::iter::once(self.home_label().to_string()).chain(self.tabs.tabs.iter().map(|t| t.name.clone()));
         for (i, name) in names.enumerate() {
             let w = match &self.edit {
                 Edit::Rename { tab, name } if tab + 1 == i => self.text_w(Self::edit_shown(name)).max(42.0) + 32.0,

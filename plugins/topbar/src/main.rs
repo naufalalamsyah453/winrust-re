@@ -527,49 +527,17 @@ unsafe fn force_fg(hw: HWND) {
     winrust_common::fg::force(hw);
 }
 
-/// Switches to a window (Alt+Tab, its button, a preview, a menu). A minimized one goes through SwitchToThisWindow, the call
-/// Windows' own Alt+Tab makes: it activates and restores in one step. Restoring first and activating after made a fullscreen
-/// game get the foreground, lose it to the previous window and get it again; it then gave up on fullscreen (stayed black) (#197).
+/// Activate a visible window without changing its geometry; restore a minimized one once.
 pub(crate) unsafe fn bring(w: HWND) {
-    let request = new_request(w);
+    let _ = new_request(w);
+    if IsWindow(w) == 0 { return; }
     if IsIconic(w) != 0 {
-        SwitchToThisWindow(w, 1);
-        if GetForegroundWindow() == w {
-            return;
-        }
-    }
-    force_fg(w);
-    if IsIconic(w) != 0 {
-        // SwitchToThisWindow only posts the restore to the window's thread: a restore of our own sent now arrives next to it, and
-        // whichever comes second finds the window already back, and restores a maximized one once more, to its normal size
-        // (the Claude app came back small). So it is asked for only when the window is still minimized after a while.
-        let mut pid = 0;
-        let tid = GetWindowThreadProcessId(w, &mut pid);
-        let w = w as isize;
-        std::thread::spawn(move || unsafe {
-            let h = w as HWND;
-            let mut waited = 0;
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(RESTORE_POLL_MS as u64));
-                waited += RESTORE_POLL_MS;
-                let (mut p2, mut t2) = (0, 0);
-                if IsWindow(h) != 0 {
-                    t2 = GetWindowThreadProcessId(h, &mut p2);
-                }
-                let mut p: WINDOWPLACEMENT = zeroed();
-                p.length = size_of::<WINDOWPLACEMENT>() as u32;
-                GetWindowPlacement(h, &mut p);
-                match restore_look(waited, (p2, t2) == (pid, tid), is_current_request(w, request), IsIconic(h) != 0, p.flags) {
-                    Look::Wait => {}
-                    Look::Stop => break,
-                    Look::Restore(cmd) => {
-                        ShowWindowAsync(h, cmd); // async: a busy app is restored when it can
-                        break;
-                    }
-                }
-            }
-            end_request(w, request);
-        });
+        let mut p: WINDOWPLACEMENT = zeroed();
+        p.length = size_of::<WINDOWPLACEMENT>() as u32;
+        let flags = if GetWindowPlacement(w, &mut p) != 0 { p.flags } else { 0 };
+        ShowWindowAsync(w, restore_cmd(flags));
+    } else if GetForegroundWindow() != w {
+        force_fg(w);
     }
 }
 

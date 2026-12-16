@@ -451,9 +451,7 @@ fn sw_order(wins: &[isize], remembered: &[isize], desk_on: bool) -> Vec<isize> {
 /// The list has the desktop's card: only after a lone window that is on screen, so that a quick Alt+Tab goes from it to the desktop
 /// and back (a lone fullscreen game too). With more windows Alt+Tab switches between them as before, and from the desktop there is
 /// nothing to go to but the windows.
-fn sw_has_desk(n_wins: usize, on_desktop: bool) -> bool {
-    n_wins == 1 && !on_desktop
-}
+fn sw_has_desk(_n_wins: usize, _on_desktop: bool) -> bool { false }
 
 /// The item selected when the switcher opens with `n_wins` windows (index `n_wins` is the desktop's card when there is one).
 /// Alt+Tab moves one on from what is in front and Shift+Alt+Tab one back, round the ring: from the first window to the second (with
@@ -463,7 +461,7 @@ fn sw_start(n_wins: usize, on_desktop: bool, back: bool) -> usize {
     if on_desktop {
         return if back { n_wins.saturating_sub(1) } else { 0 };
     }
-    let n = n_wins + usize::from(sw_has_desk(n_wins, on_desktop));
+    let n = n_wins.max(1);
     if back { (n - 1) % n } else { 1 % n }
 }
 
@@ -549,7 +547,7 @@ pub(crate) unsafe fn alt_tab(back: bool) {
         let (v, mon, per, on_desktop) = sw_list();
         let n = v.len();
         // with no window open the desktop is all there is, already in front: nothing to switch to, so nothing opens (as before)
-        if n == 0 {
+        if n == 0 || (n == 1 && !on_desktop) {
             return SWITCHING.store(false, Relaxed);
         }
         // the desktop peek makes every window see-through: it must not be on while the cards show them
@@ -575,7 +573,7 @@ pub(crate) unsafe fn alt_tab(back: bool) {
         let desk = usize::from(SW_DESK.get());
         SW.with_borrow_mut(|(v, i)| {
             let n = v.len() + desk;
-            *i = if back { (*i + n - 1) % n } else { (*i + 1) % n };
+            if n > 0 { *i = if back { (*i + n - 1) % n } else { (*i + 1) % n }; }
         });
         panel::refresh();
     }
@@ -673,14 +671,11 @@ mod tests {
     }
 
     #[test]
-    fn one_window_has_the_desktop_second_and_alt_tab_lands_on_it() {
-        let wins = sw_order(&[7], &[], false);
-        assert_eq!(wins, vec![7]);
-        assert!(sw_has_desk(1, false), "a lone window on screen (a fullscreen game too): the desktop's card after it");
-        assert_eq!(sw_start(1, false, false), 1, "the desktop's card is index 1, after the one window");
-        assert_eq!(sw_start(1, false, true), 1, "backwards too: the ring is the window and the desktop");
-        assert_eq!(sw_action(1, &wins, true, false, &[]), SwAction::ShowDesktop);
-        assert_eq!(sw_action(0, &wins, true, false, &[]), SwAction::Show(7));
+    fn one_window_has_no_desktop_card() {
+        assert!(!sw_has_desk(1, false));
+        assert_eq!(sw_start(1, false, false), 0);
+        assert_eq!(sw_start(1, false, true), 0);
+        assert_eq!(sw_action(1, &[7], false, false, &[]), SwAction::Nothing);
     }
 
     #[test]

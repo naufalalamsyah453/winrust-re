@@ -519,6 +519,9 @@ impl Popup {
         let act = content.activates();
         if place.along == Along::Fill || content.id() == Id::Start {
             content.fit((anchor.screen.0 as f32 / s, anchor.screen.1 as f32 / s));
+        } else if content.id() == Id::Bar {
+            let h = if anchor.side == Side::Bottom { (anchor.bar.1 - anchor.origin.1).max(1) } else { anchor.screen.1 };
+            content.fit((anchor.screen.0 as f32 / s, h as f32 / s));
         }
         let modal = content.modal();
         let (w, h) = content.size(g);

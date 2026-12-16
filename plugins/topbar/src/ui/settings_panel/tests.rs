@@ -100,7 +100,7 @@ fn every_setting_of_the_old_pages_is_on_a_page() {
     // and the page still fits a 900 px screen over its 54 px bar and the 12 px between them (16 more: the notes under the two
     // switches that a dock or a vertical bar greys out)
     assert!(h <= 900.0 - 54.0 - 12.0 + 16.0, "{h}");
-    assert_eq!(on(Page::Buttons), (BEHAVIOR + 12..BEHAVIOR + 18).chain([APP_ICON, START_LAYOUT]).collect::<Vec<_>>());
+    assert_eq!(on(Page::Buttons), (BEHAVIOR + 12..BEHAVIOR + 18).chain([APP_ICON, START_LAYOUT, START_HOME]).collect::<Vec<_>>());
     let mut buttons = panel(Page::Buttons, 0);
     assert!(buttons.size(&mut g).1 <= 840.0);
     assert_eq!(buttons.items.iter().filter(|it| (START_LAYOUT..START_LAYOUT + 2).contains(&it.id)).count(), 2);
@@ -194,4 +194,16 @@ fn pages_parse_by_name() {
     assert_eq!(["layout", "buttons", "widgets", "windows", "keys", "system", "help"].map(Page::parse), [Page::Layout, Page::Buttons, Page::Widgets, Page::Windows, Page::Keys, Page::System, Page::Help].map(Some));
     assert_eq!(Page::parse("nope"), None);
     assert_eq!(colorref(0x62a0ea), 0xea_a0_62);
+}
+
+#[test]
+fn tall_settings_scroll_to_bottom() {
+    let mut p = panel(Page::Layout, 0);
+    p.fit((1280.0, 680.0));
+    let (_, h) = p.size(&mut gfx());
+    assert!(h <= 656.0 && p.content_height > h);
+    let (_, thumb) = p.scrollbar().unwrap();
+    assert_eq!(p.hit(thumb.cx(), thumb.cy()), Some(SETTINGS_SCROLL));
+    for _ in 0..30 { p.wheel(100.0, 300.0, false); }
+    assert!((p.scroll - (p.content_height - h)).abs() < 0.01);
 }

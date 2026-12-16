@@ -437,9 +437,10 @@ impl Content for StartPanel {
                             self.rename_tab(i - 1);
                         } else {
                             self.last_tab_click = Some((i, std::time::Instant::now()));
-                            if self.tab != i.checked_sub(1) {
-                                self.show_tab(i.checked_sub(1));
-                            }
+                            if i == 0 && self.tab.is_none() && !self.fixed && !self.compact {
+                                self.pinned_home = !self.pinned_home;
+                                self.show_tab(None);
+                            } else if self.tab != i.checked_sub(1) { self.show_tab(i.checked_sub(1)); }
                         }
                     }
                     Button::Middle => {}

@@ -323,9 +323,16 @@ pub(super) fn set_compact_start(on: bool) {
     COMPACT_START.store(u8::from(on), Relaxed);
 }
 
+pub(super) fn start_home_all() -> bool {
+    std::fs::read_to_string(crate::appdata_file("topbar-start-home.txt")).is_ok_and(|s| s.trim() == "all")
+}
+pub(super) fn set_start_home_all(all: bool) {
+    let _ = std::fs::write(crate::appdata_file("topbar-start-home.txt"), if all { "all" } else { "pinned" });
+}
 pub struct StartPanel {
     compact: bool,
     compact_all: bool,
+    pinned_home: bool,
     home_scroll: f32,
     folder_scroll: f32,
     scroll_drag: Option<(i32, f32)>,
@@ -552,7 +559,9 @@ impl StartPanel {
         let data = Data { tabs: Tabs::load(), apps: None, recent: apps::recent(60), user: apps::user(), desks, can_add_desk, on_desk: Rc::new(on_desk) };
         let mut p = Self::with_data(data, side, bar);
         p.compact = compact_start();
-        p.compact_all = p.compact && !p.base.iter().any(|a| apps::start_pinned(&key_of(a)));
+        p.compact_all = start_home_all();
+        p.pinned_home = !p.compact_all;
+        p.fill();
         p.term = winrust_common::terminal::exe();
         p.claude = results::has_claude(|key| winrust_common::reg::exists(key, None), &p.base);
         p.removal = crate::uninstall::removal;
@@ -567,6 +576,7 @@ impl StartPanel {
         let mut p = Self {
             compact: false,
             compact_all: false,
+            pinned_home: false,
             home_scroll: 0.0,
             folder_scroll: 0.0,
             scroll_drag: None,
@@ -713,9 +723,9 @@ impl StartPanel {
         self.cells = if self.picking.is_some() {
             let q = self.query.trim().to_lowercase();
             self.base.iter().filter(|a| picks(&a.name, &q)).cloned().map(Cell::App).collect()
-        } else if self.compact && self.tab.is_none() {
-            // The compact home is flat: user-created groups remain available in fullscreen.
-            if self.compact_all {
+        } else if self.tab.is_none() && (self.compact || self.pinned_home) {
+            // Pinned home is flat in both layouts.
+            if self.compact && self.compact_all {
                 let mut list = self.base.clone();
                 list.sort_by_cached_key(|a| a.name.to_lowercase());
                 list.into_iter().map(Cell::App).collect()

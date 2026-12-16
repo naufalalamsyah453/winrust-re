@@ -217,7 +217,7 @@ impl StartPanel {
         }
         // the chips' widths as the text really is: the hit tests read them from the next click on
         let font = Font::new(13.0, 500);
-        let mut texts: Vec<String> = std::iter::once(Self::all_label().to_string()).chain(self.tabs.tabs.iter().map(|t| t.name.clone())).collect();
+        let mut texts: Vec<String> = std::iter::once(self.home_label().to_string()).chain(self.tabs.tabs.iter().map(|t| t.name.clone())).collect();
         texts.extend(self.add_label().map(str::to_string));
         match &self.edit {
             Edit::NewTab { name, .. } | Edit::Rename { name, .. } => texts.push(Self::edit_shown(name).to_string()),
@@ -250,7 +250,7 @@ impl StartPanel {
                 let k_over = f.tween(id, 2, f32::from(over), 200, SPRING);
                 // `pulse`: the chip swells to 1.12 and back as an app joins its tab
                 let bump = pulse.filter(|p| p.0 + 1 == i).map_or(0.0, |p| (p.1 / 0.35).min(1.0) * (1.0 - ((p.1 - 0.35) / 0.65).clamp(0.0, 1.0)));
-                let label = if i == 0 { Self::all_label().to_string() } else { self.tabs.tabs[i - 1].name.clone() };
+                let label = if i == 0 { self.home_label().to_string() } else { self.tabs.tabs[i - 1].name.clone() };
                 c.transformed(r.cx(), r.cy(), 1.0 + 0.07 * k_over + 0.12 * bump, 0.0, 0.0, |c| {
                     if bump > 0.0 {
                         c.ring(r.inset(-6.0 * bump), 18.0 + 6.0 * bump, 6.0 * bump, accent.alpha(0.3 * (1.0 - bump)));
@@ -738,7 +738,7 @@ impl StartPanel {
                     if v.h > 0.0 {
                     c.clipped(v, |c| c.transformed(0.0, 0.0, 1.0, 0.0, -self.home_scroll, |c| {
                     self.draw_grid(c, f, accent);
-                    if self.compact_home() && !self.compact_all && self.cells.is_empty() {
+                    if ((self.compact_home() && !self.compact_all) || (!self.compact && self.pinned_home && self.tab.is_none() && self.picking.is_none())) && self.cells.is_empty() {
                         let g = self.lay.grid();
                         let msg = t!("Закрепите приложения из списка всех приложений", "Pin apps from All apps", ja: "すべてのアプリからピン留め", pt: "Fixe apps em Todos os apps", zh: "从所有应用中固定应用");
                         c.text_fit(msg, g, Font::new(14.0, 400), MUTED, Align::Center);

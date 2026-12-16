@@ -365,15 +365,18 @@ pub static MEDIA: std::sync::Mutex<Option<Media>> = std::sync::Mutex::new(None);
 fn session() -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as M;
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
-    M::RequestAsync().ok()?.join().ok()?.GetCurrentSession().ok()
+    let manager = M::RequestAsync().ok()?.join().ok()?;
+    crate::now_playing::select_session(&manager)
 }
 
 fn read_media() {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as S;
     let m = session().and_then(|s| {
-        let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+        let p = s.TryGetMediaPropertiesAsync().ok().and_then(|a| a.join().ok());
         let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|st| st == S::Playing);
-        Some(Media { title: p.Title().map(|t| t.to_string()).unwrap_or_default(), artist: p.Artist().map(|t| t.to_string()).unwrap_or_default(), playing })
+        let title = p.as_ref().and_then(|p| p.Title().ok()).map(|t| t.to_string()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| crate::now_playing::source_name(&s));
+        let artist = p.as_ref().and_then(|p| p.Artist().ok()).map(|t| t.to_string()).unwrap_or_default();
+        Some(Media { title, artist, playing })
     });
     *MEDIA.lock().unwrap() = m;
 }
