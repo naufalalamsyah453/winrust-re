@@ -47,6 +47,7 @@ impl StartPanel {
             c.text(t!("Здесь пока ничего нет", "Nothing here yet", ja: "ここにはまだ何もありません", pt: "Nada por aqui ainda", zh: "这里还没有内容"), Rect::new(list.x, list.cy() - 4.0, list.w, 18.0), Font::new(13.0, 500), SOFT, Align::Center);
             c.text(t!("Здесь появятся недавно открытые файлы", "Files you open will show up here", ja: "最近開いたファイルがここに表示されます", pt: "Os arquivos abertos recentemente aparecem aqui", zh: "最近打开的文件会显示在这里"), Rect::new(list.x, list.cy() + 18.0, list.w, 16.0), Font::new(12.0, 400), DIM, Align::Center);
         }
+        c.clipped(list, |c| {
         for (i, r, cap) in rows {
             let day = self.recent[i].day;
             if let Some(y) = cap {
@@ -82,13 +83,8 @@ impl StartPanel {
                 c.text_fit(when, Rect::new(r.x + r.w - 8.0 - 150.0, r.y, 150.0, r.h), Font::new(12.0, 400).tabular(), DIM, Align::End);
             }
         }
-        let n = self.recent_indices().len();
-        let max = self.recent_scroll_max();
-        if max > 0 && n > 0 {
-            let h = (list.h * (n - max) as f32 / n as f32).max(24.0);
-            let y = list.y + 8.0 + (list.h - 16.0 - h) * self.recent_scroll as f32 / max as f32;
-            c.fill(Rect::new(list.x + list.w - 6.0, y, 3.0, h), 1.5, Rgba::white(0.16));
-        }
+        });
+        self.draw_scrollbar(c, f, SCROLL_RECENT);
     }
 
     /// The open folder: the launcher dims behind it and its apps stand in a box that grew out of its tile.
@@ -125,8 +121,11 @@ impl StartPanel {
                 let hot = f.hover(F_CLOSE, 180, EASE);
                 c.circle(x.cx(), x.cy(), 15.0, Rgba::white(0.07 + 0.09 * hot));
                 c.icon(CROSS, (x.cx(), x.cy()), 12.0, 2.4, MUTED.mix(INK, hot), 90.0 * hot);
+                let v = Self::folder_view(b);
+                c.clipped(v, |c| {
                 for (k, app) in apps.iter().enumerate() {
-                    let r = Self::kid_rect(b, cols, k);
+                    let r = self.folder_kid(b, cols, k);
+                    if r.y + r.h < v.y || r.y > v.y + v.h { continue; }
                     let id = KID + k as i32;
                     let hot = f.hover(id, 300, SPRING);
                     let by_keys = self.keys.get() && f.hover == Some(id);
@@ -138,6 +137,8 @@ impl StartPanel {
                     c.transformed(cx, cy, 1.0 + 0.06 * hot, 0.0, -3.0 * hot, |c| Self::draw_art(c, self.art(app), (cx, cy), TILE));
                     c.text_fit(&app.name, Rect::new(r.x + 4.0, r.y + 87.0, r.w - 8.0, 16.0), Font::new(12.5, 500), INK, Align::Center);
                 }
+                });
+                if self.folder.is_some() { self.draw_scrollbar(c, f, SCROLL_FOLDER); }
             });
         });
     }

@@ -98,6 +98,10 @@ const MENU_DIM: i32 = 60_900;
 const UNDO: i32 = 61_000;
 /// The veil itself: a click on it closes the launcher.
 const VEIL: i32 = 62_000;
+const SCROLL_HOME: i32 = 62_001;
+const SCROLL_LIST: i32 = 62_002;
+const SCROLL_RECENT: i32 = 62_003;
+const SCROLL_FOLDER: i32 = 62_004;
 // tween keys that are not item ids
 const K_PAGE: i32 = 70_000;
 const K_FOLDER: i32 = 70_001;
@@ -322,6 +326,9 @@ pub(super) fn set_compact_start(on: bool) {
 pub struct StartPanel {
     compact: bool,
     compact_all: bool,
+    home_scroll: f32,
+    folder_scroll: f32,
+    scroll_drag: Option<(i32, f32)>,
     tabs: Tabs,
     /// The data is made up: nothing of the machine is read, shown or started.
     fixed: bool,
@@ -560,6 +567,9 @@ impl StartPanel {
         let mut p = Self {
             compact: false,
             compact_all: false,
+            home_scroll: 0.0,
+            folder_scroll: 0.0,
+            scroll_drag: None,
             tabs: data.tabs,
             fixed: data.apps.is_some(),
             base: data.apps.unwrap_or_default(),
@@ -673,6 +683,8 @@ impl StartPanel {
 
     fn relay(&mut self) {
         self.lay = if self.compact { Lay::compact(self.screen) } else { Lay::new(self.screen, self.side, self.bar, !self.desks.is_empty()) };
+        // Preserve access to recommendations on a short screen instead of hiding them.
+        self.lay.shelf = true;
         self.lay_chips();
     }
 
@@ -747,7 +759,13 @@ impl StartPanel {
             }
             out
         };
+        if self.compact && self.tab.is_none() && self.picking.is_none() {
+            // All compact apps form one vertical grid, no artificial horizontal pages.
+            self.lay.rows = self.cells.len().div_ceil(self.lay.cols).max(1);
+        }
         self.page = self.page.min(self.pages() - 1);
+        self.home_scroll = self.home_scroll.clamp(0.0, self.home_scroll_max());
+        self.recent_scroll = self.recent_scroll.min(self.recent_scroll_max());
         if let Some(slot) = self.folder
             && self.folder_cell(slot).is_none()
         {
@@ -780,6 +798,8 @@ impl StartPanel {
     fn show_tab(&mut self, tab: Option<usize>) {
         (self.tab, self.page, self.folder, self.grid_t0, self.scope) = (tab, 0, None, None, None);
         self.keys.set(false);
+        self.home_scroll = 0.0;
+        self.folder_scroll = 0.0;
         // what was typed belonged to what was shown before: the picker's narrowing must not turn into a search when it closes
         self.query.clear();
         self.all = false;
@@ -793,6 +813,7 @@ impl StartPanel {
         self.folder = None;
         if self.picking.is_some() {
             self.page = 0;
+            self.home_scroll = 0.0;
             self.fill();
             return;
         }

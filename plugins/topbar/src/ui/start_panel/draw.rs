@@ -334,7 +334,8 @@ impl StartPanel {
         c.clipped(Rect::new(g.x, g.y - 8.0, g.w, g.h + 16.0), |c| {
             for i in 0..self.cells.len() {
                 let r = self.lay.cell(i, page);
-                if r.x + r.w < g.x || r.x > g.x + g.w {
+                let v = self.home_view();
+                if r.x + r.w < g.x || r.x > g.x + g.w || r.y + r.h - self.home_scroll < v.y - 8.0 || r.y - self.home_scroll > v.y + v.h + 8.0 {
                     continue;
                 }
                 // `itA`: each app rises 10 px into place, a row after a row and a column after a column
@@ -640,7 +641,7 @@ impl StartPanel {
         let cy = foot.cy();
         let (name, sub) = (&self.user.0, &self.user.1);
         let (nf, sf) = (Font::new(13.0, 500), Font::new(12.0, 400));
-        let tw = c.measure(name, nf).max(c.measure(sub, sf)).ceil().min(220.0);
+        let tw = c.measure(name, nf).max(c.measure(sub, sf)).ceil().min(220.0).min((foot.w - 160.0).max(1.0));
         self.user_w = 8.0 + 32.0 + 10.0 + tw + 12.0;
         let [user, settings, power] = self.foot_rects();
         c.fill(user, 12.0, Rgba::white(0.1 * f.hover(USER, 200, EASE)));
@@ -733,6 +734,9 @@ impl StartPanel {
                         Some(t) => self.draw_pick_head(c, f, accent, t),
                         None => self.draw_tabs(c, f, accent),
                     }
+                    let v = self.home_view();
+                    if v.h > 0.0 {
+                    c.clipped(v, |c| c.transformed(0.0, 0.0, 1.0, 0.0, -self.home_scroll, |c| {
                     self.draw_grid(c, f, accent);
                     if self.compact_home() && !self.compact_all && self.cells.is_empty() {
                         let g = self.lay.grid();
@@ -750,6 +754,9 @@ impl StartPanel {
                         self.draw_welcome(c, f, accent);
                     } else if self.shelf_shown() {
                         self.draw_shelf(c, f);
+                    }
+                    }));
+                    self.draw_scrollbar(c, f, SCROLL_HOME);
                     }
                 });
             }

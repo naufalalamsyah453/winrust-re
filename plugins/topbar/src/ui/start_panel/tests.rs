@@ -76,10 +76,39 @@ fn compact_start_fits_above_the_bar_and_uses_two_recommendation_columns() {
     let c = p.shelf_card(2);
     assert_eq!(a.y, b.y);
     assert!(b.x > a.x && c.y > a.y);
-    assert!(p.shelf_card(3).y + p.shelf_card(3).h <= p.lay.foot().y);
+    assert_eq!(p.pages(), 1);
     p.fit((800.0, 600.0));
     assert_eq!(p.screen, (720.0, 520.0));
-    assert!(p.lay.grid().y + p.lay.grid().h <= p.lay.foot().y);
+    assert!(p.home_scroll_max() > 0.0);
+    let v = p.home_view();
+    assert!(v.y + v.h <= p.lay.foot().y);
+    p.home_scroll = p.home_scroll_max();
+    assert!(p.shelf_card(3).y + p.shelf_card(3).h - p.home_scroll <= v.y + v.h);
+}
+
+#[test]
+fn compact_start_scrollbar_reaches_the_last_content_at_high_dpi() {
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.5] {
+        let mut p = panel();
+        p.compact = true;
+        p.compact_all = true;
+        p.fit((1920.0 / scale, 1080.0 / scale));
+        let v = p.home_view();
+        assert!(v.h > 0.0 && v.y + v.h <= p.lay.foot().y, "{scale}");
+        if let Some((track, thumb, max)) = p.scroll_geometry(SCROLL_HOME) {
+            assert!(max > 0.0);
+            assert_eq!(p.hit(track.cx(), thumb.cy()), Some(SCROLL_HOME));
+            p.scroll_pointer(SCROLL_HOME, track.y + track.h, thumb.h / 2.0);
+            assert!((p.home_scroll - max).abs() < 0.01);
+            let last = p.shelf_card(3);
+            assert!(last.y + last.h - p.home_scroll <= v.y + v.h + 0.01);
+            p.scroll_pointer(SCROLL_HOME, track.y, thumb.h / 2.0);
+            assert_eq!(p.home_scroll, 0.0);
+        }
+        p.set_query("s".into());
+        let v = p.list_view();
+        assert!(v.y + v.h <= p.lay.foot().y, "{scale}");
+    }
 }
 
 #[test]

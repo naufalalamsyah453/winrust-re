@@ -39,6 +39,11 @@ impl Content for StartPanel {
         };
         self.relay();
         self.fill();
+        if let Some(slot) = self.folder {
+            if let Some((b, cols, _)) = self.folder_box(slot) {
+                self.folder_scroll = self.folder_scroll.clamp(0.0, self.folder_scroll_max(slot, b, cols));
+            }
+        }
         if self.searching() {
             // the list's window is this screen's now: what the keys are on (a preview's `sel`) stays in it
             self.lay_list();
@@ -122,7 +127,13 @@ impl Content for StartPanel {
                     }
                 }
                 Some(h) if self.searching() && (QUICK..QUICK + 4).contains(&h) => self.sel = 0,
-                Some(h) if (0..self.cells.len() as i32).contains(&h) && self.folder.is_none() => self.page = h as usize / self.lay.per_page(),
+                Some(h) if (0..self.cells.len() as i32).contains(&h) && self.folder.is_none() => {
+                    self.page = h as usize / self.lay.per_page();
+                    if self.keys.get() { self.reveal_home(h as usize); }
+                }
+                Some(h) if (KID..F_CLOSE).contains(&h) && self.keys.get() => {
+                    if let Some(slot) = self.folder { self.reveal_folder(slot, (h - KID) as usize); }
+                }
                 Some(h) if (R_OPEN..R_FOLDER).contains(&h) && self.recent_view => {
                     // a row the keys reached beyond the list's foot: the list scrolls until it is in view
                     let (i, order) = ((h - R_OPEN) as usize, self.recent_indices());
@@ -190,7 +201,9 @@ impl Content for StartPanel {
             if Rect::new(b.x + 64.0, b.y + 18.0, b.w - 128.0, 36.0).contains(x, y) {
                 return Some(F_TITLE);
             }
-            return Some((0..n).find(|&k| Self::kid_rect(b, cols, k).contains(x, y)).map_or(F_BOX, |k| KID + k as i32));
+            if self.scroll_hit(SCROLL_FOLDER, x, y) { return Some(SCROLL_FOLDER); }
+            if !Self::folder_view(b).contains(x, y) { return Some(F_BOX); }
+            return Some((0..n).find(|&k| self.folder_kid(b, cols, k).contains(x, y)).map_or(F_BOX, |k| KID + k as i32));
         }
         let (tiles, add) = self.desk_rects();
         let in_row = self.desk_row().contains(x, y);
@@ -211,6 +224,7 @@ impl Content for StartPanel {
             return foot;
         }
         if self.searching() {
+            if self.scroll_hit(SCROLL_LIST, x, y) { return Some(SCROLL_LIST); }
             return Some(self.list_hit(x, y).unwrap_or(VEIL));
         }
         if self.recent_view {
@@ -220,8 +234,9 @@ impl Content for StartPanel {
             if let Some(k) = self.filter_rects.iter().position(|r| r.contains(x, y)) {
                 return Some(FILTER + k as i32);
             }
+            if self.scroll_hit(SCROLL_RECENT, x, y) { return Some(SCROLL_RECENT); }
             for (i, r, _) in self.recent_rows() {
-                if r.contains(x, y) {
+                if self.list_rect().contains(x, y) && r.contains(x, y) {
                     return Some(self.row_buttons(i, r).into_iter().find(|(_, b)| b.contains(x, y)).map_or(R_OPEN + i as i32, |(id, _)| id));
                 }
             }
@@ -237,6 +252,11 @@ impl Content for StartPanel {
             (None, Some(Some(i))) => return Some(if matches!(self.edit, Edit::Rename { tab, .. } if tab + 1 == i) { EDIT } else { TAB + i as i32 }),
             _ => {}
         }
+        if self.scroll_hit(SCROLL_HOME, x, y) { return Some(SCROLL_HOME); }
+        if !self.home_view().contains(x, y) {
+            return Some(VEIL);
+        }
+        let y = y + self.home_scroll;
         if self.empty_tab() && self.choose_rect().contains(x, y) {
             return Some(CHOOSE);
         }
@@ -260,7 +280,7 @@ impl Content for StartPanel {
                 return Some(RECENT + n as i32);
             }
         }
-        Some(VEIL)
+        Some(if self.home_scroll_max() > 0.0 { F_BOX } else { VEIL })
     }
 
     fn click(&mut self, id: i32, b: Button, cx: &mut Cx) {
@@ -293,6 +313,13 @@ impl Content for StartPanel {
             }
         }
         match id {
+            SCROLL_HOME | SCROLL_LIST | SCROLL_RECENT | SCROLL_FOLDER if b == Button::Left => {
+                if let Some((_, thumb, _)) = self.scroll_geometry(id) {
+                    let grab = if thumb.contains(at.0, at.1) { at.1 - thumb.y } else { thumb.h / 2.0 };
+                    self.scroll_drag = Some((id, grab));
+                    self.scroll_pointer(id, at.1, grab);
+                }
+            }
             VEIL => cx.close(),
             UNDO => self.undo(),
             FIELD => self.focus = true,
@@ -337,7 +364,10 @@ impl Content for StartPanel {
             n if (DESK_ID..NEW_DESK).contains(&n) && b == Button::Right && self.desk_walls => self.open_menu(MenuOf::Desk((n - DESK_ID) as usize), at),
             n if (DESK_ID..NEW_DESK).contains(&n) => self.go_desk((n - DESK_ID) as usize, cx),
             n if (FILTER..FILTER + 4).contains(&n) => (self.recent_filter, self.recent_scroll) = ((n - FILTER) as usize, 0),
-            n if (DOT..PICK_DONE).contains(&n) => self.page = ((n - DOT) as usize).min(self.pages() - 1),
+            n if (DOT..PICK_DONE).contains(&n) => {
+                self.page = ((n - DOT) as usize).min(self.pages() - 1);
+                self.home_scroll = 0.0;
+            }
             n if (RECENT..RECENT + 4).contains(&n) => self.open_recent((n - RECENT) as usize, cx),
             n if (RESULT..BACK).contains(&n) => {
                 self.sel = (n - RESULT) as usize;
@@ -433,6 +463,10 @@ impl Content for StartPanel {
     /// The pointer moves with the button down on an app: past six pixels it is a drag, and the app follows the pointer over
     /// the chips and the other apps.
     fn drag(&mut self, _id: i32, x: f32, y: f32) {
+        if let Some((id, grab)) = self.scroll_drag {
+            self.scroll_pointer(id, y, grab);
+            return;
+        }
         if self.compact_home() {
             // Compact mode does not create folder tiles by dragging one app onto another.
             return;
@@ -452,6 +486,7 @@ impl Content for StartPanel {
     }
 
     fn released(&mut self, _id: i32, cx: &mut Cx) {
+        if self.scroll_drag.take().is_some() { return; }
         let Some(d) = self.drag.take() else { return };
         if !d.live {
             return self.activate(d.cell, cx);
@@ -582,7 +617,12 @@ impl Content for StartPanel {
             return true;
         }
         if plain && (vk == VK_PRIOR || vk == VK_NEXT) {
-            self.page = if vk == VK_PRIOR { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
+            if self.home_scroll_max() > 0.0 {
+                let step = self.home_view().h.max(1.0);
+                self.home_scroll = (self.home_scroll + if vk == VK_PRIOR { -step } else { step }).clamp(0.0, self.home_scroll_max());
+            } else {
+                self.page = if vk == VK_PRIOR { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
+            }
             return true;
         }
         false
@@ -638,7 +678,13 @@ impl Content for StartPanel {
     }
 
     fn wheel(&mut self, x: f32, y: f32, up: bool) {
-        if self.menu.is_some() || self.folder.is_some() {
+        if self.menu.is_some() { return; }
+        if let Some(slot) = self.folder {
+            if let Some((b, cols, _)) = self.folder_box(slot) {
+                if b.contains(x, y) {
+                    self.folder_scroll = (self.folder_scroll + if up { -96.0 } else { 96.0 }).clamp(0.0, self.folder_scroll_max(slot, b, cols));
+                }
+            }
             return;
         }
         if self.searching() {
@@ -655,8 +701,13 @@ impl Content for StartPanel {
             // a row of more chips than fit scrolls sideways
             let room = self.lay.tabs_row().w - 16.0;
             self.tabs_scroll = (self.tabs_scroll + if up { -120.0 } else { 120.0 }).clamp(0.0, (self.chips_w - room).max(0.0));
-        } else if self.lay.grid().contains(x, y) && self.wheel_gate.turn(super::anim::now_ms()) {
-            self.page = if up { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
+        } else if self.home_view().contains(x, y) {
+            let max = self.home_scroll_max();
+            if max > 0.0 {
+                self.home_scroll = (self.home_scroll + if up { -96.0 } else { 96.0 }).clamp(0.0, max);
+            } else if self.lay.grid().contains(x, y) && self.wheel_gate.turn(super::anim::now_ms()) {
+                self.page = if up { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
+            }
         }
     }
 

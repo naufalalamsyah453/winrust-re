@@ -29,6 +29,7 @@ impl StartPanel {
     pub(super) fn open_folder(&mut self, slot: usize, rename: bool) {
         let Some((_, name, _)) = self.folder_cell(slot) else { return };
         let name = name.to_string();
+        if self.folder != Some(slot) { self.folder_scroll = 0.0; }
         (self.folder, self.folder_was, self.menu) = (Some(slot), Some(slot), None);
         if rename {
             (self.edit, self.all) = (Edit::Folder { name }, true);

@@ -536,10 +536,10 @@ impl StartPanel {
         let f = self.field();
         let top = self.pills_y() + PILL_H + if self.alt.is_some() { 40.0 } else { 0.0 } + 8.0;
         let bottom = (top + 500.0).min(self.lay.foot().y - 8.0);
-        Rect::new(f.x - 8.0, top, f.w + 16.0, (bottom - top).max(120.0))
+        Rect::new(f.x - 8.0, top, f.w + 16.0, (bottom - top).max(0.0))
     }
 
-    fn scroll_max(&self) -> f32 {
+    pub(super) fn list_scroll_max(&self) -> f32 {
         (self.list_h - self.list_view().h).max(0.0)
     }
 
@@ -562,20 +562,22 @@ impl StartPanel {
             let n = sec.items.len();
             match sec.kind {
                 Some(Kind::App) => {
-                    let cw = (w + 8.0) / 8.0;
-                    spots.extend((0..n).map(|i| Rect::new(x0 - 4.0 + (i % 8) as f32 * cw, y + (i / 8) as f32 * APP_ROW, cw, APP_ROW)));
-                    y += n.div_ceil(8) as f32 * APP_ROW;
+                    let cols = (((w + 8.0) / 90.0).floor() as usize).clamp(1, 8);
+                    let cw = (w + 8.0) / cols as f32;
+                    spots.extend((0..n).map(|i| Rect::new(x0 - 4.0 + (i % cols) as f32 * cw, y + (i / cols) as f32 * APP_ROW, cw, APP_ROW)));
+                    y += n.div_ceil(cols) as f32 * APP_ROW;
                 }
                 Some(_) => {
-                    let cw = (w - 2.0 * CARD.1) / 3.0;
-                    spots.extend((0..n).map(|i| Rect::new(x0 + (i % 3) as f32 * (cw + CARD.1), y + (i / 3) as f32 * (CARD.0 + CARD.1), cw, CARD.0)));
-                    y += n.div_ceil(3) as f32 * (CARD.0 + CARD.1) - CARD.1;
+                    let cols = (((w + CARD.1) / 210.0).floor() as usize).clamp(1, 3);
+                    let cw = (w - (cols - 1) as f32 * CARD.1) / cols as f32;
+                    spots.extend((0..n).map(|i| Rect::new(x0 + (i % cols) as f32 * (cw + CARD.1), y + (i / cols) as f32 * (CARD.0 + CARD.1), cw, CARD.0)));
+                    y += n.div_ceil(cols) as f32 * (CARD.0 + CARD.1) - CARD.1;
                 }
                 None => {
                     // the chips run on and wrap; a chip is as wide as its name (300 at most)
                     let (mut x, mut row) = (0.0, 0.0);
                     for hit in &self.found.flat[sec.items.clone()] {
-                        let cw = (6.0 + 24.0 + 8.0 + self.text_w(&hit.name).min(300.0) + 14.0).ceil();
+                        let cw = (6.0 + 24.0 + 8.0 + self.text_w(&hit.name).min(300.0) + 14.0).ceil().min(w);
                         if x > 0.0 && x + cw > w {
                             (x, row) = (0.0, row + 1.0);
                         }
@@ -588,12 +590,13 @@ impl StartPanel {
         }
         self.spots = spots;
         self.list_h = y + 30.0;
-        self.list_scroll = self.list_scroll.clamp(0.0, self.scroll_max());
+        self.list_scroll = self.list_scroll.clamp(0.0, self.list_scroll_max());
     }
 
     /// How much of the window's lower and upper edge fades out (`FADE`) while there is more of the list beyond it.
     pub(super) fn list_fades(&self, scroll: f32) -> (f32, f32) {
-        if self.scroll_max() <= 0.0 { (0.0, 0.0) } else { (scroll.clamp(0.0, FADE), FADE) }
+        let fade = FADE.min(self.list_view().h / 6.0);
+        if self.list_scroll_max() <= 0.0 { (0.0, 0.0) } else { (scroll.clamp(0.0, fade), fade) }
     }
 
     /// Scrolls the list until the item the keys are on is whole in its window, clear of the edges that fade: going up, with
@@ -606,17 +609,20 @@ impl StartPanel {
             Some((first_row, y)) if first_row == r.y => y,
             _ => r.y,
         };
-        if top - FADE < self.list_scroll {
-            self.list_scroll = top - FADE - 4.0;
-        } else if r.y + r.h + FADE > self.list_scroll + v.h {
-            self.list_scroll = r.y + r.h + FADE + 4.0 - v.h;
+        let fade = FADE.min(v.h / 6.0);
+        if r.h + 2.0 * fade > v.h {
+            self.list_scroll = r.y - fade;
+        } else if top - fade < self.list_scroll {
+            self.list_scroll = top - fade - 4.0;
+        } else if r.y + r.h + fade > self.list_scroll + v.h {
+            self.list_scroll = r.y + r.h + fade + 4.0 - v.h;
         }
-        self.list_scroll = self.list_scroll.clamp(0.0, self.scroll_max());
+        self.list_scroll = self.list_scroll.clamp(0.0, self.list_scroll_max());
     }
 
     /// The wheel over the list.
     pub(super) fn scroll_list(&mut self, up: bool) {
-        self.list_scroll = (self.list_scroll + if up { -96.0 } else { 96.0 }).clamp(0.0, self.scroll_max());
+        self.list_scroll = (self.list_scroll + if up { -96.0 } else { 96.0 }).clamp(0.0, self.list_scroll_max());
     }
 
     /// The quick buttons of the top hit, left of its main one, each with its icon and how it opens the hit: an app as
@@ -1059,7 +1065,9 @@ impl StartPanel {
             c.text(&text, Rect::new(r.x + 35.0, r.y, w - 35.0, r.h), font, MUTED, Align::Start);
         }
         let v = self.list_view();
-        let scroll = f.tween(K_LIST, 0, self.list_scroll, 180, EASE);
+        // Exact scroll position keeps the thumb, drawing, and hit testing in sync.
+        let scroll = self.list_scroll;
+        if v.h <= 0.0 { return; }
         // The list is kept to its window; sideways a card's shadow has all the room it wants. A list taller than the window
         // fades out at the lower edge (the design's `mask-image`), and at the upper one once it is scrolled: that there is
         // more is seen, and nothing is ever cut in half.
@@ -1095,5 +1103,6 @@ impl StartPanel {
                 }
             });
         });
+        self.draw_scrollbar(c, f, SCROLL_LIST);
     }
 }

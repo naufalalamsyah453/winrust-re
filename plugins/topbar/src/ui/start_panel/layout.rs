@@ -24,7 +24,7 @@ impl Lay {
             Side::Left => Rect::new(bar, 0.0, screen.0 - bar, screen.1),
             Side::Right => Rect::new(0.0, 0.0, screen.0 - bar, screen.1),
         };
-        let cols = (((area.w - 48.0) / CELL).floor() as usize).clamp(4, 8);
+        let cols = (((area.w - 48.0) / CELL).floor() as usize).clamp(1, 8);
         let need = |desks: bool, rows: usize, shelf: bool| {
             28.0 + if desks { DESKS_H + 28.0 } else { 0.0 } + FIELD_H + 12.0 + 44.0 + 16.0 + rows as f32 * CELL + 26.0 + if shelf { 12.0 + 94.0 } else { 0.0 } + 12.0 + 48.0 + 16.0
         };
@@ -45,7 +45,7 @@ impl Lay {
     /// Windows 11-like floating launcher: app grid, two-column recommendations and account footer.
     pub(super) fn compact(screen: (f32, f32)) -> Self {
         let area = Rect::new(0.0, 0.0, screen.0, screen.1);
-        let cols = (((area.w - 32.0) / CELL).floor() as usize).clamp(2, 6);
+        let cols = (((area.w - 32.0) / CELL).floor() as usize).clamp(1, 6);
         let need = |rows: usize, shelf: bool| 24.0 + FIELD_H + 12.0 + 44.0 + 16.0 + rows as f32 * CELL + 26.0 + if shelf { 168.0 } else { 0.0 } + 12.0 + 48.0 + 16.0;
         let mut rows = 3;
         while rows > 1 && need(rows, true) > area.h { rows -= 1; }
@@ -68,23 +68,26 @@ impl Lay {
 
     /// The width of the recent files, the picker's head and the foot.
     pub(super) fn wide(&self) -> f32 {
-        WIDE.min(self.grid_w() - 56.0)
+        WIDE.min((self.area.w - 24.0).max(1.0)).min((self.grid_w() - 56.0).max(96.0))
     }
 
     pub(super) fn field(&self) -> Rect {
-        let w = FIELD_W.min(self.area.w - 32.0);
-        Rect::new(self.cx - w / 2.0, self.top + if self.desks { DESKS_H + 28.0 } else { 0.0 }, w, FIELD_H)
+        let w = FIELD_W.min((self.area.w - 32.0).max(1.0));
+        let short = self.area.h < 400.0;
+        let top = if short { self.area.y + 8.0 } else { self.top };
+        Rect::new(self.cx - w / 2.0, top + if self.desks { DESKS_H + 28.0 } else { 0.0 }, w, if short { 44.0 } else { FIELD_H })
     }
 
     /// The row of chips: 12 under the field, 44 high.
     pub(super) fn tabs_row(&self) -> Rect {
         let f = self.field();
-        Rect::new(self.cx - self.grid_w() / 2.0, f.y + f.h + 12.0, self.grid_w(), 44.0)
+        let gap = if self.area.h < 400.0 { 6.0 } else { 12.0 };
+        Rect::new(self.cx - self.grid_w() / 2.0, f.y + f.h + gap, self.grid_w(), 44.0)
     }
 
     pub(super) fn grid(&self) -> Rect {
         let t = self.tabs_row();
-        Rect::new(t.x, t.y + t.h + 16.0, self.grid_w(), self.rows as f32 * CELL)
+        Rect::new(t.x, t.y + t.h + if self.area.h < 400.0 { 8.0 } else { 16.0 }, self.grid_w(), self.rows as f32 * CELL)
     }
 
     /// The box of cell `i` when the pages stand at `page` (a fraction while they slide).
@@ -107,6 +110,110 @@ impl Lay {
 
 impl StartPanel {
     // ---- geometry ----
+
+    /// Scrollable body below the fixed search and tabs and above the fixed footer.
+    pub(super) fn home_view(&self) -> Rect {
+        let a = self.lay.area;
+        let top = self.lay.grid().y - 8.0;
+        Rect::new(a.x, top, a.w, (self.lay.foot().y - 8.0 - top).max(0.0))
+    }
+
+    pub(super) fn home_scroll_max(&self) -> f32 {
+        let g = self.lay.grid();
+        let mut end = g.y + g.h + if self.pages() > 1 { 26.0 } else { 0.0 };
+        if self.empty_tab() {
+            end = end.max(self.empty_top() + 190.0);
+        }
+        if self.lay.shelf && self.welcome() {
+            end = end.max(self.shelf_head().y + 118.0);
+        } else if self.shelf_shown() {
+            let head = self.shelf_head();
+            let bottom = if self.recent.is_empty() { head.y + 94.0 } else {
+                let r = self.shelf_card(self.recent.len().min(4) - 1);
+                r.y + r.h
+            };
+            end = end.max(bottom);
+        }
+        let v = self.home_view();
+        (end + 8.0 - v.y - v.h).max(0.0)
+    }
+
+    pub(super) fn reveal_home(&mut self, i: usize) {
+        let r = self.lay.cell(i, self.page as f32);
+        let v = self.home_view();
+        self.home_scroll = Self::reveal_scroll(self.home_scroll, r.y, r.y + r.h, v, self.home_scroll_max());
+    }
+
+    fn reveal_scroll(offset: f32, top: f32, bottom: f32, view: Rect, max: f32) -> f32 {
+        let next = if top < view.y + offset || bottom - top > view.h { top - view.y }
+            else if bottom > view.y + view.h + offset { bottom - view.y - view.h } else { offset };
+        next.clamp(0.0, max)
+    }
+
+    /// (viewport, maximum offset, current offset). Recent uses row indices; the other views use DIPs.
+    pub(super) fn scroll_spec(&self, id: i32) -> Option<(Rect, f32, f32)> {
+        let (mut v, max, offset) = match id {
+            SCROLL_HOME => (self.home_view(), self.home_scroll_max(), self.home_scroll),
+            SCROLL_LIST => (self.list_view(), self.list_scroll_max(), self.list_scroll),
+            SCROLL_RECENT => (self.list_rect(), self.recent_scroll_max() as f32, self.recent_scroll as f32),
+            SCROLL_FOLDER => {
+                let slot = self.folder.or(self.folder_was)?;
+                let (b, cols, _) = self.folder_box(slot)?;
+                (Self::folder_view(b), self.folder_scroll_max(slot, b, cols), self.folder_scroll)
+            }
+            _ => return None,
+        };
+        if max <= 0.0 || v.h <= 1.0 { return None; }
+        // Put the handle in the right gutter, never over the last application.
+        if id == SCROLL_HOME {
+            let g = self.lay.grid();
+            let a = self.lay.area;
+            let right = (g.x + g.w + 12.0).min(a.x + a.w - 6.0);
+            v.x = right - 12.0;
+            v.w = 12.0;
+        } else {
+            v.x += v.w - 12.0;
+            v.w = 12.0;
+        }
+        Some((v, max, offset.clamp(0.0, max)))
+    }
+
+    pub(super) fn scroll_geometry(&self, id: i32) -> Option<(Rect, Rect, f32)> {
+        let (v, max, offset) = self.scroll_spec(id)?;
+        let track = Rect::new(v.x, v.y + 2.0, v.w, (v.h - 4.0).max(1.0));
+        let ratio = if id == SCROLL_RECENT {
+            let n = self.recent_indices().len().max(1) as f32;
+            ((n - max) / n).clamp(0.0, 1.0)
+        } else { v.h / (v.h + max) };
+        let h = (track.h * ratio).max(20.0).min(track.h);
+        let thumb = Rect::new(track.x, track.y + (track.h - h) * offset / max, track.w, h);
+        Some((track, thumb, max))
+    }
+
+    pub(super) fn scroll_hit(&self, id: i32, x: f32, y: f32) -> bool {
+        self.scroll_geometry(id).is_some_and(|(track, _, _)| track.contains(x, y))
+    }
+
+    pub(super) fn scroll_pointer(&mut self, id: i32, y: f32, grab: f32) {
+        let Some((track, thumb, max)) = self.scroll_geometry(id) else { return };
+        let travel = track.h - thumb.h;
+        let offset = if travel > 0.0 { ((y - track.y - grab) / travel).clamp(0.0, 1.0) * max } else { 0.0 };
+        match id {
+            SCROLL_HOME => self.home_scroll = offset,
+            SCROLL_LIST => self.list_scroll = offset,
+            SCROLL_RECENT => self.recent_scroll = offset.round() as usize,
+            SCROLL_FOLDER => self.folder_scroll = offset,
+            _ => {}
+        }
+    }
+
+    pub(super) fn draw_scrollbar(&self, c: &mut Canvas<'_>, f: &mut Frame<'_>, id: i32) {
+        if let Some((track, thumb, _)) = self.scroll_geometry(id) {
+            let hot = f.hover(id, 120, EASE);
+            c.fill(Rect::new(track.cx() - 2.0, track.y, 4.0, track.h), 2.0, Rgba::white(0.09));
+            c.fill(Rect::new(thumb.cx() - 2.0 - hot, thumb.y, 4.0 + 2.0 * hot, thumb.h), 3.0, Rgba::white(0.35 + 0.25 * hot));
+        }
+    }
 
     /// The width of the row of desktops with the "new desktop" tile.
     pub(super) fn desks_w(&self) -> f32 {
@@ -300,7 +407,7 @@ impl StartPanel {
     /// The top of the "this tab is empty" block (190 high) in the middle of the grid.
     pub(super) fn empty_top(&self) -> f32 {
         let g = self.lay.grid();
-        (g.cy() - 95.0).round()
+        (g.cy() - 95.0).round().max(g.y)
     }
 
     pub(super) fn choose_rect(&self) -> Rect {
@@ -322,7 +429,7 @@ impl StartPanel {
     pub(super) fn list_rect(&self) -> Rect {
         let (row, foot) = (self.lay.tabs_row(), self.lay.foot());
         let y = row.y + row.h + 10.0;
-        Rect::new(self.lay.cx - self.lay.wide() / 2.0, y, self.lay.wide(), (foot.y - 12.0 - y).clamp(120.0, 472.0))
+        Rect::new(self.lay.cx - self.lay.wide() / 2.0, y, self.lay.wide(), (foot.y - 12.0 - y).clamp(0.0, 472.0))
     }
 
     pub(super) fn recent_indices(&self) -> Vec<usize> {
@@ -342,10 +449,11 @@ impl StartPanel {
                 y += 30.0;
                 day = Some(self.recent[i].day);
             }
-            if y + 52.0 > list.y + list.h - 6.0 {
+            // A partial last row is allowed; the renderer clips it and it remains reachable by scrolling.
+            if y >= list.y + list.h - 6.0 || (!out.is_empty() && y + 52.0 > list.y + list.h - 6.0) {
                 break;
             }
-            out.push((i, Rect::new(list.x + 8.0, y, list.w - 16.0, 52.0), cap));
+            out.push((i, Rect::new(list.x + 8.0, y, (list.w - 24.0).max(1.0), 52.0), cap));
             y += 52.0;
         }
         out
@@ -374,17 +482,41 @@ impl StartPanel {
     pub(super) fn folder_box(&self, slot: usize) -> Option<(Rect, usize, (f32, f32))> {
         let (i, _, apps) = self.folder_cell(slot)?;
         let n = apps.len();
-        let cols = if n == 3 { 3 } else if n <= 4 { 2 } else if n <= 9 { 3 } else { 4 };
-        let rows = n.div_ceil(cols).max(1);
-        let (w, h) = (cols as f32 * 128.0 + 48.0, 78.0 + rows as f32 * CELL);
         let (g, a) = (self.lay.grid(), self.lay.area);
-        let top = (g.cy() - h / 2.0).min(a.y + a.h - h - 24.0).max(a.y + 24.0);
-        let cell = self.lay.cell(i, self.page as f32);
+        let cols: usize = if n == 3 { 3 } else if n <= 4 { 2 } else if n <= 9 { 3 } else { 4 };
+        let cols = cols.min((((a.w - 72.0) / 128.0).floor() as usize).max(1));
+        let rows = n.div_ceil(cols).max(1);
+        let (w, h) = ((cols as f32 * 128.0 + 48.0).min((a.w - 16.0).max(1.0)), (78.0 + rows as f32 * CELL).min((a.h - 24.0).max(1.0)));
+        let top = (g.cy() - h / 2.0).min(a.y + a.h - h - 12.0).max(a.y + 12.0);
+        let mut cell = self.lay.cell(i, self.page as f32);
+        cell.y -= self.home_scroll;
         Some((Rect::new((self.lay.cx - w / 2.0).round(), top.round(), w, h), cols, (cell.cx(), cell.y + 45.0)))
     }
 
     pub(super) fn kid_rect(b: Rect, cols: usize, k: usize) -> Rect {
         Rect::new(b.x + 24.0 + (k % cols) as f32 * 128.0, b.y + 14.0 + 44.0 + 4.0 + (k / cols) as f32 * CELL, 128.0, CELL)
+    }
+
+    pub(super) fn folder_view(b: Rect) -> Rect {
+        Rect::new(b.x, b.y + 62.0, b.w - 8.0, (b.h - 78.0).max(0.0))
+    }
+
+    pub(super) fn folder_scroll_max(&self, slot: usize, b: Rect, cols: usize) -> f32 {
+        let n = self.folder_cell(slot).map_or(0, |f| f.2.len());
+        (n.div_ceil(cols) as f32 * CELL - Self::folder_view(b).h).max(0.0)
+    }
+
+    pub(super) fn folder_kid(&self, b: Rect, cols: usize, k: usize) -> Rect {
+        let mut r = Self::kid_rect(b, cols, k);
+        r.y -= self.folder_scroll;
+        r
+    }
+
+    pub(super) fn reveal_folder(&mut self, slot: usize, i: usize) {
+        if let Some((b, cols, _)) = self.folder_box(slot) {
+            let r = Self::kid_rect(b, cols, i);
+            self.folder_scroll = Self::reveal_scroll(self.folder_scroll, r.y, r.y + r.h, Self::folder_view(b), self.folder_scroll_max(slot, b, cols));
+        }
     }
 
     // the menu
@@ -447,6 +579,10 @@ impl StartPanel {
             Some(Some(i)) => return (i > 0).then(|| Drop::Tab(i - 1)),
             None => {}
         }
+        if !self.home_view().contains(x, y) {
+            return None;
+        }
+        let y = y + self.home_scroll;
         if !self.lay.grid().contains(x, y) {
             return None;
         }
