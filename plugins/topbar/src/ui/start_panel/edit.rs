@@ -205,6 +205,15 @@ impl StartPanel {
         MenuRow::Item { icon: if on { G_BAR_UNPIN } else { G_BAR_PIN }, label: crate::pins::pin_bar_label(on).to_string(), act: Act::BarPin(app.clone()), danger: false, on: false, hint: "" }
     }
 
+    fn start_pin_row(&self, app: &App) -> MenuRow {
+        let label = if apps::start_pinned(&key_of(app)) {
+            t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除")
+        } else {
+            t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单")
+        };
+        MenuRow::Item { icon: G_PIN, label: label.to_string(), act: Act::Pin(app.clone()), danger: false, on: false, hint: "" }
+    }
+
     /// The rows of a menu, as the design lists them (an app of the grid: Open, two submenus, Uninstall; an app the search found: the
     /// flat menu with as administrator, the file's place, the pin and the tabs).
     fn menu_of(&self, of: &MenuOf) -> Vec<MenuRow> {
@@ -222,6 +231,7 @@ impl StartPanel {
                     Some(slot) => v.push(item(G_OUT, t!("Убрать из папки", "Remove from folder", ja: "フォルダーから出す", pt: "Remover da pasta", zh: "移出文件夹"), Act::RemoveFromFolder(*slot, app.clone()))),
                     None => v.push(MenuRow::Sub { icon: G_FOLDER, label: t!("Переместить в папку", "Move to folder", ja: "フォルダーに移動", pt: "Mover para a pasta", zh: "移到文件夹").to_string(), note: String::new(), of: SubOf::Folders }),
                 }
+                v.push(self.start_pin_row(app));
                 v.push(self.bar_row(app));
                 // a destructive row stands apart, in the danger colour (as "Delete tab" does)
                 if let Some(r) = (self.removal)(app) {
@@ -240,12 +250,7 @@ impl StartPanel {
                 if apps::has_place(app) {
                     v.push(item(G_REVEAL, t!("Расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在位置"), Act::Reveal(app.clone())));
                 }
-                let label = if apps::start_pinned(&key_of(app)) {
-                    t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除")
-                } else {
-                    t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单")
-                };
-                v.push(item(G_PIN, label, Act::Pin(app.clone())));
+                v.push(self.start_pin_row(app));
                 v.push(self.bar_row(app));
                 if !self.tabs.tabs.is_empty() {
                     v.push(MenuRow::Rule);

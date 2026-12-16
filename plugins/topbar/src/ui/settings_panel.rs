@@ -134,6 +134,8 @@ const SHOT_COPY: i32 = 990;
 const REC_RES: i32 = 1000;
 const REC_BITRATE: i32 = 1010;
 const REC_INTERNAL: i32 = 1020;
+const SHOT_NOTIFY: i32 = 1021;
+const REC_NOTIFY: i32 = 1022;
 const START_LAYOUT: i32 = 697; // + 0 fullscreen, 1 Windows 11
 const ISLAND_SHAPE: i32 = 695; // + 0 island, 1 notch
 const CANCEL: i32 = 700;
@@ -982,10 +984,12 @@ impl SettingsPanel {
                 ],
             }, Grp { title: "Screenshot", rows: vec![
                 R::Seg { base: SHOT_COPY, label: "Copy selection shortcut", opts: vec!["Ctrl+C", "Ctrl+Shift+C", "Alt+C"], cur: usize::from(capture.copy_key) },
+                sw(SHOT_NOTIFY, "Screenshot notifications", "Show a notification after a successful capture", capture.notify),
             ] }, Grp { title: "Screen recording", rows: vec![
                 R::Seg { base: REC_RES, label: "Maximum resolution", opts: vec!["Native", "720p", "1080p", "1440p"], cur: [0, 720, 1080, 1440].iter().position(|&n| n == capture.resolution).unwrap_or(0) },
                 R::Seg { base: REC_BITRATE, label: "Video bitrate (Mbps)", opts: vec!["Auto", "4", "8", "16", "24"], cur: [0, 4, 8, 16, 24].iter().position(|&n| n == capture.bitrate).unwrap_or(0) },
                 sw(REC_INTERNAL, "System audio", "Record audio from the default playback device", capture.internal),
+                sw(REC_NOTIFY, "Recording notifications", "Show a notification when the video is saved", capture.rec_notify),
             ] }],
         };
         let system = Cat {
@@ -1552,6 +1556,12 @@ impl Content for SettingsPanel {
             }
             i if (REC_BITRATE..REC_BITRATE + 5).contains(&i) => {
                 let mut o = crate::snip::load_opts(); o.bitrate = [0, 4, 8, 16, 24][(i - REC_BITRATE) as usize]; crate::snip::save_opts(&o);
+            }
+            SHOT_NOTIFY => {
+                let mut o = crate::snip::load_opts(); o.notify = !o.notify; crate::snip::save_opts(&o);
+            }
+            REC_NOTIFY => {
+                let mut o = crate::snip::load_opts(); o.rec_notify = !o.rec_notify; crate::snip::save_opts(&o);
             }
             REC_INTERNAL => {
                 let mut o = crate::snip::load_opts(); o.internal = !o.internal; crate::snip::save_opts(&o);

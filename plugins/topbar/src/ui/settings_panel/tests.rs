@@ -107,7 +107,7 @@ fn every_setting_of_the_old_pages_is_on_a_page() {
     assert_eq!(on(Page::Widgets)[..5], [ISLAND, ISLAND_SHAPE, ISLAND_FOLD, BEHAVIOR + 8, BEHAVIOR + 9]); // the island; processor, memory; then the graph and the other monitors' tray
     assert_eq!((on(Page::Widgets).len(), on(Page::Widgets)[6]), (7, BEHAVIOR + 11));
     assert_eq!(on(Page::Windows), [BEHAVIOR + 4, TILE, BEHAVIOR + 3, BEHAVIOR + 5, BEHAVIOR + 6, BEHAVIOR + 18, BEHAVIOR + 19, ANIM]); // + 18: never combine, + 19: End process
-    assert_eq!(on(Page::Keys), [ALT_SPACE, 0, 0, BEHAVIOR + 7, SHOT_COPY, REC_RES, REC_BITRATE, REC_INTERNAL]); // Ctrl+Shift+Esc and Win+V are the installer's
+    assert_eq!(on(Page::Keys), [ALT_SPACE, 0, 0, BEHAVIOR + 7, SHOT_COPY, SHOT_NOTIFY, REC_RES, REC_BITRATE, REC_INTERNAL, REC_NOTIFY]); // Ctrl+Shift+Esc and Win+V are the installer's
     assert_eq!(on(Page::System), [0; 4]);
     assert_eq!(on(Page::Help), [OPEN_LOG, RESTART, GO_RESET]);
 }

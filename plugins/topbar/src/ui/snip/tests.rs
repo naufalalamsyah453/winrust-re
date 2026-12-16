@@ -46,7 +46,7 @@ fn the_monitor_of_a_point_and_the_window_under_it() {
 
 #[test]
 fn the_choices_survive_a_round_trip_and_bad_lines_keep_the_defaults() {
-    let o = Opts { kind: Kind::Rec, mode: Mode::Window, clip: false, save: true, notify: false, delay: 5, mic: false, countdown: 0, internal: true, resolution: 1080, bitrate: 8, copy_key: 1 };
+    let o = Opts { kind: Kind::Rec, mode: Mode::Window, clip: false, save: true, notify: false, rec_notify: true, delay: 5, mic: false, countdown: 0, internal: true, resolution: 1080, bitrate: 8, copy_key: 1 };
     assert_eq!(Opts::parse(&o.to_text()), o);
     let odd = Opts::parse("kind=rec\ndelay=7\nclip=maybe\nnonsense\nmode=full\ncountdown=5");
     assert_eq!((odd.kind, odd.mode, odd.delay, odd.clip, odd.countdown), (Kind::Rec, Mode::Full, 0, true, 5));
@@ -61,7 +61,7 @@ fn the_popover_works_on_the_switches_and_the_wait_of_the_current_kind() {
     o.set_wait(5);
     assert!(!o.save && o.delay == 5 && o.wait() == 5);
     o.kind = Kind::Rec;
-    assert_eq!(o.switches().len(), 2);
+    assert_eq!(o.switches().len(), 3);
     o.toggle(0);
     o.set_wait(0);
     assert!(!o.mic && o.countdown == 0 && o.delay == 5, "the other kind's choices stay");
@@ -417,4 +417,20 @@ fn a_screenshot_during_recording_cannot_switch_to_recording() {
     s.rec_blocked = true;
     s.set_kind(Kind::Rec, 100);
     assert_eq!(s.opts.kind, Kind::Shot);
+}
+
+#[test]
+fn capture_notification_preferences_are_independent_and_persistent() {
+    let mut o = Opts::default();
+    o.toggle(2);
+    assert!(!o.notify && o.rec_notify);
+    o.kind = Kind::Rec;
+    o.toggle(2);
+    assert!(!o.notify && !o.rec_notify);
+    o.kind = Kind::Shot;
+    o.toggle(2);
+    assert!(o.notify && !o.rec_notify);
+    assert_eq!(Opts::parse(&o.to_text()), o);
+    assert!(!Opts::parse("notify=0").rec_notify);
+    assert!(Opts::parse("rec_notify=1\nnotify=0").rec_notify);
 }

@@ -43,6 +43,7 @@ pub struct Opts {
     pub clip: bool,
     pub save: bool,
     pub notify: bool,
+    pub rec_notify: bool,
     /// Seconds before a screenshot is taken: 0, 3 or 5.
     pub delay: u8,
     pub mic: bool,
@@ -58,7 +59,7 @@ pub const DELAYS: [u8; 3] = [0, 3, 5];
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { kind: Kind::Shot, mode: Mode::Region, clip: true, save: true, notify: true, delay: 0, mic: true, internal: false, resolution: 0, bitrate: 0, copy_key: 0, countdown: 3 }
+        Self { kind: Kind::Shot, mode: Mode::Region, clip: true, save: true, notify: true, rec_notify: true, delay: 0, mic: true, internal: false, resolution: 0, bitrate: 0, copy_key: 0, countdown: 3 }
     }
 }
 
@@ -67,7 +68,7 @@ impl Opts {
     pub fn to_text(self) -> String {
         let b = |v: bool| u8::from(v);
         format!(
-            "kind={}\nmode={}\nclip={}\nsave={}\nnotify={}\ndelay={}\nmic={}\ncountdown={}\ninternal={}\nresolution={}\nbitrate={}\ncopy_key={}\n",
+            "kind={}\nmode={}\nclip={}\nsave={}\nnotify={}\ndelay={}\nmic={}\ncountdown={}\ninternal={}\nresolution={}\nbitrate={}\ncopy_key={}\nrec_notify={}\n",
             if self.kind == Kind::Rec { "rec" } else { "shot" },
             match self.mode {
                 Mode::Region => "region",
@@ -80,7 +81,7 @@ impl Opts {
             self.delay,
             b(self.mic),
             self.countdown,
-            b(self.internal), self.resolution, self.bitrate, self.copy_key
+            b(self.internal), self.resolution, self.bitrate, self.copy_key, b(self.rec_notify)
         )
     }
 
@@ -88,6 +89,7 @@ impl Opts {
     #[must_use]
     pub fn parse(text: &str) -> Self {
         let mut o = Self::default();
+        let mut rec_notify = None;
         for line in text.lines() {
             let Some((k, v)) = line.trim().split_once('=') else { continue };
             let flag = |d: bool| match v {
@@ -102,6 +104,7 @@ impl Opts {
                 "clip" => o.clip = flag(o.clip),
                 "save" => o.save = flag(o.save),
                 "notify" => o.notify = flag(o.notify),
+                "rec_notify" => rec_notify = match v { "0" => Some(false), "1" => Some(true), _ => rec_notify },
                 "delay" => o.delay = secs(o.delay),
                 "mic" => o.mic = flag(o.mic),
                 "countdown" => o.countdown = secs(o.countdown),
@@ -112,6 +115,7 @@ impl Opts {
                 _ => {}
             }
         }
+        o.rec_notify = rec_notify.unwrap_or(o.notify); // migrate the old shared setting
         o
     }
 
@@ -129,7 +133,7 @@ impl Opts {
                 t!("Микрофон", "Microphone", ja: "マイク", pt: "Microfone", zh: "麦克风").into(),
                 t!("Записывает ваш голос", "Records your voice", ja: "音声を録音します", pt: "Grava sua voz", zh: "录制你的声音").into(),
                 self.mic,
-            ), ("System audio".into(), "Records sound from the default playback device".into(), self.internal)]
+            ), ("System audio".into(), "Records sound from the default playback device".into(), self.internal), ("Show a notification".into(), "When the recording is saved".into(), self.rec_notify)]
         } else {
             vec![
                 (
@@ -155,6 +159,7 @@ impl Opts {
         match (self.kind, i) {
             (Kind::Rec, 0) => self.mic = !self.mic,
             (Kind::Rec, 1) => self.internal = !self.internal,
+            (Kind::Rec, 2) => self.rec_notify = !self.rec_notify,
             (Kind::Shot, 0) => self.clip = !self.clip,
             (Kind::Shot, 1) => self.save = !self.save,
             (Kind::Shot, 2) => self.notify = !self.notify,

@@ -160,7 +160,9 @@ pub(crate) unsafe fn clip_notice(bar: HWND) {
 pub(crate) unsafe fn screenshot_notice(bar: HWND) {
     let _ = bar;
     match screenshot() {
-        Some((s, size)) => notify::screenshot_done(s.saved.then_some(s.name.as_str()), Some(size), s.copied, None),
+        Some((s, size)) => {
+            if snip::load_opts().notify { notify::screenshot_done(s.saved.then_some(s.name.as_str()), Some(size), s.copied, None); }
+        }
         None => notify::screenshot_failed(),
     }
 }

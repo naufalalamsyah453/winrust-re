@@ -570,7 +570,7 @@ impl Host {
         let mi = model::mon_at(&p.snip.mons, (area.l, area.t));
         let (m, opts) = (p.snip.mons[mi], p.snip.opts);
         let Some(area) = area.intersect(m.rect).map(IRect::even) else { return self.end_pick(false) };
-        let thumb = {
+        let thumb = if opts.rec_notify {
             let (px, w, h) = crop(&p.frozen[mi], m.rect, area);
             let path = temp_png("thumb");
             let bmp = bitmap_of(&px, w, h);
@@ -579,7 +579,7 @@ impl Host {
                 DeleteObject(bmp);
             }
             ok.then(|| path.to_string_lossy().into_owned())
-        };
+        } else { None };
         // Recorder::start waits for the microphone and the first picture: not on the overlay's thread, or a stuck device would freeze
         // the picker (Esc included). It stays up, locked, until the recording is there; Esc throws the start away.
         p.snip.counting = true;
@@ -590,7 +590,7 @@ impl Host {
         let out = options.out.clone();
         let spawned = thread::Builder::new().name("rec-start".into()).spawn(move || {
             let recorder = rec::Recorder::start(options);
-            send(Cmd::Run(Box::new(move |h| unsafe { h.rec_started(recorder, out, cancelled, (area, m, opts.mic, opts.notify), thumb) })));
+            send(Cmd::Run(Box::new(move |h| unsafe { h.rec_started(recorder, out, cancelled, (area, m, opts.mic, opts.rec_notify), thumb) })));
         });
         if spawned.is_err() {
             self.starting = None;

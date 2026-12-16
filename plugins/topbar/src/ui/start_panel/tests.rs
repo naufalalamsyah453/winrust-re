@@ -499,9 +499,9 @@ fn an_apps_menu_has_its_tabs_and_folders_in_submenus_and_the_tabs_tick_without_c
     assert!(matches!(rows[0], MenuRow::Item { act: Act::Open(_), .. }));
     assert!(matches!(&rows[1], MenuRow::Sub { of: SubOf::Tabs, note, .. } if note == "1"), "Paint is in one tab");
     assert!(matches!(rows[2], MenuRow::Sub { of: SubOf::Folders, .. }));
-    // and the bar's own pin, after them (the one pin of the grid's menu: no Admin, location or Start pin)
-    assert!(matches!(rows[3], MenuRow::Item { act: Act::BarPin(_), .. }));
-    assert!(!rows.iter().any(|r| matches!(r, MenuRow::Head(_))) && rows.len() == 4, "no Admin, location or Start pin in the grid's menu");
+    assert!(matches!(rows[3], MenuRow::Item { act: Act::Pin(_), .. }));
+    assert!(matches!(rows[4], MenuRow::Item { act: Act::BarPin(_), .. }));
+    assert!(!rows.iter().any(|r| matches!(r, MenuRow::Head(_))) && rows.len() == 5);
     assert!(p.menu.as_ref().unwrap().sub.is_none());
 
     open_sub_of(&mut p, G_TAG);
@@ -1076,7 +1076,7 @@ fn an_apps_menu_offers_uninstall_for_a_desktop_app_and_a_store_app_and_not_for_a
     let settings = middle(p.lay.cell(cell_named(&p, "Settings"), 0.0));
     right_click(&mut p, settings);
     assert!(uninstall_row(&p).is_none() && !has_trash(&p));
-    assert_eq!(p.menu.as_ref().unwrap().rows.len(), 4);
+    assert_eq!(p.menu.as_ref().unwrap().rows.len(), 5);
     assert!(p.escape());
 
     // a folder never has it
@@ -1111,8 +1111,8 @@ fn both_menus_pin_to_the_bar_in_their_place_with_the_state_of_the_bars_own_pin_l
     // the grid's menu: after Open, the tabs and the folders, before the rule over Uninstall; the app that is on the bar offers to leave it
     let paint = middle(p.lay.cell(cell_named(&p, "Paint"), 0.0));
     right_click(&mut p, paint);
-    assert_eq!(bar(&p), (3, 6, G_BAR_UNPIN.to_string(), unpin.to_string()));
-    assert!(matches!(p.menu.as_ref().unwrap().rows[4], MenuRow::Rule) && matches!(p.menu.as_ref().unwrap().rows[5], MenuRow::Item { act: Act::Uninstall(..), .. }));
+    assert_eq!(bar(&p), (4, 7, G_BAR_UNPIN.to_string(), unpin.to_string()));
+    assert!(matches!(p.menu.as_ref().unwrap().rows[5], MenuRow::Rule) && matches!(p.menu.as_ref().unwrap().rows[6], MenuRow::Item { act: Act::Uninstall(..), .. }));
     // the same words and glyph as the bar's own menu of a button
     assert_eq!((G_BAR_UNPIN, G_BAR_PIN), (crate::pins::G_UNPIN_BAR, crate::pins::G_PIN_BAR));
     // choosing it hands the app to the bar's list and closes the menu
