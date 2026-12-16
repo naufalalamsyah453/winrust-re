@@ -105,14 +105,29 @@ pub fn replacement_file_manager() -> Option<PathBuf> {
     (reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1)).then(|| installed(r"rust-explorer\rust-explorer.exe")).flatten()
 }
 
-/// "Show in folder": opens `path`'s folder with the file selected in the installed rust-explorer, else in Windows Explorer.
+/// The Rust file manager installed by the installer, or shipped alongside the calling WinRust plugin.
+#[must_use]
+pub fn rust_file_manager() -> Option<PathBuf> {
+    installed(r"rust-explorer\rust-explorer.exe")
+        .or_else(|| std::env::current_exe().ok()?.parent().map(|p| p.join("rust-explorer.exe")).filter(|p| p.is_file()))
+        .or_else(|| {
+            let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"plugin-launcher\bin\rust-explorer.exe");
+            p.is_file().then_some(p)
+        })
+}
+
+/// "Show in folder": select the item in Rust Explorer whenever it is available.
+/// Use the desktop user's token, never the elevated caller's. Windows Explorer is a fallback only when Rust Explorer is absent.
 pub fn reveal(path: &str) {
-    let exe = installed(r"rust-explorer\rust-explorer.exe").unwrap_or_else(proc::system_explorer);
-    // With the user's normal token: from an elevated caller (the bar, the task manager) a plain spawn would hand the file manager
-    // the admin rights. `spawn_as_user` borrows the token of a normal-rights process of this session; when it cannot, the token of
-    // the session's shell host is tried (see `launch::start_as_session_user`); when that cannot either, nothing is started.
-    // (`/select,<path>` as one argument: quoted as a whole when it has spaces, which both file managers read the same.)
-    if proc::spawn_as_user(&exe, &[format!("/select,{path}")]).is_err() && !path.contains('"') {
+    if path.is_empty() || path.contains('"') {
+        return;
+    }
+    if let Some(exe) = rust_file_manager() {
+        let _ = files::Target::Select(path.to_string()).launch(&exe);
+        return;
+    }
+    let exe = proc::system_explorer();
+    if proc::spawn_as_user(&exe, &[format!("/select,{path}")]).is_err() {
         let _ = launch::start_as_session_user(&format!("\"{}\" /select,\"{path}\"", exe.display()));
     }
 }

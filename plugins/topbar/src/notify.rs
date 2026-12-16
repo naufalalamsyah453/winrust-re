@@ -927,7 +927,7 @@ fn shell(verb: &str, file: &str, args: Option<&str>) {
 pub fn perform(d: &Do) {
     match d {
         Do::Open(path) => shell("open", path, None),
-        Do::Show(path) => shell("open", "explorer.exe", Some(&format!("/select,\"{path}\""))),
+        Do::Show(path) => winrust_common::reveal(path),
         Do::Read | Do::Reply => {}
     }
 }

@@ -164,6 +164,26 @@ pub(crate) fn client_origin(hwnd: HWND) -> (i32, i32) {
     (p.x, p.y)
 }
 
+/// A half-screen tile is based on actual client pixels, not the invisible resize frame.
+fn half_tile(client: RECT, work: RECT) -> bool {
+    let mid = work.left + (work.right - work.left) / 2;
+    let near = |a: i32, b: i32| (a - b).abs() <= 1;
+    near(client.top, work.top) && near(client.bottom, work.bottom)
+        && ((near(client.left, work.left) && near(client.right, mid))
+            || (near(client.left, mid) && near(client.right, work.right)))
+}
+
+fn tiled(hwnd: HWND) -> bool {
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) } == 0 {
+        return false;
+    }
+    let (x, y) = client_origin(hwnd);
+    let (w, h) = client_px(hwnd);
+    half_tile(RECT { left: x, top: y, right: x + w, bottom: y + h }, mi.rcWork)
+}
+
 fn set_dwm(hwnd: HWND, attr: i32, v: u32) {
     // SAFETY: a 4-byte attribute value on our own window.
     unsafe { DwmSetWindowAttribute(hwnd, attr as u32, (&raw const v).cast(), 4) };
@@ -194,6 +214,7 @@ impl Host {
         self.core.size = (w as f32 / s, h as f32 / s);
         // full screen is drawn as a maximized window is: square, no ring, no shadow
         self.core.maximized = is_zoomed(self.hwnd) || self.stand == Stand::Full;
+        self.core.tiled = !self.core.maximized && self.stand == Stand::Normal && tiled(self.hwnd);
         let now = anim::now_ms();
         let t0 = std::time::Instant::now();
         gfx::bench_start();
@@ -216,7 +237,7 @@ impl Host {
                 self.lost = true;
             }
         } else {
-            let round = !self.core.maximized;
+            let round = !self.core.maximized && !self.core.tiled;
             let rgn = Rgn { x: 0, y: 0, w, h, r: (RADIUS * s).round() as i32 };
             gfx::shape(whwnd(self.hwnd), round.then_some(std::slice::from_ref(&rgn)));
             // SAFETY: the window's own device context, released at once; the DIB holds the frame just painted.
@@ -239,7 +260,7 @@ impl Host {
             return;
         }
         // SAFETY: plain queries on our own windows.
-        let show = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 && IsZoomed(self.hwnd) == 0 } && self.stand != Stand::Full;
+        let show = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 && IsZoomed(self.hwnd) == 0 } && self.stand != Stand::Full && !tiled(self.hwnd);
         if !show {
             if self.shadow_shown {
                 // SAFETY: hiding our own window.
@@ -754,13 +775,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_WINDOWPOSCHANGED => {
-            // the shadow goes where the window went (and over or under whatever the window now stands over or under)
-            with(hwnd, |h| {
+            // Moving alone can change the tiled state, without a WM_SIZE.
+            let changed = with(hwnd, |h| {
                 if h.core.size.0 > 0.0 {
+                    let changed = h.core.tiled != (!is_zoomed(hwnd) && h.stand == Stand::Normal && tiled(hwnd));
                     h.sync_shadow();
                     gfx::commit();
-                }
-            });
+                    changed
+                } else { false }
+            }).unwrap_or(false);
+            if changed {
+                event(hwnd, |h| {
+                    h.frame();
+                    None
+                });
+            }
         }
         WM_SHOWWINDOW => {
             if wp == 0 {
@@ -1082,6 +1111,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT::from(ok);
         }
         WM_DESTROY => {
+            // SAFETY: the marker belongs to this window.
+            unsafe { RemovePropW(hwnd, wide("WinRust.ClientFrame").as_ptr()) };
             crate::dnd::refuse(hwnd as isize);
             pacing::set(hwnd as isize, false);
             let host = HOSTS.with_borrow_mut(|m| m.remove(&(hwnd as isize)));
@@ -1212,6 +1243,8 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
         if hwnd.is_null() {
             return None;
         }
+        // The topbar snap engine can distinguish our custom client-drawn frame from third-party DWM frames.
+        SetPropW(hwnd, wide("WinRust.ClientFrame").as_ptr(), 1usize as _);
         let shadow = if composed {
             let name = wide(&format!("{}_shadow", o.class));
             crate::frame::register_class(hi, &name, Some(DefWindowProcW), false);
@@ -1461,5 +1494,18 @@ mod tests {
         for c in [Cursor::Arrow, Cursor::Hand, Cursor::IBeam, Cursor::SizeWE, Cursor::SizeNS, Cursor::Move, Cursor::Working] {
             assert!(!cursor_id(c).is_null(), "{c:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod half_tile_tests {
+    use super::{RECT, half_tile};
+    #[test]
+    fn exact_halves_are_square_at_odd_width_and_negative_origins() {
+        let work = RECT { left: -1921, top: 40, right: 0, bottom: 1040 };
+        assert!(half_tile(RECT { left: -1921, top: 40, right: -961, bottom: 1040 }, work));
+        assert!(half_tile(RECT { left: -961, top: 40, right: 0, bottom: 1040 }, work));
+        assert!(!half_tile(RECT { left: -1913, top: 40, right: -900, bottom: 1032 }, work));
+        assert!(!half_tile(RECT { left: -1921, top: 60, right: -961, bottom: 1040 }, work));
     }
 }

@@ -165,6 +165,8 @@ pub struct Core {
     pub size: (f32, f32),
     pub scale: f32,
     pub maximized: bool,
+    /// A precisely aligned half-screen tile: square content without pretending to be maximized.
+    pub tiled: bool,
     pub active: bool,
     pub hover: Option<Id>,
     press: Option<(Id, Button)>,
@@ -199,6 +201,7 @@ impl Core {
             size,
             scale,
             maximized: false,
+            tiled: false,
             active: true,
             hover: None,
             press: None,
@@ -239,7 +242,7 @@ impl Core {
         self.app.draw(c, &mut f);
         self.ov.draw(c, &mut f, Rect::new(0.0, 0.0, w, h), now);
         let win = Rect::new(0.0, 0.0, w, h);
-        if !self.maximized {
+        if !self.maximized && !self.tiled {
             c.round_corners(win, RADIUS);
             c.ring(win, RADIUS, 1.0, Rgba::white(0.08));
         }

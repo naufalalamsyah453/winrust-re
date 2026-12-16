@@ -290,7 +290,9 @@ impl App for Fm {
     }
 
     fn min_size(&self) -> (f32, f32) {
-        (680.0, 420.0)
+        // At 200% a half of a 1920px screen has just 480 DIPs.
+        // At narrow widths the toolbar uses its compact layout and the preview collapses.
+        (380.0, 280.0)
     }
 
     fn caption_height(&self) -> f32 {

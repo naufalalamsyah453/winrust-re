@@ -28,6 +28,24 @@ pub const TOOLBAR_H: f32 = 52.0;
 /// The toolbar is 52 high and has a hairline under it (1): the body starts at 99.
 pub const TOP: f32 = CAPTION_H + TOOLBAR_H + 1.0;
 pub const SIDE_W: f32 = 216.0;
+const COMPACT_TOOLBAR_W: f32 = 540.0;
+
+/// The optional view and preview buttons move into the existing menu/keyboard controls on narrow tiles.
+/// Returns (navigation button count, stride, button size, address start, right limit for search).
+fn toolbar_space(w: f32) -> (usize, f32, f32, f32, f32) {
+    if w < COMPACT_TOOLBAR_W {
+        (3, 32.0, 28.0, 10.0 + 3.0 * 32.0 + 6.0, w - 44.0)
+    } else {
+        (4, 38.0, 34.0, 10.0 + 4.0 * 38.0 + 6.0, w - 158.0)
+    }
+}
+
+/// Keep at least 80 DIPs for the address and 72 for search, without overlap.
+fn toolbar_fields(w: f32) -> (f32, f32, f32) {
+    let (_, _, _, ax, end) = toolbar_space(w);
+    let room = (end - 10.0 - ax - 10.0 - 120.0).max(72.0);
+    (ax, end, room.min((end - 20.0 - ax - 80.0).max(1.0)))
+}
 /// The preview pane: 264 wide and a hairline (1) on its left.
 pub const PV_W: f32 = 265.0;
 pub const PV_INNER: f32 = 264.0;
@@ -157,15 +175,16 @@ impl Fm {
 
         // the preview pane opens and closes by width (its content keeps its size and is cut)
         let pv_t = f.tween(ID_PV_BODY, 0, f32::from(self.pv && w >= 700.0), 320, EASE);
-        let pv_w = (PV_W * pv_t).round();
+        let pv_w = (PV_W * pv_t).round().min((w - SIDE_W - 100.0).max(0.0));
         let body_h = h - TOP;
-        let content = Rect::new(SIDE_W, TOP, (w - SIDE_W - pv_w).max(100.0), body_h);
+        let side_w = if w < COMPACT_TOOLBAR_W { (w * 0.36).clamp(140.0, SIDE_W) } else { SIDE_W };
+        let content = Rect::new(side_w, TOP, (w - side_w - pv_w).max(100.0), body_h);
         self.geo.content = content;
         self.content(c, f, content);
         if pv_w > 0.5 {
             self.preview(c, f, Rect::new(w - pv_w, TOP, pv_w, body_h));
         }
-        self.sidebar(c, f, Rect::new(0.0, TOP, SIDE_W, body_h));
+        self.sidebar(c, f, Rect::new(0.0, TOP, side_w, body_h));
         self.caption(c, f, w);
         self.toolbar(c, f, w);
         self.demo_ids(c, f);
@@ -277,42 +296,44 @@ impl Fm {
             (ID_UP, "M12 19V5M6 11l6-6 6 6", self.can_up(), t!("Вверх (Alt+↑)", "Up one level (Alt+Up)", ja: "上へ (Alt+↑)", pt: "Subir (Alt+↑)", zh: "上一级 (Alt+↑)")),
             (ID_REFRESH, "M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5", true, t!("Обновить (F5)", "Refresh (F5)", ja: "最新の情報に更新 (F5)", pt: "Atualizar (F5)", zh: "刷新 (F5)")),
         ];
-        for (i, (id, d, on, tip)) in nav.into_iter().enumerate() {
-            let r = Rect::new(10.0 + i as f32 * 38.0, y, 34.0, 34.0);
+        let (count, stride, button, _, _) = toolbar_space(w);
+        for (i, (id, d, on, tip)) in nav.into_iter().take(count).enumerate() {
+            let r = Rect::new(10.0 + i as f32 * stride, y + (34.0 - button) / 2.0, button, button);
             Self::tool_button(c, f, id, r, Tool { icon: d, size: 17.0, stroke: 2.0, tip, ink: if on { T1 } else { T4 }, plate: 0.0 });
         }
         // the right end, from the right: More, the preview, the view switch, the search box
         let more = Rect::new(w - 10.0 - 34.0, y, 34.0, 34.0);
         self.geo.more = more;
         Self::tool_button(c, f, ID_MORE, more, Tool { icon: "M6 12h.01M12 12h.01M18 12h.01", size: 18.0, stroke: 3.0, tip: t!("Сортировка, группировка и другое", "Sort, group and more", ja: "並べ替え、グループ化など", pt: "Classificar, agrupar e mais", zh: "排序、分组等"), ink: T2, plate: 0.0 });
-        let pv = Rect::new(more.x - 4.0 - 34.0, y, 34.0, 34.0);
-        Self::tool_button(c, f, ID_PV, pv, Tool { icon: "M4 5h16v14H4zM14 5v14", size: 17.0, stroke: 2.0, tip: t!("Панель просмотра (Пробел)", "Preview pane (Space)", ja: "プレビュー ウィンドウ (Space)", pt: "Painel de visualização (Espaço)", zh: "预览窗格 (空格)"), ink: if self.pv { T1 } else { T2 }, plate: if self.pv { 0.1 } else { 0.0 } });
-        let seg = Rect::new(pv.x - 8.0 - 68.0, y, 68.0, 34.0);
-        c.fill(seg, 10.0, WELL);
-        let views = [
-            (View::List, "M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01", t!("Список", "List", ja: "リスト", pt: "Lista", zh: "列表")),
-            (View::Icons, "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z", t!("Крупные значки (Ctrl+M)", "Large icons (Ctrl+M)", ja: "大きいアイコン (Ctrl+M)", pt: "Ícones grandes (Ctrl+M)", zh: "大图标 (Ctrl+M)")),
-        ];
-        for (i, (v, d, tip)) in views.into_iter().enumerate() {
-            let b = Rect::new(seg.x + 2.0 + i as f32 * 32.0, y + 2.0, 32.0, 30.0);
-            f.item(ID_VIEW + i as Id, b);
-            f.hand();
-            f.tip(tip);
-            let on = f.tween(ID_VIEW + i as Id, 2, f32::from(self.view == v), 200, EASE);
-            c.fill(b, 8.0, ink(0.12 * on));
-            c.icon(d, (b.cx(), b.cy()), 16.0, 2.0, T3.mix(T1, on), 0.0);
+        if w >= COMPACT_TOOLBAR_W {
+            let pv = Rect::new(more.x - 4.0 - 34.0, y, 34.0, 34.0);
+            Self::tool_button(c, f, ID_PV, pv, Tool { icon: "M4 5h16v14H4zM14 5v14", size: 17.0, stroke: 2.0, tip: t!("Панель просмотра (Пробел)", "Preview pane (Space)", ja: "プレビュー ウィンドウ (Space)", pt: "Painel de visualização (Espaço)", zh: "预览窗格 (空格)"), ink: if self.pv { T1 } else { T2 }, plate: if self.pv { 0.1 } else { 0.0 } });
+            let seg = Rect::new(pv.x - 8.0 - 68.0, y, 68.0, 34.0);
+            c.fill(seg, 10.0, WELL);
+            let views = [
+                (View::List, "M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01", t!("Список", "List", ja: "リスト", pt: "Lista", zh: "列表")),
+                (View::Icons, "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z", t!("Крупные значки (Ctrl+M)", "Large icons (Ctrl+M)", ja: "大きいアイコン (Ctrl+M)", pt: "Ícones grandes (Ctrl+M)", zh: "大图标 (Ctrl+M)")),
+            ];
+            for (i, (v, d, tip)) in views.into_iter().enumerate() {
+                let b = Rect::new(seg.x + 2.0 + i as f32 * 32.0, y + 2.0, 32.0, 30.0);
+                f.item(ID_VIEW + i as Id, b);
+                f.hand();
+                f.tip(tip);
+                let on = f.tween(ID_VIEW + i as Id, 2, f32::from(self.view == v), 200, EASE);
+                c.fill(b, 8.0, ink(0.12 * on));
+                c.icon(d, (b.cx(), b.cy()), 16.0, 2.0, T3.mix(T1, on), 0.0);
+            }
         }
         // the search box grows when it has the focus or text
         let focused = f.focused(ID_SEARCH);
-        // the box grows with the focus or text, but never takes the address pill under 120
-        let room = (seg.x - 10.0 - (10.0 + 4.0 * 38.0 + 6.0) - 4.0 - 6.0 - 120.0).max(160.0);
-        let sw = f.tween(ID_SEARCH, 7, if focused || !self.srch.text.is_empty() { 300.0_f32 } else { 220.0 }.min(room), 300, EASE);
-        let sr = Rect::new(seg.x - 6.0 - 4.0 - sw, y, sw, 34.0);
+        // Recompute the available width every frame so DPI changes cannot leave stale positions.
+        let (ax, end, room) = toolbar_fields(w);
+        let sw = f.tween(ID_SEARCH, 7, if focused || !self.srch.text.is_empty() { 300.0_f32 } else { 220.0 }.min(room), 300, EASE).min(room);
+        let sr = Rect::new(end - 10.0 - sw, y, sw, 34.0);
         let ph = tf!("Поиск: {}", "Search {}", ja: "{} を検索", pt: "Pesquisar {}", zh: "搜索 {}", self.label_of(&self.dir));
         field_with(c, f, ID_SEARCH, sr, &mut self.srch, &ph, &FieldStyle::SEARCH);
         // the address pill takes the rest
-        let ax = 10.0 + 4.0 * 38.0 + 6.0;
-        let ar = Rect::new(ax, y, (sr.x - 4.0 - 6.0 - ax).max(80.0), 34.0);
+        let ar = Rect::new(ax, y, (sr.x - 10.0 - ax).max(1.0), 34.0);
         self.address(c, f, ar);
     }
 
@@ -494,11 +515,14 @@ impl Fm {
                 let free = text::free_text(d.free);
                 let fw = c.measure(&free, Font::new(11.5, 400).tabular()).ceil();
                 let by = b.y + 7.0 + 18.0 + 6.0;
-                let track = Rect::new(b.x + 36.0, by + 5.5, b.w - 36.0 - 10.0 - 8.0 - fw, 3.0);
+                let show_free = b.w - 36.0 - 10.0 - 8.0 - fw >= 12.0;
+                let track = Rect::new(b.x + 36.0, by + 5.5, (b.w - 36.0 - 10.0 - if show_free { 8.0 + fw } else { 0.0 }).max(1.0), 3.0);
                 c.fill(track, 2.0, ink(0.10));
                 let fill_w = f.tween(ID_DRIVE + i as Id, 8, track.w * used as f32 / 100.0, 500, EASE);
                 c.fill(Rect::new(track.x, track.y, fill_w, 3.0), 2.0, look::bar_colour(used));
-                c.text(&free, Rect::new(track.x + track.w + 8.0, by, fw + 2.0, 14.0), Font::new(11.5, 400).tabular(), look::free_colour(used, T3), Align::End);
+                if show_free {
+                    c.text(&free, Rect::new(track.x + track.w + 8.0, by, fw + 2.0, 14.0), Font::new(11.5, 400).tabular(), look::free_colour(used, T3), Align::End);
+                }
                 places_geo.push((b, d.root.clone()));
             }
             // "Map network drive…" ends the drives: Windows' own dialog (#23)
@@ -1086,3 +1110,18 @@ impl TipHint for Frame<'_> {
     }
 }
 
+
+#[cfg(test)]
+mod dpi_layout_tests {
+    use super::toolbar_fields;
+    #[test]
+    fn half_hd_screen_toolbar_fits_at_each_dpi() {
+        for dpi in [96.0, 120.0, 144.0, 168.0, 192.0, 240.0] {
+            let w = 960.0 * 96.0 / dpi;
+            let (ax, end, search) = toolbar_fields(w);
+            let sx = end - 10.0 - search;
+            assert!(search >= 72.0 && sx - 10.0 - ax >= 80.0, "{dpi} DPI");
+            assert!(sx + search <= end && end < w, "{dpi} DPI");
+        }
+    }
+}

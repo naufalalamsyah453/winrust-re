@@ -366,8 +366,8 @@ fn open_path(p: String) {
     };
     std::thread::spawn(move || unsafe {
         if std::path::Path::new(&p).is_dir()
-            && let Some(fm) = winrust_common::installed(r"rust-explorer\rust-explorer.exe")
-            && std::process::Command::new(fm).arg(&p).spawn().is_ok()
+            && let Some(fm) = winrust_common::rust_file_manager()
+            && winrust_common::files::Target::Directory(p.clone()).launch(&fm)
         {
             return;
         }
