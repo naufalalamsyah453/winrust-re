@@ -164,7 +164,7 @@ pub(crate) fn select_session(manager: &Manager) -> Option<Session> {
     let status = |s: &Session| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok();
     if current.as_ref().is_some_and(|s| status(s) == Some(Status::Playing)) { return current; }
     let sessions = manager.GetSessions().ok();
-    if let Some(all) = &sessions {
+    if let Some(all) = sessions.clone() {
         if let Some(s) = all.into_iter().find(|s| status(s) == Some(Status::Playing)) { return Some(s); }
     }
     let available = |s: &Session| !matches!(status(s), Some(Status::Closed | Status::Stopped));

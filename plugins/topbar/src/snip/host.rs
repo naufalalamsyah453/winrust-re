@@ -35,20 +35,10 @@ impl Host {
     }
 
     unsafe fn open(&mut self, kind: Kind) {
-        if self.starting.is_some() {
+        if !can_open(kind, self.starting.is_some(), self.count.is_some(), self.pick.is_some(), self.rec.is_some()) {
             return;
-        }
-        if self.count.is_some() {
-            return self.command(Cmd::Cancel); // a second press of the key during the countdown cancels it
         }
         let t = now();
-        if let Some(p) = &mut self.pick {
-            if !p.busy {
-                p.snip.set_kind(kind, t);
-                self.request();
-            }
-            return;
-        }
         let staged = STAGED.load(Relaxed);
         let (mons, wins, frozen, raw) = match STAGE.lock().unwrap_or_else(|e| e.into_inner()).take() {
             Some(s) => (s.mons, s.wins, s.frozen, Vec::new()),
@@ -76,6 +66,7 @@ impl Host {
             return;
         }
         let mut snip = Snip::new(mons, wins, opts, at, t);
+        snip.rec_blocked = self.rec.is_some();
         // the strip of windows: their icons and pictures come from a thread of its own (those in sight from the frozen screen)
         let mut strip = model::strip_of(&raw, &snip.mons, at);
         strip.truncate(40);
@@ -284,9 +275,14 @@ impl Host {
 
     pub(super) unsafe fn on_key(&mut self, vk: u32) {
         let held = |k: u16| GetKeyState(i32::from(k)) < 0;
-        if held(VK_CONTROL) || held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN) {
-            return;
+        let (ctrl, shift, alt, win) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU), held(VK_LWIN) || held(VK_RWIN));
+        if let Some(p) = &self.pick {
+            if !p.locked() && p.snip.opts.kind == Kind::Shot && copy_matches(p.snip.opts.copy_key, vk, ctrl, shift, alt, win) {
+                self.capture(true);
+                return;
+            }
         }
+        if ctrl || alt || win { return; }
         let key = match vk {
             0x1B => Key::Esc,
             0x0D => Key::Enter,
@@ -587,7 +583,7 @@ impl Host {
         p.snip.dirty = true;
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         self.starting = Some(cancelled.clone());
-        let options = rec::RecOptions { area: (area.l, area.t, area.r, area.b), mic: opts.mic, out: rec::default_path(), fps: 30 };
+        let options = rec::RecOptions { area: (area.l, area.t, area.r, area.b), mic: opts.mic, internal: opts.internal, resolution: opts.resolution, bitrate: opts.bitrate, out: rec::default_path(), fps: 30 };
         let out = options.out.clone();
         let spawned = thread::Builder::new().name("rec-start".into()).spawn(move || {
             let recorder = rec::Recorder::start(options);
@@ -744,5 +740,39 @@ impl Host {
             self.rec_tick(t);
         }
         stop
+    }
+}
+
+fn can_open(kind: Kind, starting: bool, counting: bool, picking: bool, recording: bool) -> bool {
+    !(starting || counting || picking || (recording && kind == Kind::Rec))
+}
+fn copy_matches(key: u8, vk: u32, ctrl: bool, shift: bool, alt: bool, win: bool) -> bool {
+    vk == 0x43 && !win && match key {
+        1 => ctrl && shift && !alt,
+        2 => alt && !ctrl && !shift,
+        _ => ctrl && !shift && !alt,
+    }
+}
+#[cfg(test)]
+mod capture_policy_tests {
+    use super::*;
+    #[test]
+    fn only_screenshot_may_open_during_recording_and_no_second_picker() {
+        for kind in [Kind::Shot, Kind::Rec] {
+            assert!(can_open(kind, false, false, false, false));
+            assert!(!can_open(kind, false, false, true, false));
+            assert!(!can_open(kind, false, true, false, false));
+            assert!(!can_open(kind, true, false, false, false));
+        }
+        assert!(can_open(Kind::Shot, false, false, false, true));
+        assert!(!can_open(Kind::Rec, false, false, false, true));
+    }
+    #[test]
+    fn configurable_copy_shortcuts_are_exact() {
+        assert!(copy_matches(0, 0x43, true, false, false, false));
+        assert!(copy_matches(1, 0x43, true, true, false, false));
+        assert!(copy_matches(2, 0x43, false, false, true, false));
+        assert!(!copy_matches(0, 0x43, true, true, false, false));
+        assert!(!copy_matches(0, 0x43, true, false, false, true));
     }
 }

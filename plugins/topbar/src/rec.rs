@@ -13,6 +13,9 @@ pub struct RecOptions {
     pub area: (i32, i32, i32, i32),
     /// Mix in the default microphone.
     pub mic: bool,
+    pub internal: bool,
+    pub resolution: u32,
+    pub bitrate: u32,
     /// The .mp4 to write.
     pub out: PathBuf,
     /// Frames per second (30 or 60).
@@ -51,6 +54,13 @@ fn even_size(area: (i32, i32, i32, i32)) -> Result<(u32, u32), String> {
         return Err("Recording area must be at least 2 by 2 pixels".into());
     }
     Ok(((width as u32) & !1, (height as u32) & !1))
+}
+
+/// Fit inside a resolution preset without upscaling or changing aspect ratio.
+fn output_size(src: (u32, u32), max_height: u32) -> (u32, u32) {
+    if max_height == 0 { return src; }
+    let scale = (max_height as f64 / src.1 as f64).min((max_height as f64 * 16.0 / 9.0) / src.0 as f64).min(1.0);
+    (((src.0 as f64 * scale) as u32 & !1).max(2), ((src.1 as f64 * scale) as u32 & !1).max(2))
 }
 
 impl Recorder {
@@ -133,7 +143,7 @@ pub fn selftest(args: &[String]) -> bool {
         if !unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), &mut info) }.as_bool() { return Err("no primary monitor".into()); }
         let (left, top) = (info.rcMonitor.left, info.rcMonitor.top);
         let began = Instant::now();
-        let recorder = Recorder::start(RecOptions { area: (left, top, left + 640, top + 360), mic, out, fps: 30 })?;
+        let recorder = Recorder::start(RecOptions { area: (left, top, left + 640, top + 360), mic, internal: false, resolution: 0, bitrate: 0, out, fps: 30 })?;
         let started_in = began.elapsed();
         let mut peak = 0.0f32;
         while recorder.elapsed() < Duration::from_secs(3) { peak = peak.max(recorder.mic_level()); thread::sleep(Duration::from_millis(20)); }
@@ -177,3 +187,15 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    #[test]
+    fn output_resolution_preserves_aspect_and_never_upscales() {
+        assert_eq!(output_size((3840, 2160), 1080), (1920, 1080));
+        assert_eq!(output_size((1920, 1080), 720), (1280, 720));
+        assert_eq!(output_size((800, 600), 1080), (800, 600));
+        assert_eq!(output_size((1920, 1080), 0), (1920, 1080));
+    }
+}

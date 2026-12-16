@@ -17,15 +17,15 @@ fn pair(a: u32, b: u32) -> u64 { (u64::from(a) << 32) | u64::from(b) }
 impl Writer {
     /// A hardware encoder through the DXGI device manager first, then, if that cannot be set up, Media Foundation's software
     /// encoder. A failed attempt leaves no file behind.
-    pub unsafe fn new(path: &Path, width: u32, height: u32, fps: u32, audio: bool, device: Option<&ID3D11Device>) -> Result<Self, String> {
-        let attempt = |device| Self::open(path, width, height, fps, audio, device).inspect_err(|_| { let _ = std::fs::remove_file(path); });
+    pub unsafe fn new(path: &Path, width: u32, height: u32, fps: u32, audio: bool, bitrate: u32, device: Option<&ID3D11Device>) -> Result<Self, String> {
+        let attempt = |device| Self::open(path, width, height, fps, audio, bitrate, device).inspect_err(|_| { let _ = std::fs::remove_file(path); });
         match device {
             Some(device) => attempt(Some(device)).or_else(|_| attempt(None)),
             None => attempt(None),
         }.map_err(|e| format!("Cannot start the video encoder: {e}"))
     }
 
-    pub(super) unsafe fn open(path: &Path, width: u32, height: u32, fps: u32, audio: bool, device: Option<&ID3D11Device>) -> windows::core::Result<Self> {
+    pub(super) unsafe fn open(path: &Path, width: u32, height: u32, fps: u32, audio: bool, bitrate: u32, device: Option<&ID3D11Device>) -> windows::core::Result<Self> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut attributes = None;
         MFCreateAttributes(&mut attributes, 3)?;
@@ -44,7 +44,7 @@ impl Writer {
         let output = MFCreateMediaType()?;
         output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-        output.SetUINT32(&MF_MT_AVG_BITRATE, (u64::from(width) * u64::from(height) * u64::from(fps) / 3).clamp(2_000_000, 20_000_000) as u32)?;
+        output.SetUINT32(&MF_MT_AVG_BITRATE, if bitrate == 0 { (u64::from(width) * u64::from(height) * u64::from(fps) / 3).clamp(2_000_000, 20_000_000) as u32 } else { bitrate.clamp(1, 50) * 1_000_000 })?;
         output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         output.SetUINT64(&MF_MT_FRAME_SIZE, pair(width, height))?;
         output.SetUINT64(&MF_MT_FRAME_RATE, pair(fps, 1))?;

@@ -46,6 +46,10 @@ pub struct Opts {
     /// Seconds before a screenshot is taken: 0, 3 or 5.
     pub delay: u8,
     pub mic: bool,
+    pub internal: bool,
+    pub resolution: u32, // 0 native, else max output height
+    pub bitrate: u32, // 0 auto, else Mbps
+    pub copy_key: u8, // Ctrl+C, Ctrl+Shift+C, Alt+C
     /// Seconds before a recording starts: 0, 3 or 5.
     pub countdown: u8,
 }
@@ -54,7 +58,7 @@ pub const DELAYS: [u8; 3] = [0, 3, 5];
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { kind: Kind::Shot, mode: Mode::Region, clip: true, save: true, notify: true, delay: 0, mic: true, countdown: 3 }
+        Self { kind: Kind::Shot, mode: Mode::Region, clip: true, save: true, notify: true, delay: 0, mic: true, internal: false, resolution: 0, bitrate: 0, copy_key: 0, countdown: 3 }
     }
 }
 
@@ -63,7 +67,7 @@ impl Opts {
     pub fn to_text(self) -> String {
         let b = |v: bool| u8::from(v);
         format!(
-            "kind={}\nmode={}\nclip={}\nsave={}\nnotify={}\ndelay={}\nmic={}\ncountdown={}\n",
+            "kind={}\nmode={}\nclip={}\nsave={}\nnotify={}\ndelay={}\nmic={}\ncountdown={}\ninternal={}\nresolution={}\nbitrate={}\ncopy_key={}\n",
             if self.kind == Kind::Rec { "rec" } else { "shot" },
             match self.mode {
                 Mode::Region => "region",
@@ -75,7 +79,8 @@ impl Opts {
             b(self.notify),
             self.delay,
             b(self.mic),
-            self.countdown
+            self.countdown,
+            b(self.internal), self.resolution, self.bitrate, self.copy_key
         )
     }
 
@@ -100,6 +105,10 @@ impl Opts {
                 "delay" => o.delay = secs(o.delay),
                 "mic" => o.mic = flag(o.mic),
                 "countdown" => o.countdown = secs(o.countdown),
+                "internal" => o.internal = flag(o.internal),
+                "resolution" => o.resolution = v.parse().ok().filter(|n| [0, 720, 1080, 1440].contains(n)).unwrap_or(o.resolution),
+                "bitrate" => o.bitrate = v.parse().ok().filter(|n| [0, 4, 8, 16, 24].contains(n)).unwrap_or(o.bitrate),
+                "copy_key" => o.copy_key = v.parse().ok().filter(|n| *n <= 2).unwrap_or(o.copy_key),
                 _ => {}
             }
         }
@@ -120,7 +129,7 @@ impl Opts {
                 t!("Микрофон", "Microphone", ja: "マイク", pt: "Microfone", zh: "麦克风").into(),
                 t!("Записывает ваш голос", "Records your voice", ja: "音声を録音します", pt: "Grava sua voz", zh: "录制你的声音").into(),
                 self.mic,
-            )]
+            ), ("System audio".into(), "Records sound from the default playback device".into(), self.internal)]
         } else {
             vec![
                 (
@@ -145,6 +154,7 @@ impl Opts {
     pub fn toggle(&mut self, i: usize) {
         match (self.kind, i) {
             (Kind::Rec, 0) => self.mic = !self.mic,
+            (Kind::Rec, 1) => self.internal = !self.internal,
             (Kind::Shot, 0) => self.clip = !self.clip,
             (Kind::Shot, 1) => self.save = !self.save,
             (Kind::Shot, 2) => self.notify = !self.notify,
@@ -353,6 +363,7 @@ pub struct Snip {
     pub mons: Vec<Mon>,
     pub wins: Vec<Win>,
     pub opts: Opts,
+    pub rec_blocked: bool,
     pub sel: Option<IRect>,
     pub cur: Option<(i32, i32)>,
     pub opts_open: bool,
@@ -398,7 +409,7 @@ impl Snip {
     #[must_use]
     pub fn new(mons: Vec<Mon>, wins: Vec<Win>, opts: Opts, active: usize, now: u64) -> Self {
         let mut s = Self {
-            mons, wins, opts, sel: None, cur: None, opts_open: false, active, hover: None, hot: None, drag: None, ani: HashMap::new(),
+            mons, wins, opts, rec_blocked: false, sel: None, cur: None, opts_open: false, active, hover: None, hot: None, drag: None, ani: HashMap::new(),
             opened: now, tool_at: now, bar_at: None, pop_at: now, flash: None, closing: None, counting: false, dirty: true,
             strip: Vec::new(), thumbs: HashMap::new(), pics: RefCell::new(HashMap::new()), strip_hover: None, scroll: 0.0, strip_at: now, strip_up: false, on_strip: false,
         };
@@ -547,7 +558,7 @@ impl Snip {
     }
 
     pub fn set_kind(&mut self, k: Kind, now: u64) {
-        if self.opts.kind == k {
+        if self.opts.kind == k || (self.rec_blocked && k == Kind::Rec) {
             return;
         }
         self.opts.kind = k;
@@ -853,7 +864,9 @@ impl Snip {
             let tool = Rect::new(((w - TOOL_W) / 2.0).round().min(w - TOOL_W), TOOL_TOP, TOOL_W, TOOL_H);
             let (kx, mx, gx) = (tool.x + 6.0, tool.x + 109.0, tool.x + 468.0);
             for (n, k) in KINDS.into_iter().enumerate() {
-                lay.items.push((Ctl::Kind(k), Rect::new(kx + 3.0 + 40.0 * n as f32, tool.y + 7.0, 40.0, 34.0)));
+                if !(self.rec_blocked && k == Kind::Rec) {
+                    lay.items.push((Ctl::Kind(k), Rect::new(kx + 3.0 + 40.0 * n as f32, tool.y + 7.0, 40.0, 34.0)));
+                }
             }
             for (n, md) in MODES.into_iter().enumerate() {
                 lay.items.push((Ctl::Mode(md), Rect::new(mx + 3.0 + 112.0 * n as f32, tool.y + 7.0, 112.0, 34.0)));

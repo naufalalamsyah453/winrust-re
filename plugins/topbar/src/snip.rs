@@ -109,7 +109,7 @@ fn send(c: Cmd) {
     }
 }
 
-/// Opens the picker (Win+Shift+S: a screenshot, Win+Shift+R: a recording); open already, it switches to that kind.
+/// Opens one picker only. A running recording may coexist with a screenshot picker.
 pub fn open(kind: Kind) {
     send(Cmd::Open(kind));
 }
@@ -161,11 +161,11 @@ fn opts_file() -> PathBuf {
     appdata_file("topbar-snip.txt")
 }
 
-fn load_opts() -> Opts {
+pub(crate) fn load_opts() -> Opts {
     std::fs::read_to_string(opts_file()).map(|t| Opts::parse(&t)).unwrap_or_default()
 }
 
-fn save_opts(o: &Opts) {
+pub(crate) fn save_opts(o: &Opts) {
     if STAGED.load(Relaxed) {
         return; // the smoke test leaves the user's choices alone
     }

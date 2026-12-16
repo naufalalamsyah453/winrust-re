@@ -31,6 +31,7 @@ fn radios() -> Vec<Radio> {
 
 /// Reads the radios again (one thread at a time).
 pub fn refresh() {
+    refresh_media();
     if PENDING.swap(true, Relaxed) {
         return; // one is queued and has not started: it will read what this one would
     }
@@ -45,7 +46,6 @@ pub fn refresh() {
         let wifi: Vec<_> = rs.iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::WiFi)).collect();
         WIFI_RADIO.store(if wifi.is_empty() { -1 } else { wifi.iter().any(|r| on(r)) as i8 }, Relaxed);
         read_hotspot();
-        read_media();
     });
 }
 
@@ -367,6 +367,12 @@ fn session() -> Option<windows::Media::Control::GlobalSystemMediaTransportContro
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
     let manager = M::RequestAsync().ok()?.join().ok()?;
     crate::now_playing::select_session(&manager)
+}
+
+static MEDIA_PENDING: AtomicBool = AtomicBool::new(false);
+pub(crate) fn refresh_media() {
+    if MEDIA_PENDING.swap(true, Relaxed) { return; }
+    std::thread::spawn(|| { read_media(); MEDIA_PENDING.store(false, Relaxed); });
 }
 
 fn read_media() {

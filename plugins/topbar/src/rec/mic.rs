@@ -17,7 +17,7 @@ pub struct Mic {
 fn err<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> String { move |e| format!("Microphone {what}: {e}") }
 
 impl Mic {
-    pub fn start(level: Arc<AtomicU32>) -> Result<Self, String> {
+    pub fn start(level: Arc<AtomicU32>, loopback: bool) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let (send, packets) = mpsc::channel();
@@ -27,11 +27,11 @@ impl Mic {
             let started = std::cell::Cell::new(false);
             let result = (|| -> Result<(), String> {
                 let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err("enumerator"))?;
-                let device = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).map_err(err("device"))?;
+                let device = enumerator.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, if loopback { eMultimedia } else { eConsole }).map_err(err("device"))?;
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(err("client"))?;
                 let format = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 2, nSamplesPerSec: RATE as u32, nAvgBytesPerSec: RATE as u32 * FRAME_BYTES as u32, nBlockAlign: FRAME_BYTES as u16, wBitsPerSample: 16, cbSize: 0 };
                 // the audio engine converts the device's own format to ours
-                client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1_000_000, 0, &format, None).map_err(err("format"))?;
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 }, 1_000_000, 0, &format, None).map_err(err("format"))?;
                 let capture: IAudioCaptureClient = client.GetService().map_err(err("capture service"))?;
                 client.Start().map_err(err("start"))?;
                 if ready.send(Ok(())).is_err() { let _ = client.Stop(); return Ok(()); }

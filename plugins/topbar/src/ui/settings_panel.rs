@@ -130,6 +130,10 @@ const ISLAND: i32 = 693; // the Dynamic Island
 const ISLAND_FOLD: i32 = 694; // its "fold to a thin line"
 const START_HOME: i32 = 960;
 const SETTINGS_SCROLL: i32 = 980;
+const SHOT_COPY: i32 = 990;
+const REC_RES: i32 = 1000;
+const REC_BITRATE: i32 = 1010;
+const REC_INTERNAL: i32 = 1020;
 const START_LAYOUT: i32 = 697; // + 0 fullscreen, 1 Windows 11
 const ISLAND_SHAPE: i32 = 695; // + 0 island, 1 notch
 const CANCEL: i32 = 700;
@@ -953,6 +957,7 @@ impl SettingsPanel {
         // what the installer set up is shown as the machine has it (`id` 0); Alt+Space and PrtSc are the bar's own
         let prt = PRTSC_REGION.get();
         let on = [s.search_key, s.taskmgr_key, s.clipboard, prt].into_iter().filter(|&on| on).count();
+        let capture = crate::snip::load_opts();
         let keys = Cat {
             page: Page::Keys,
             go: GO_KEYS,
@@ -975,7 +980,13 @@ impl SettingsPanel {
                     },
                     R::Sw { id: BEHAVIOR + 7, label: t!("Снимок выделенной области", "Capture a region", ja: "範囲を選択してキャプチャ", pt: "Capturar uma região", zh: "截取所选区域"), sub: t!("Вместо снимка всего экрана", "Instead of the whole screen", ja: "全画面の代わりに", pt: "Em vez da tela inteira", zh: "代替全屏截图"), kbd: &["PrtSc"], on: prt },
                 ],
-            }],
+            }, Grp { title: "Screenshot", rows: vec![
+                R::Seg { base: SHOT_COPY, label: "Copy selection shortcut", opts: vec!["Ctrl+C", "Ctrl+Shift+C", "Alt+C"], cur: usize::from(capture.copy_key) },
+            ] }, Grp { title: "Screen recording", rows: vec![
+                R::Seg { base: REC_RES, label: "Maximum resolution", opts: vec!["Native", "720p", "1080p", "1440p"], cur: [0, 720, 1080, 1440].iter().position(|&n| n == capture.resolution).unwrap_or(0) },
+                R::Seg { base: REC_BITRATE, label: "Video bitrate (Mbps)", opts: vec!["Auto", "4", "8", "16", "24"], cur: [0, 4, 8, 16, 24].iter().position(|&n| n == capture.bitrate).unwrap_or(0) },
+                sw(REC_INTERNAL, "System audio", "Record audio from the default playback device", capture.internal),
+            ] }],
         };
         let system = Cat {
             page: Page::System,
@@ -1532,6 +1543,18 @@ impl Content for SettingsPanel {
             i if (SIZE..SIZE + 3).contains(&i) => {
                 style::set_bar_size((i - SIZE) as u8);
                 self.relook(cx);
+            }
+            i if (SHOT_COPY..SHOT_COPY + 3).contains(&i) => {
+                let mut o = crate::snip::load_opts(); o.copy_key = (i - SHOT_COPY) as u8; crate::snip::save_opts(&o);
+            }
+            i if (REC_RES..REC_RES + 4).contains(&i) => {
+                let mut o = crate::snip::load_opts(); o.resolution = [0, 720, 1080, 1440][(i - REC_RES) as usize]; crate::snip::save_opts(&o);
+            }
+            i if (REC_BITRATE..REC_BITRATE + 5).contains(&i) => {
+                let mut o = crate::snip::load_opts(); o.bitrate = [0, 4, 8, 16, 24][(i - REC_BITRATE) as usize]; crate::snip::save_opts(&o);
+            }
+            REC_INTERNAL => {
+                let mut o = crate::snip::load_opts(); o.internal = !o.internal; crate::snip::save_opts(&o);
             }
             i if (START_HOME..START_HOME + 2).contains(&i) => { super::start_panel::set_start_home_all(i == START_HOME + 1); }
             i if (START_LAYOUT..START_LAYOUT + 2).contains(&i) => {

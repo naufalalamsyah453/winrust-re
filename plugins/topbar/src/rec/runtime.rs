@@ -52,7 +52,7 @@ impl Aligner {
         self.pcm.extend_from_slice(&data[skip as usize * FRAME_BYTES..frames as usize * FRAME_BYTES]);
     }
     /// Silence up to `end` (the recording's last sample) when the microphone gave less.
-    pub fn pad_to(&mut self, end: i64) { if end > self.end() { self.silence(end - self.end()); } }
+    pub fn pad_to(&mut self, end: i64) { if end > self.end() { self.silence(end - self.end()); self.started = true; } }
     /// What is ready below sample `limit`, with the index of its first sample.
     pub fn take(&mut self, limit: i64) -> Option<(i64, Vec<u8>)> {
         let frames = (limit.min(self.end()) - self.base).max(0) as usize;
@@ -65,22 +65,48 @@ impl Aligner {
     }
 }
 
-struct Audio { mic: Option<Mic>, aligner: Aligner, origin: i64, failed: bool }
+struct Audio {
+    mic: Option<Mic>, system: Option<Mic>,
+    aligner: Aligner, sys_aligner: Aligner,
+    origin: i64, failed: bool, mix: bool,
+}
+fn collect_source(source: &Option<Mic>, aligner: &mut Aligner, origin: i64, failed: &mut bool) {
+    let Some(source) = source else { return };
+    while let Ok(packet) = source.packets.try_recv() {
+        match packet {
+            Ok(p) => {
+                let start = ((i128::from(p.qpc) - i128::from(origin)) * RATE as i128).div_euclid(10_000_000) as i64;
+                aligner.push(start, &p.data);
+            }
+            Err(_) => *failed = true,
+        }
+    }
+}
+fn mix_pcm(a: &mut [u8], b: &[u8]) {
+    for (a, b) in a.chunks_exact_mut(2).zip(b.chunks_exact(2)) {
+        let x = i16::from_le_bytes([a[0], a[1]]);
+        let y = i16::from_le_bytes([b[0], b[1]]);
+        a.copy_from_slice(&x.saturating_add(y).to_le_bytes());
+    }
+}
 impl Audio {
     fn collect(&mut self) {
-        let Some(mic) = &self.mic else { return };
-        while let Ok(packet) = mic.packets.try_recv() {
-            match packet {
-                Ok(p) => {
-                    let start = ((i128::from(p.qpc) - i128::from(self.origin)) * RATE as i128).div_euclid(10_000_000) as i64;
-                    self.aligner.push(start, &p.data);
-                }
-                Err(_) => self.failed = true, // the device went away: the picture goes on, the rest of the sound is silence
-            }
+        collect_source(&self.mic, &mut self.aligner, self.origin, &mut self.failed);
+        if self.mix {
+            collect_source(&self.system, &mut self.sys_aligner, self.origin, &mut self.failed);
+        } else {
+            collect_source(&self.system, &mut self.aligner, self.origin, &mut self.failed);
         }
     }
     unsafe fn write(&mut self, writer: &Writer, limit: i64) -> Result<(), String> {
-        if let Some((base, pcm)) = self.aligner.take(limit) {
+        if self.mix {
+            self.aligner.pad_to(limit);
+            self.sys_aligner.pad_to(limit);
+        }
+        if let Some((base, mut pcm)) = self.aligner.take(limit) {
+            if self.mix {
+                if let Some((_, other)) = self.sys_aligner.take(limit) { mix_pcm(&mut pcm, &other); }
+            }
             let frames = (pcm.len() / FRAME_BYTES) as i64;
             let time = base * HNS / RATE;
             writer.audio(&pcm, time, (base + frames) * HNS / RATE - time).map_err(|e| format!("Cannot write the sound: {e}"))?;
@@ -89,38 +115,63 @@ impl Audio {
     }
 }
 
+/// Resize the captured BGRA image without allocating on each frame.
+fn scale_frame(src: &[u8], from: (u32, u32), dst: &mut [u8], to: (u32, u32)) {
+    for y in 0..to.1 as usize {
+        let sy = y * from.1 as usize / to.1 as usize;
+        for x in 0..to.0 as usize {
+            let sx = x * from.0 as usize / to.0 as usize;
+            let a = (sy * from.0 as usize + sx) * 4;
+            let b = (y * to.0 as usize + x) * 4;
+            dst[b..b+4].copy_from_slice(&src[a..a+4]);
+        }
+    }
+}
+
 unsafe fn run_inner(options: &RecOptions, size: (u32, u32), stop: &AtomicBool, level: Arc<AtomicU32>, ready: &mut Option<SyncSender<Result<Instant, String>>>) -> Result<RecStats, String> {
     let fps = i64::from(options.fps);
-    let mut pixels = vec![0u8; (size.0 as usize).checked_mul(size.1 as usize).and_then(|v| v.checked_mul(4)).ok_or("Recording area is too large")?];
+    let output = super::output_size(size, options.resolution);
+    let len = |s: (u32, u32)| (s.0 as usize).checked_mul(s.1 as usize).and_then(|v| v.checked_mul(4)).ok_or("Recording area is too large");
+    let mut pixels = vec![0u8; len(output)?];
+    let mut native = if output != size { Some(vec![0u8; len(size)?]) } else { None };
     // Declared in the order they are released backwards: encoder first (finalized), then the capture and its D3D device.
     let capture = Capture::new(options.area, size.0, size.1)?;
-    let mut writer = Writer::new(&options.out, size.0, size.1, options.fps, options.mic, Some(&capture.device))?;
+    let mut writer = Writer::new(&options.out, output.0, output.1, options.fps, options.mic || options.internal, options.bitrate, Some(&capture.device))?;
+    let mut grab = |p: &mut [u8]| -> Result<bool, String> {
+        if let Some(n) = &mut native {
+            let changed = capture.update(n)?;
+            if changed { scale_frame(n, size, p, output); }
+            Ok(changed)
+        } else { capture.update(p) }
+    };
     let mut mic_failed = false;
-    let started = (|| -> Result<(Option<Mic>, i64, Instant), String> {
+    let started = (|| -> Result<(Option<Mic>, Option<Mic>, i64, Instant), String> {
         // no microphone, a privacy-blocked one or one that does not answer must not stop the screen recording: it goes on
         // with a silent audio track (counted as a lost microphone in the stats)
-        let mic = if options.mic { Mic::start(level).map_err(|_| mic_failed = true).ok() } else { None };
+        let mic = if options.mic { Mic::start(level, false).map_err(|_| mic_failed = true).ok() } else { None };
+        let system = if options.internal { Some(Mic::start(Arc::new(AtomicU32::new(0)), true).map_err(|e| format!("Cannot capture system audio: {e}"))?) } else { None };
         // the first picture before the clock starts, so the file does not open on a black frame
         let wait = Instant::now();
-        while !capture.update(&mut pixels)? && wait.elapsed() < Duration::from_millis(1000) { thread::sleep(Duration::from_millis(10)); }
+        while !grab(&mut pixels)? && wait.elapsed() < Duration::from_millis(1000) { thread::sleep(Duration::from_millis(10)); }
         let (mut counter, mut frequency) = (0, 0);
         QueryPerformanceFrequency(&mut frequency).map_err(|e| e.to_string())?;
         QueryPerformanceCounter(&mut counter).map_err(|e| e.to_string())?;
-        Ok((mic, (i128::from(counter) * 10_000_000 / i128::from(frequency)) as i64, Instant::now()))
+        Ok((mic, system, (i128::from(counter) * 10_000_000 / i128::from(frequency)) as i64, Instant::now()))
     })();
-    let (mic, origin, start) = match started {
+    let (mic, system, origin, start) = match started {
         Ok(v) => v,
         Err(e) => { drop(writer); let _ = std::fs::remove_file(&options.out); return Err(e); } // `mic`, if it was made, ended with the closure
     };
     if ready.take().unwrap().send(Ok(start)).is_err() { drop(writer); let _ = std::fs::remove_file(&options.out); return Err("Recorder was dropped during start".into()); }
 
-    let mut audio = Audio { mic, aligner: Aligner::default(), origin, failed: mic_failed };
-    let mut stats = RecStats { has_audio: options.mic, ..Default::default() };
-    let (next, result) = pump(&Clock { fps, start, stop }, &mut pixels, &mut |p| capture.update(p), &writer, &mut audio, &mut stats);
+    let mut audio = Audio { mic, system, aligner: Aligner::default(), sys_aligner: Aligner::default(), origin, failed: mic_failed, mix: options.mic && options.internal };
+    let mut stats = RecStats { has_audio: options.mic || options.internal, ..Default::default() };
+    let (next, result) = pump(&Clock { fps, start, stop }, &mut pixels, &mut grab, &writer, &mut audio, &mut stats);
     // Everything below runs on success and on error alike: the file is closed with what was recorded.
     if let Some(mic) = &mut audio.mic { mic.stop(); }
+    if let Some(system) = &mut audio.system { system.stop(); }
     audio.collect();
-    let tail = if options.mic {
+    let tail = if options.mic || options.internal {
         audio.aligner.pad_to(next * RATE / fps);
         audio.write(&writer, next * RATE / fps)
     } else { Ok(()) };
@@ -156,7 +207,7 @@ unsafe fn pump(clock: &Clock, pixels: &mut [u8], grab: &mut dyn FnMut(&mut [u8])
             stats.frames += 1;
             next = now + 1;
             audio.collect();
-            audio.write(writer, next * RATE / fps)?;
+            audio.write(writer, if audio.mix { (next * RATE / fps - RATE / 10).max(0) } else { next * RATE / fps })?;
         }
     })();
     (next, result)
@@ -216,7 +267,7 @@ mod tests {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
             let path = std::env::temp_dir().join(format!("winrust-rec-clock-{}.mp4", std::process::id()));
-            let mut writer = Writer::new(&path, 320, 180, 30, false, None).unwrap();
+            let mut writer = Writer::new(&path, 320, 180, 30, false, 0, None).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stopper = stop.clone();
             let ender = thread::spawn(move || { thread::sleep(Duration::from_millis(1200)); stopper.store(true, Ordering::Release); });
@@ -227,7 +278,7 @@ mod tests {
                 for (i, b) in p.iter_mut().enumerate() { *b = (i as u32 + calls * 7) as u8; }
                 Ok(!calls.is_multiple_of(3))
             };
-            let mut audio = Audio { mic: None, aligner: Aligner::default(), origin: 0, failed: false };
+            let mut audio = Audio { mic: None, system: None, aligner: Aligner::default(), sys_aligner: Aligner::default(), origin: 0, failed: false, mix: false };
             let mut stats = RecStats::default();
             let mut pixels = vec![0u8; 320 * 180 * 4];
             let (next, result) = pump(&Clock { fps: 30, start: Instant::now(), stop: &stop }, &mut pixels, &mut grab, &writer, &mut audio, &mut stats);
@@ -246,5 +297,20 @@ mod tests {
             MFShutdown().unwrap();
             CoUninitialize();
         }
+    }
+}
+
+#[cfg(test)]
+mod mixing_tests {
+    use super::*;
+    #[test]
+    fn mixing_is_saturating_and_resize_samples_valid_pixels() {
+        let mut a = [0x30, 0x75, 0, 0];
+        mix_pcm(&mut a, &[0x30, 0x75, 1, 0]);
+        assert_eq!(a, [0xff, 0x7f, 1, 0]);
+        let src = [1u8; 4*4*4];
+        let mut out = [0u8; 2*2*4];
+        scale_frame(&src, (4,4), &mut out, (2,2));
+        assert_eq!(out, [1u8; 16]);
     }
 }
