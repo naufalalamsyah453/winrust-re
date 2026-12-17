@@ -25,7 +25,7 @@ struct Preview{target:isize,pid:u32,tid:u32,picture:Picture}
 struct Cover(HWND);
 impl Drop for Cover{fn drop(&mut self){unsafe{DestroyWindow(self.0);}}}
 struct Motion {
-    cover:Cover, bar:HWND, target:HWND,pid:u32,tid:u32,from:HWND,restore:bool,
+    _cover:Cover, bar:HWND, target:HWND,pid:u32,tid:u32,from:HWND,restore:bool,
     // keep composition resources alive through the last frame
     _target:IDCompositionTarget,_picture:Picture,
 }
@@ -152,6 +152,9 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
     if hwnd.is_null(){return None}let cover=Cover(hwnd);
     if SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA)==0{return None}
     let target=dc.CreateTargetForHwnd(whwnd(hwnd),true).ok()?;
+    // DComp applies a visual's offset BEFORE its transform. Separate the
+    // translation parent from the scaled child, so the anchor is not scaled.
+    let root:IDCompositionVisual=dc.CreateVisual().ok()?;
     let visual:IDCompositionVisual=dc.CreateVisual().ok()?;
     let alpha:IDCompositionVisual3=visual.cast().ok()?;
     let scale=dc.CreateScaleTransform().ok()?;
@@ -159,8 +162,9 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
     visual.SetTransform(&scale).ok()?;
     visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR).ok()?;
     visual.SetContent(&picture.surface).ok()?;
-    visual.SetOffsetX2(start.x).ok()?;visual.SetOffsetY2(start.y).ok()?;alpha.SetOpacity2(start.opacity).ok()?;
-    target.SetRoot(&visual).ok()?;dc.Commit().ok()?;
+    root.SetOffsetX2(start.x).ok()?;root.SetOffsetY2(start.y).ok()?;alpha.SetOpacity2(start.opacity).ok()?;
+    root.AddVisual(&visual,false,None::<&IDCompositionVisual>).ok()?;
+    target.SetRoot(&root).ok()?;dc.Commit().ok()?;
     let bar=BAR.load(Relaxed) as HWND;if bar.is_null(){return None}
     // Show the initial pose once; later frames are compositor-generated.
     let below=bars::cur().map_or(HWND_TOPMOST,|b|b.hwnd);
@@ -169,14 +173,14 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
     let ax=curve(dc,start.x,end.x,ms,restore)?;let ay=curve(dc,start.y,end.y,ms,restore)?;
     let a_scale=curve(dc,start.scale,end.scale,ms,restore)?;
     let opacity=curve(dc,start.opacity,end.opacity,ms,restore)?;
-    visual.SetOffsetX(&ax).ok()?;visual.SetOffsetY(&ay).ok()?;
+    root.SetOffsetX(&ax).ok()?;root.SetOffsetY(&ay).ok()?;
     scale.SetScaleX(&a_scale).ok()?;scale.SetScaleY(&a_scale).ok()?;
     alpha.SetOpacity(&opacity).ok()?;dc.Commit().ok()?;
     // One completion timer, not a rendering timer. The app is not restored
     // underneath an active animation: Windows 10's proven ULW restore path
     // runs after the temporary DComp HWND has been destroyed.
     if SetTimer(bar,TIMER,ms+24,None)==0{return None}
-    LIVE.set(Some(Motion{cover,bar,target:w,pid,tid,from:GetForegroundWindow(),restore,_target:target,_picture:picture}));
+    LIVE.set(Some(Motion{_cover:cover,bar,target:w,pid,tid,from:GetForegroundWindow(),restore,_target:target,_picture:picture}));
     Some(())
 }
 /// True if the visual transition was accepted; false means act immediately.
