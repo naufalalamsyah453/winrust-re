@@ -1,22 +1,22 @@
 //! GPU-composited taskbar minimize/restore. The real app's renderer and
 //! restore protocol are untouched. A fixed, non-activating cover hosts a
-//! native-resolution snapshot; DWM animates scale, translation and opacity
-//! together at the monitor cadence. No WM_PAINT or SetWindowPos per frame.
+//! native-resolution opaque snapshot; DWM animates only scale and position.
+//! The real HWND's native transition is suppressed for the duration.
 use super::*;
 use i18n::style::{Anim,WindowMotion};
 use std::collections::VecDeque;
 use windows::Win32::Graphics::{
     Direct3D11::{D3D11_BOX,ID3D11DeviceContext,ID3D11Texture2D,ID3D11Device},
-    DirectComposition::{IDCompositionAnimation,IDCompositionDevice,IDCompositionSurface,IDCompositionTarget,IDCompositionVisual,IDCompositionVisual3,DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR},
+    DirectComposition::{IDCompositionAnimation,IDCompositionDevice,IDCompositionSurface,IDCompositionTarget,IDCompositionVisual,DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR},
     Dxgi::{IDXGIAdapter1,IDXGIOutput1,IDXGIResource,DXGI_OUTDUPL_FRAME_INFO},
     Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_MODE_ROTATION_IDENTITY},
 };
-use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+use windows_sys::Win32::Graphics::Dwm::{DwmFlush,DwmGetWindowAttribute,DwmSetWindowAttribute,DWMWA_TRANSITIONS_FORCEDISABLED};
 
 pub const TIMER:usize=0x5752;
-const FULL_MS:u32=300;
-const ICON_MS:u32=340;
-const FALLBACK_TIMER:usize=0x5753;
+const FULL_MS:u32=240;
+const ICON_MS:u32=260;
+const HANDOFF_TIMER:usize=0x5753;
 const CACHE_LIMIT:u64=64<<20;
 
 #[derive(Clone)]
@@ -28,12 +28,33 @@ impl Drop for Cover{fn drop(&mut self){unsafe{DestroyWindow(self.0);}}}
 struct Motion {
     _cover:Cover, bar:HWND, target:HWND,pid:u32,tid:u32,from:HWND,restore:bool,
     // keep composition resources alive through the last frame
-    _target:IDCompositionTarget,_picture:Picture,
+    _target:IDCompositionTarget,_picture:Picture,_native:NativeTransition,
+}
+struct Handoff{motion:Motion,started:u64}
+// Only suppress native motion on this HWND, and put its previous policy back.
+struct NativeTransition{w:HWND,previous:i32,pid:u32,tid:u32}
+impl NativeTransition{
+    unsafe fn suppress(w:HWND,pid:u32,tid:u32)->Option<Self>{
+        let mut previous=0i32;
+        let attr=DWMWA_TRANSITIONS_FORCEDISABLED as u32;
+        if DwmGetWindowAttribute(w,attr,(&mut previous as *mut i32).cast(),4)<0{return None}
+        let disabled=1i32;
+        if DwmSetWindowAttribute(w,attr,(&disabled as *const i32).cast(),4)<0{return None}
+        Some(Self{w,previous,pid,tid})
+    }
+}
+impl Drop for NativeTransition{
+    fn drop(&mut self){unsafe{
+        let mut pid=0;let tid=GetWindowThreadProcessId(self.w,&mut pid);
+        if pid==self.pid&&tid==self.tid&&IsWindow(self.w)!=0{
+            let _=DwmSetWindowAttribute(self.w,DWMWA_TRANSITIONS_FORCEDISABLED as u32,(&self.previous as *const i32).cast(),4);
+        }
+    }}
 }
 thread_local!{
     static CACHE:RefCell<VecDeque<Preview>>=const{RefCell::new(VecDeque::new())};
     static LIVE:RefCell<Option<Motion>>=const{RefCell::new(None)};
-    static FALLBACK:RefCell<Option<ThumbnailMotion>>=const{RefCell::new(None)};
+    static HANDOFF:RefCell<Option<Handoff>>=const{RefCell::new(None)};
     static ANCHOR:Cell<Option<(isize,RECT,u64)>>=const{Cell::new(None)};
     static LAST_FRAME:Cell<Option<(isize,RECT,u64)>>=const{Cell::new(None)};
 }
@@ -84,14 +105,14 @@ fn bounds(r:RECT)->(i32,i32){(r.right-r.left,r.bottom-r.top)}
 fn contains(a:RECT,b:RECT)->bool{a.left<=b.left&&a.top<=b.top&&a.right>=b.right&&a.bottom>=b.bottom}
 fn union(a:RECT,b:RECT)->RECT{RECT{left:a.left.min(b.left),top:a.top.min(b.top),right:a.right.max(b.right),bottom:a.bottom.max(b.bottom)}}
 #[derive(Clone,Copy,Debug)]
-struct Pose{x:f32,y:f32,scale:f32,opacity:f32}
-fn poses(rect:RECT,anchor:(i32,i32),icon:bool)->(RECT,Pose,Pose){
-    let(w,h)=bounds(rect);let scale=if icon{(36.0/w.max(h) as f32).clamp(0.012,0.35)}else{0.22};
+struct Pose{x:f32,y:f32,scale:f32}
+fn poses(rect:RECT,anchor:(i32,i32),_icon:bool)->(RECT,Pose,Pose){
+    let(w,h)=bounds(rect);let scale=(36.0/w.max(h) as f32).clamp(0.012,0.35);
     let(x,y)=(anchor.0 as f32-w as f32*scale/2.0,anchor.1 as f32-h as f32*scale/2.0);
     let tiny=RECT{left:x.floor()as i32,top:y.floor()as i32,right:(x+w as f32*scale).ceil()as i32,bottom:(y+h as f32*scale).ceil()as i32};
     let host=union(rect,tiny);
-    (host,Pose{x:(rect.left-host.left)as f32,y:(rect.top-host.top)as f32,scale:1.0,opacity:1.0},
-     Pose{x:x-host.left as f32,y:y-host.top as f32,scale,opacity:if icon{0.0}else{0.12}})
+    (host,Pose{x:(rect.left-host.left)as f32,y:(rect.top-host.top)as f32,scale:1.0},
+     Pose{x:x-host.left as f32,y:y-host.top as f32,scale})
 }
 /// Smoothstep for minimize, the desktop's cubic ease-out for restore.
 /// All geometry components use the exact same progress, preserving aspect.
@@ -178,17 +199,17 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
 }
 pub unsafe fn stop(){
     if let Some(m)=LIVE.with_borrow_mut(|s|s.take()){KillTimer(m.bar,TIMER);drop(m);}
-    if let Some(m)=FALLBACK.with_borrow_mut(|s|s.take()){KillTimer(m.bar,FALLBACK_TIMER);drop(m);}
+    if let Some(h)=HANDOFF.with_borrow_mut(|s|s.take()){KillTimer(h.motion.bar,HANDOFF_TIMER);drop(h);}
 }
 pub unsafe fn reset(){stop();CACHE.with_borrow_mut(|c|c.clear());ANCHOR.set(None);LAST_FRAME.set(None);}
 /// A destroyed or independently restored window cannot reuse an old picture.
 pub unsafe fn forget(w:HWND){
     CACHE.with_borrow_mut(|c|c.retain(|p|p.target!=w as isize));
-    if LIVE.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&m.target==w)) || FALLBACK.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&m.target==w)){stop();}
+    if LIVE.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&m.target==w)){stop();}
 }
 /// Don't activate a delayed restore after the user changed foreground.
 pub unsafe fn foreground(w:HWND){
-    if LIVE.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&w!=m.from&&w!=m.target&&w!=m.bar)) || FALLBACK.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&w!=m.from&&w!=m.target&&w!=m.bar)){stop();}
+    if LIVE.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&w!=m.from&&w!=m.target&&w!=m.bar)) || HANDOFF.with_borrow(|s|s.as_ref().is_some_and(|h|w!=h.motion.from&&w!=h.motion.target&&w!=h.motion.bar)){stop();}
 }
 unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pid:u32,tid:u32,ms:u32)->Option<()>{
     let(host,full,tiny)=poses(picture.rect,anchor,icon);
@@ -207,31 +228,31 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
     // translation parent from the scaled child, so the anchor is not scaled.
     let root:IDCompositionVisual=dc.CreateVisual().ok()?;
     let visual:IDCompositionVisual=dc.CreateVisual().ok()?;
-    let alpha:IDCompositionVisual3=visual.cast().ok()?;
     let scale=dc.CreateScaleTransform().ok()?;
     scale.SetScaleX2(start.scale).ok()?;scale.SetScaleY2(start.scale).ok()?;
     visual.SetTransform(&scale).ok()?;
     visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR).ok()?;
     visual.SetContent(&picture.surface).ok()?;
-    root.SetOffsetX2(start.x).ok()?;root.SetOffsetY2(start.y).ok()?;alpha.SetOpacity2(start.opacity).ok()?;
+    root.SetOffsetX2(start.x).ok()?;root.SetOffsetY2(start.y).ok()?;
     root.AddVisual(&visual,false,None::<&IDCompositionVisual>).ok()?;
     target.SetRoot(&root).ok()?;dc.Commit().ok()?;
     let bar=BAR.load(Relaxed) as HWND;if bar.is_null(){return None}
+    // If native motion cannot be suppressed, don't show a second animation.
+    let native=NativeTransition::suppress(w,pid,tid)?;
     // Show the initial pose once; later frames are compositor-generated.
     // A secondary bar can be in a different z-order band; explicitly stay above the app.
     if SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{return None}
-    if !restore{DwmFlush();}
+    // Present the fully opaque initial frame before the real window changes.
+    let _=DwmFlush();
     let ax=curve(dc,start.x,end.x,ms,restore)?;let ay=curve(dc,start.y,end.y,ms,restore)?;
     let a_scale=curve(dc,start.scale,end.scale,ms,restore)?;
-    let opacity=curve(dc,start.opacity,end.opacity,ms,restore)?;
     root.SetOffsetX(&ax).ok()?;root.SetOffsetY(&ay).ok()?;
     scale.SetScaleX(&a_scale).ok()?;scale.SetScaleY(&a_scale).ok()?;
-    alpha.SetOpacity(&opacity).ok()?;dc.Commit().ok()?;
-    // One completion timer, not a rendering timer. The app is not restored
-    // underneath an active animation: Windows 10's proven ULW restore path
-    // runs after the temporary DComp HWND has been destroyed.
+    dc.Commit().ok()?;
+    // One completion timer, not a rendering timer. Keep the last opaque
+    // frame visible until the actual restored window has presented.
     if SetTimer(bar,TIMER,ms+24,None)==0{return None}
-    LIVE.set(Some(Motion{_cover:cover,bar,target:w,pid,tid,from:GetForegroundWindow(),restore,_target:target,_picture:picture}));
+    LIVE.set(Some(Motion{_cover:cover,bar,target:w,pid,tid,from:GetForegroundWindow(),restore,_target:target,_picture:picture,_native:native}));
     Some(())
 }
 /// True if the visual transition was accepted; false means act immediately.
@@ -260,9 +281,9 @@ pub unsafe fn begin(w:HWND,anchor:Option<(i32,i32)>,restore:bool)->bool{
     let ms=if motion==Anim::Reduced{85}else if icon{ICON_MS}else{FULL_MS};
     let ok=picture.is_some_and(|p|show(p,at,icon,restore,w,pid,tid,ms).is_some());
     note(&format!("GPU transition accepted={ok} origin={at:?} duration={ms}ms"));
-    if ok{return true}
-    let ok=show_thumbnail(rect,at,icon,restore,w,pid,tid,ms).is_some();
-    note(&format!("DWM thumbnail fallback accepted={ok}"));ok
+    // No second thumbnail/opacity animation when capture is unavailable.
+    // Use the single existing native restore/minimize path instead.
+    ok
 }
 pub unsafe fn tick(bar:HWND){
     KillTimer(bar,TIMER);
@@ -270,69 +291,32 @@ pub unsafe fn tick(bar:HWND){
     let mut pid=0;let tid=GetWindowThreadProcessId(m.target,&mut pid);
     let w=m.target;let fg=GetForegroundWindow();
     let restore=m.restore&&pid==m.pid&&tid==m.tid&&IsWindow(w)!=0&&IsIconic(w)!=0&&(fg==m.from||fg==m.bar||fg.is_null());
-    drop(m); // release the temporary HWND before the real app is touched
-    if restore{bring(w);}
+    if !restore{return}
+    // bring() clears global animation state, but the local motion still owns
+    // the cover and native-transition guard. Keep them through the handoff.
+    bring(w);
+    let started=GetTickCount64();
+    if SetTimer(bar,HANDOFF_TIMER,15,None)!=0 {
+        HANDOFF.set(Some(Handoff{motion:m,started}));
+    }else{let _=DwmFlush();}
 }
-// DWM owns the live thumbnail; no screenshot is required, including for windows
-// minimized using their own caption. Only the destination rectangle is updated.
-use windows_sys::Win32::Graphics::Dwm::{DwmRegisterThumbnail,DwmUnregisterThumbnail,DwmUpdateThumbnailProperties,DWM_THUMBNAIL_PROPERTIES,DWM_TNP_RECTDESTINATION,DWM_TNP_OPACITY,DWM_TNP_VISIBLE,DWM_TNP_SOURCECLIENTAREAONLY};
-struct ThumbnailMotion{
-    cover:Cover, thumbnail:isize, bar:HWND,target:HWND,pid:u32,tid:u32,from:HWND,
-    restore:bool,host:RECT,full:Pose,tiny:Pose,rect:RECT,started:u64,ms:u32
-}
-impl Drop for ThumbnailMotion{fn drop(&mut self){unsafe{DwmUnregisterThumbnail(self.thumbnail);}}}
-fn interpolate(a:Pose,b:Pose,u:f32)->Pose{
-    let lerp=|x:f32,y:f32|x+(y-x)*u;
-    Pose{x:lerp(a.x,b.x),y:lerp(a.y,b.y),scale:lerp(a.scale,b.scale),opacity:lerp(a.opacity,b.opacity)}
-}
-unsafe fn thumbnail_frame(m:&ThumbnailMotion,t:f32)->bool{
-    let t=t.clamp(0.0,1.0);
-    let u=if m.restore{1.0-(1.0-t).powi(3)}else{t*t*(3.0-2.0*t)};
-    let(a,b)=if m.restore{(m.tiny,m.full)}else{(m.full,m.tiny)};
-    let p=interpolate(a,b,u);
-    let(w,h)=bounds(m.rect);
-    let x=p.x.round()as i32;let y=p.y.round()as i32;
-    // A thumbnail destination is in the client coordinates of its top-level
-    // host. Resize the host to the thumbnail itself to avoid a black surround.
-    let ww=(w as f32*p.scale).round().max(1.0)as i32;
-    let hh=(h as f32*p.scale).round().max(1.0)as i32;
-    if SetWindowPos(m.cover.0,HWND_TOPMOST,m.host.left+x,m.host.top+y,ww,hh,SWP_NOACTIVATE|SWP_NOOWNERZORDER)==0{return false}
-    let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:DWM_TNP_RECTDESTINATION|DWM_TNP_OPACITY|DWM_TNP_VISIBLE|DWM_TNP_SOURCECLIENTAREAONLY,
-        rcDestination:RECT{left:0,top:0,right:ww,bottom:hh},rcSource:zeroed(),opacity:(p.opacity*255.0).round()as u8,fVisible:1,fSourceClientAreaOnly:0};
-    DwmUpdateThumbnailProperties(m.thumbnail,&props)>=0
-}
-unsafe fn show_thumbnail(rect:RECT,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pid:u32,tid:u32,ms:u32)->Option<()>{
-    let(wd,ht)=bounds(rect);if wd<32||ht<32{return None}
-    let mut affinity=0;if GetWindowDisplayAffinity(w,&mut affinity)!=0&&affinity!=0{return None}
-    let(host,full,tiny)=poses(rect,anchor,icon);
-    let bar=BAR.load(Relaxed)as HWND;if bar.is_null(){return None}
-    let class=wide("WinRustWindowMotionThumbnail");let hi=GetModuleHandleW(null());
-    RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:hi,lpszClassName:class.as_ptr(),..zeroed()});
-    let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT,class.as_ptr(),null(),WS_POPUP,rect.left,rect.top,wd,ht,null_mut(),null_mut(),hi,null());
-    if hwnd.is_null(){return None}
-    let cover=Cover(hwnd);let mut thumbnail=0isize;
-    if DwmRegisterThumbnail(hwnd,w,&mut thumbnail)<0{return None}
-    let m=ThumbnailMotion{cover,thumbnail,bar,target:w,pid,tid,from:GetForegroundWindow(),restore,host,full,tiny,rect,started:GetTickCount64(),ms};
-    if !thumbnail_frame(&m,0.0){return None}
-    if SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{return None}
-    if SetTimer(bar,FALLBACK_TIMER,15,None)==0{return None}
-    FALLBACK.set(Some(m));Some(())
-}
-pub unsafe fn thumbnail_tick(bar:HWND){
-    let Some(m)=FALLBACK.with_borrow_mut(|s|s.take())else{KillTimer(bar,FALLBACK_TIMER);return};
-    let elapsed=GetTickCount64().saturating_sub(m.started);
-    let mut pid=0;let tid=GetWindowThreadProcessId(m.target,&mut pid);
-    let valid=IsWindow(m.target)!=0&&pid==m.pid&&tid==m.tid;
-    if valid&&elapsed<u64::from(m.ms)&&thumbnail_frame(&m,elapsed as f32/m.ms as f32){
-        FALLBACK.set(Some(m));return
+pub const RESTORE_HANDOFF_TIMER:usize=HANDOFF_TIMER;
+pub unsafe fn handoff_tick(bar:HWND){
+    let Some(h)=HANDOFF.with_borrow_mut(|s|s.take())else{KillTimer(bar,HANDOFF_TIMER);return};
+    let m=&h.motion;let w=m.target;
+    let mut pid=0;let tid=GetWindowThreadProcessId(w,&mut pid);
+    let valid=IsWindow(w)!=0&&pid==m.pid&&tid==m.tid;
+    let elapsed=GetTickCount64().saturating_sub(h.started);
+    // Host-protocol windows acknowledge after submitting their new surface.
+    // Third-party windows use their visibility and the compositor fence.
+    let ready=valid&&IsIconic(w)==0&&IsWindowVisible(w)!=0&&!restore_pending(w);
+    if valid&&!ready&&elapsed<350{
+        HANDOFF.set(Some(h));return
     }
-    KillTimer(bar,FALLBACK_TIMER);
-    let w=m.target;let fg=GetForegroundWindow();
-    let restore=valid&&m.restore&&IsIconic(w)!=0&&(fg==m.from||fg==m.bar||fg.is_null());
-    drop(m);
-    if restore{bring(w)}
+    KillTimer(bar,HANDOFF_TIMER);
+    if ready{let _=DwmFlush();}
+    drop(h);
 }
-pub const THUMBNAIL_TIMER:usize=FALLBACK_TIMER;
 #[cfg(test)]
 mod tests{
     use super::*;
