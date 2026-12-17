@@ -530,6 +530,7 @@ unsafe fn force_fg(hw: HWND) {
 
 /// Activate a visible window without changing its geometry; restore a minimized one once.
 pub(crate) unsafe fn bring(w: HWND) {
+    window_motion::stop(); // normal restore must never race a DComp transition
     if IsWindow(w) == 0 { return; }
     if restore_pending(w) { return; }
     cancel_pending_restore();

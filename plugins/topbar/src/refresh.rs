@@ -319,6 +319,8 @@ pub(crate) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
         return; // only whole windows (not carets, cursors, parts of controls)
     }
     if ev == 0x8001 && restore_pending(w) { cancel_pending_restore(); }
+    if ev == 0x8001 || ev == 0x0017 { window_motion::forget(w); }
+    if ev == 0x0003 { window_motion::foreground(w); }
     if ev == 0x0017 || ev == 0x8001 { snapshots::remove(w as isize); }
     if ev == 0x8001 || (ev == 0x8003 && IsWindowVisible(w) == 0) { sw_forget(w); } // destroyed, or hidden (an app that closes to its tray): off the Alt+Tab cards
     let bar = BAR.load(Relaxed) as HWND;

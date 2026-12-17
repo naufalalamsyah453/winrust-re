@@ -130,6 +130,13 @@ unsafe fn devices() -> Option<Devices> {
     made
 }
 
+/// Window motion uses the same warmed GPU device as desktop transitions.
+/// It does not change the live bar's ULW/DComp selection.
+pub(crate) unsafe fn motion_device() -> Option<(IDCompositionDevice, ID3D11DeviceContext, ID3D11Device, IDXGIAdapter1)> {
+    let d = devices()?;
+    Some((d.dc,d.ctx,d.dev,d.adapter))
+}
+
 /// Makes the devices ahead of the first switch (the bar's start, with its own desktops in use).
 pub(crate) unsafe fn warm() {
     let _ = devices();

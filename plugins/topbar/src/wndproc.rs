@@ -5,6 +5,7 @@ use super::*;
 /// Win+1..9: opens the n-th app's pin, or brings its window up (a second press on the only window minimizes it,
 /// with several windows each press moves on to the next one, whether they share a button or have one each).
 unsafe fn win_num(n: usize) {
+    window_motion::stop();
     let Some((pin, wins)) = app_at(n) else { return };
     if wins.is_empty() {
         cancel_pending_restore();
@@ -37,6 +38,7 @@ pub(crate) unsafe fn tile_windows() {
 }
 
 unsafe fn click(h: i32, left: bool, mid: bool) {
+    window_motion::stop(); // a newer click supersedes an outstanding visual transition
     if h <= 0 || !left { cancel_pending_restore(); }
     match h {
         SEARCH if left => search_toggle(),
@@ -115,9 +117,9 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                         window_motion::begin(fg,anchor,false);
                         minimize_from_bar(fg);
                     } else {
-                        if IsIconic(w)!=0 { window_motion::begin(w,anchor,true); }
-                        else { window_motion::stop(); }
-                        bring(w);
+                        // The preview expands while the real window is still minimized.
+                        // Only the completion callback invokes the existing restore path.
+                        if IsIconic(w)==0 || !window_motion::begin(w,anchor,true) { bring(w); }
                     }
                 }
                 _ => {}
@@ -521,7 +523,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         // a monitor came, went or moved: the bars follow (the main bar's window hears of it first; the others' copies are ignored)
-        WM_DISPLAYCHANGE if hwnd == BAR.load(Relaxed) as HWND => bars::sync(),
+        WM_DISPLAYCHANGE if hwnd == BAR.load(Relaxed) as HWND => { window_motion::reset(); bars::sync(); },
         WM_DISPLAYCHANGE => {}
         // a bar's monitor changed its scale: said to the main bar by another message, so that no bar is taken down inside its own handler
         // (every monitor's scale comes as one of these when the displays start up at sign-in: one sync answers them all)
@@ -531,6 +533,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         SYNC_BARS => {
+            window_motion::reset();
             SYNC_PENDING.set(false);
             bars::sync();
         }
