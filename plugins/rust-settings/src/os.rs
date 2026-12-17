@@ -181,8 +181,7 @@ pub trait Os {
     fn about_info(&self) -> crate::more::AboutInfo;
     /// The apps Windows has registered for a kind of file or link and the index of the default (None: nothing is linked).
     fn assoc_apps(&self, a: &Assoc) -> (Vec<DefApp>, Option<usize>);
-    /// The user chose app `i` of `assoc_apps`: Windows' own Default apps page opens, where the choice is made (Windows lets no app set a
-    /// default itself).
+    /// Select an association natively; protected defaults may require approved device policy at sign-in.
     fn assoc_pick(&self, a: &Assoc, i: usize, owner: isize, done: Note);
     /// What WinRust's own file manager or terminal is here (not a Windows setting).
     fn own_default(&self, k: DefKind) -> String;

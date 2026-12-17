@@ -466,7 +466,7 @@ impl Os for Demo {
         (list.iter().map(|n| DefApp { name: (*n).into(), exe: format!("{}.exe", n.to_lowercase().replace(' ', "")) }).collect(), Some(cur))
     }
     fn assoc_pick(&self, a: &Assoc, i: usize, _owner: isize, _done: Note) {
-        // the real one opens Windows' page; what the user does there is Windows' business, the list stays as it was
+        // The demo records a request without touching the registry or pretending a policy has already applied.
         let _ = demo_assoc(a);
         self.note(format!("assoc_pick {} {i}", a.name));
     }

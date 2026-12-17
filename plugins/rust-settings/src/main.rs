@@ -597,7 +597,7 @@ pub fn listed(op: Op) -> bool {
 pub fn def_assoc(op: Op) -> Option<more::Assoc> {
     match op {
         Op::Def(k) => k.assoc(),
-        Op::DefExt => more::clean_ext(&more::ext_query()).map(|name| more::Assoc { name, protocol: false }),
+        Op::DefExt => more::clean_assoc(&more::ext_query()),
         _ => None,
     }
 }
@@ -948,6 +948,9 @@ pub fn finish_confirm(keep: bool) {
 fn main() {
     winrust_common::crash::install("rust-settings"); // a panic leaves its message in %LOCALAPPDATA%\WinRust\crash.log before the abort
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--assoc-policy") {
+        std::process::exit(if sysx::association_policy_cli(&args[1..]) { 0 } else { 1 });
+    }
     if args.first().map(String::as_str) == Some("--nightlight") {
         return ext::night_helper(); // the colour filter's background process, see ext.rs
     }

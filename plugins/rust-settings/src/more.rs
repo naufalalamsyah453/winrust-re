@@ -710,6 +710,16 @@ pub fn clean_ext(q: &str) -> Option<String> {
     (!e.is_empty() && e.len() <= 20 && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+')).then(|| format!(".{e}"))
 }
 
+/// Search individual file types or supported URL schemes.
+pub fn clean_assoc(q: &str) -> Option<Assoc> {
+    let s = q.trim().to_ascii_lowercase();
+    let scheme = s.trim_end_matches(':');
+    if matches!(scheme, "http" | "https" | "mailto") {
+        return Some(Assoc { name: scheme.into(), protocol: true });
+    }
+    clean_ext(q).map(|name| Assoc { name, protocol: false })
+}
+
 pub fn defaults_rows() -> Vec<Group> {
     let o = os();
     let q = ext_query();
@@ -723,14 +733,13 @@ pub fn defaults_rows() -> Vec<Group> {
     let mut head = Group::new(t!("Открыть в", "Open with", ja: "開くアプリ", pt: "Abrir com", zh: "打开方式"))
         .note(t!("Выберите приложение для каждого вида файлов", "Pick an app for each kind of file"))
         .extra(Extra::Search(String::new()))
-        .foot(t!("Выбор делается в параметрах Windows: они откроются по нажатию (Windows не даёт приложениям менять это самим).", "Select an app, then confirm it in Windows Default apps. This list refreshes from the system."));
+        .foot("Unprotected file defaults can change directly. Protected defaults require device-wide policy approval and sign-in. Search an extension or http, https, mailto. No Windows Settings app opens.");
     if q.trim().is_empty() {
         head.rows = DefKind::ALL
             .iter()
             .map(|&k| match k.assoc() {
                 Some(a) => {
-                    // a link scheme cannot be chosen in the open-with dialog: it opens Windows' own settings (which lends Explorer while open)
-                    let sub = if a.protocol { format!("{} \u{b7} {}", k.sub(), t!("откроются параметры Windows", "opens Windows Settings")) } else { k.sub().to_string() };
+                    let sub = if a.name == "http" { "HTTP / HTTPS and registered HTML types".to_string() } else { format!("{} · Selects {}", k.sub(), a.name) };
                     select(k.label(), sub, Op::Def(k), format!("def:{k:?}"), &a).0
                 }
                 // WinRust's own file manager and terminal are fixed by what is installed, not a setting of Windows: shown, not offered
@@ -740,8 +749,9 @@ pub fn defaults_rows() -> Vec<Group> {
                 }
             })
             .collect();
-    } else if let Some(e) = clean_ext(&q) {
-        let (l, known) = select(&e, tf!("Приложение по умолчанию для файлов {}", "Default app for {} files", e), Op::DefExt, format!("def:{e}"), &Assoc { name: e.clone(), protocol: false });
+    } else if let Some(a) = clean_assoc(&q) {
+        let e = a.name.clone();
+        let (l, known) = select(&e, format!("Default app for {e}"), Op::DefExt, format!("def:{e}"), &a);
         head.extra = Extra::Search(if known { t!("1 совпадение", "1 match").to_string() } else { t!("нет совпадений", "no match").to_string() });
         if known {
             head.rows = vec![l];

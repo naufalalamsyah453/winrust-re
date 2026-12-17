@@ -346,9 +346,11 @@ fn a_computer_name_is_checked_before_windows_sees_it_and_a_refusal_is_told() {
 }
 
 #[test]
-fn default_apps_list_what_windows_has_and_a_pick_opens_windows_own_chooser() {
+fn default_apps_list_real_defaults_and_send_native_association_requests() {
     assert_eq!((page_for("ms-settings:defaultapps"), page_for("ms-settings:appsfeatures")), (DEFAULTS_PAGE, APPS_PAGE));
     assert_eq!((more::clean_ext("*.WebP"), more::clean_ext(".mkv"), more::clean_ext("a b"), more::clean_ext("C:/x"), more::clean_ext(" ")), (Some(".webp".into()), Some(".mkv".into()), None, None, None));
+    assert_eq!(more::clean_assoc("HTTPS:"), Some(more::Assoc { name: "https".into(), protocol: true }));
+    assert_eq!(more::clean_assoc(".pdf"), Some(more::Assoc { name: ".pdf".into(), protocol: false }));
     let (mut s, d) = win("defaults");
     let rows = &s.pg.groups[0].rows;
     assert_eq!(rows.len(), 8, "the design's eight rows");
@@ -363,14 +365,14 @@ fn default_apps_list_what_windows_has_and_a_pick_opens_windows_own_chooser() {
     assert_eq!(items.iter().position(|m| m.radio == Some(true)), Some(0));
     let mut cx = Cx::default();
     s.command(TAG_PICK, 2, &mut cx);
-    assert_eq!(d.log(), vec!["assoc_pick .jpg 2".to_string()], "Windows' own page is asked to open");
-    assert_eq!(toasts(&cx).len(), 1, "the toast says Windows' settings open");
-    assert_eq!(photos(&s), "WinRust Photos", "nothing is set here: Windows sets it on its page");
+    assert_eq!(d.log(), vec!["assoc_pick .jpg 2".to_string()], "the native association manager receives the request");
+    assert_eq!(toasts(&cx).len(), 1, "the toast says the association is being checked");
+    assert_eq!(photos(&s), "WinRust Photos", "the current default does not change until the backend verifies it");
     // the rows that are WinRust's own do nothing
     d.clear_log();
     press(&mut s, |l| l.key == "def:Files", P_CTL);
     assert!(d.log().is_empty());
-    // a link scheme goes to the same call (Live sends it to Windows' settings page)
+    // a link scheme goes to the same native manager
     let at = id(&s, |l| l.key == "def:Web", P_CTL);
     click(&mut s, at);
     s.command(TAG_PICK, 1, &mut Cx::default());

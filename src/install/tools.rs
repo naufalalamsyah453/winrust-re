@@ -82,6 +82,18 @@ pub(crate) fn st_install() -> Result<(), String> {
 }
 
 pub(crate) fn st_uninstall() -> Result<(), String> {
+    // Remove only WinRust's own policy; do not reset already applied defaults.
+    const KEY: &str = r"HKLM\Software\Policies\Microsoft\Windows\System";
+    const VALUE: &str = "DefaultAssociationsConfiguration";
+    let policy = program_files().join("WinRust").join("default-associations.xml");
+    if fs::read_to_string(&policy).ok().is_some_and(|s| s.lines().nth(1) == Some("<!-- WinRust managed associations -->")) {
+        if winrust_common::reg::get_text(KEY, VALUE).is_some_and(|s| s.eq_ignore_ascii_case(&policy.to_string_lossy())) {
+            if !winrust_common::reg::delete_value(KEY, VALUE) {
+                return Err("Could not remove WinRust's default-associations policy".into());
+            }
+        }
+        let _ = fs::remove_file(&policy);
+    }
     let removed = tool_remove("rust-settings.exe", &st_dir(), Some("WinRust Settings")); // also ends the night-light helper (same exe)
     // what the night-light switch left for the user: its autostart value and its setting
     let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "WinRustNightLight", "/f"]);

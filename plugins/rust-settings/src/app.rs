@@ -455,10 +455,10 @@ impl Settings {
 
     /// Applies entry `i` of `choices(op)` and does what the window must after it.
     pub fn pick_value(&mut self, op: Op, i: usize, cx: &mut Cx) {
-        // a default app is Windows' to set: its own Default apps page opens and the user chooses there
+        // Native association manager: use the per-user fallback or an approved sign-in policy.
         if let Some(a) = crate::def_assoc(op) {
             os().assoc_pick(&a, i, self.hwnd, note());
-            self.say(t!("Откроются параметры Windows: подтвердите выбор там", "Confirm the selected application in Windows Default apps"), cx);
+            self.say("Checking the selected association...", cx);
             self.read_page();
             cx.invalidate();
             return;

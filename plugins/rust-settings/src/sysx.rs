@@ -778,6 +778,9 @@ pub fn assoc_apps(a: &Assoc) -> (Vec<DefApp>, Option<usize>) {
         apps.insert(0, DefApp { name, exe }); // the default is not among the recommended: it is still the default
         cur = Some(0);
     }
+    if association::policy_contains(&a.name) {
+        apps.push(DefApp { name: association::CLEAR_POLICY.into(), exe: String::new() });
+    }
     if let Ok(mut c) = handlers_cache().lock() {
         c.insert(key, (std::time::Instant::now(), apps.clone(), cur));
     }
@@ -797,110 +800,15 @@ fn current_handler(apps: &[DefApp], exe: &str, name: Option<&str>) -> Option<usi
         .or_else(|| unique(&|a| exe_name(&a.exe) == exe_name(exe) && (!a.exe.contains(['\\', '/']) || !exe.contains(['\\', '/']))))
 }
 
-/// Escape only the value, not the URI's structural delimiters (Microsoft Default Apps deep links).
-fn escape_component(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            use std::fmt::Write;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-const DEFAULTS_URI: &str = "ms-settings:defaultapps";
-
-fn app_uri(param: &str, name: &str) -> String {
-    format!("{DEFAULTS_URI}?{param}={}", escape_component(name))
-}
-
-/// RegisteredApplications supplies the exact name accepted by Settings, not the executable basename.
-/// Match a capability for this particular type/protocol. Never write protected UserChoice values.
-fn selected_app_uri(a: &Assoc, app: &DefApp) -> String {
-    use winrust_common::reg;
-    let mut matches: Vec<(u8, String)> = Vec::new();
-    let kind = if a.protocol { "URLAssociations" } else { "FileAssociations" };
-    let flags = 0x800 | if a.protocol { 0 } else { 0x2000 }; // fixed ProgID; file association if applicable
-    for (root, param) in [("HKCU", "registeredAppUser"), ("HKLM", "registeredAppMachine")] {
-        for (registered, ty, data) in reg::values(&format!(r"{root}\Software\RegisteredApplications")) {
-            let Some(cap) = reg::text(ty, &data) else { continue };
-            let Some(progid) = reg::get_text(&format!(r"{root}\{cap}\{kind}"), &a.name) else { continue };
-            let friendly = reg::get_text(&format!(r"{root}\{cap}"), "ApplicationName");
-            let exe = assoc_query(&progid, 2, flags);
-            let score = if progid.eq_ignore_ascii_case(&app.exe) || exe.as_ref().is_some_and(|e| e.eq_ignore_ascii_case(&app.exe)) {
-                3
-            } else if exe.as_ref().is_some_and(|e| exe_name(e) == exe_name(&app.exe)) && (registered.eq_ignore_ascii_case(&app.name) || friendly.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(&app.name))) {
-                2
-            } else if registered.eq_ignore_ascii_case(&app.name) || friendly.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(&app.name)) {
-                1
-            } else { 0 };
-            if score > 0 { matches.push((score, app_uri(param, &registered))); }
-        }
-    }
-    matches.sort_by(|a,b| b.0.cmp(&a.0));
-    if let Some((score, uri)) = matches.first() {
-        if matches.iter().filter(|(s, _)| s == score).count() == 1 { return uri.clone(); }
-    }
-    // Packaged handlers can expose an AUMID directly or via their ProgID.
-    let aumid = if app.exe.contains('!') && !app.exe.contains(['\\', '/']) {
-        Some(app.exe.clone())
-    } else {
-        reg::get_text(&format!(r"HKCR\{}\Application", app.exe), "AppUserModelID")
-    };
-    if let Some(id) = aumid.filter(|s| s.contains('!')) {
-        return app_uri("registeredAUMID", &id);
-    }
-    DEFAULTS_URI.into()
-}
-
-/// Open the chosen application's native settings and ask the user to confirm there.
-pub fn assoc_pick(a: &Assoc, i: usize, _owner: isize, done: Note) {
-    let key = format!("{}|{}", a.name, a.protocol);
-    // Use the same cached list that populated the menu, even if the menu remained open for a while.
-    let cached = handlers_cache().lock().ok().and_then(|c| c.get(&key).map(|h| h.1.clone()));
-    let apps = cached.unwrap_or_else(|| assoc_apps(a).0);
-    let Some(app) = apps.get(i).cloned() else {
-        winrust_common::settings::open_windows(DEFAULTS_URI);
-        return;
-    };
-    let uri = selected_app_uri(a, &app);
-    if let Ok(mut c) = handlers_cache().lock() { c.remove(&key); }
-    let a = a.clone();
-    std::thread::spawn(move || {
-        winrust_common::settings::open_and_wait(&uri);
-        if let Ok(mut c) = handlers_cache().lock() { c.remove(&key); }
-        let actual = assoc_string(&a, 2);
-        let name = assoc_string(&a, 4);
-        // Report success only when Windows identifies the selected full executable and
-        // does not distinguish it by another friendly name. Otherwise let the refreshed
-        // list show the actual state rather than claim a change from a basename match.
-        let applied = actual.as_ref().is_some_and(|exe| exe.eq_ignore_ascii_case(&app.exe))
-            && name.as_ref().is_none_or(|n| n.eq_ignore_ascii_case(&app.name));
-        if applied {
-            done(format!("{}: {} is the current Windows default", a.name, app.name));
-        } else {
-            done(format!("{}: choose {} in Windows Default apps to confirm", a.name, app.name));
-        }
-    });
-}
+mod association;
+pub use association::{assoc_pick, association_policy_cli};
 
 #[cfg(test)]
 mod assoc_tests {
     use super::*;
     #[test]
-    fn deep_link_encodes_registered_names_and_delimiters() {
-        assert_eq!(app_uri("registeredAppMachine", "Firefox & PDF"), "ms-settings:defaultapps?registeredAppMachine=Firefox%20%26%20PDF");
-        assert_eq!(escape_component("Café!App"), "Caf%C3%A9%21App");
-    }
-    #[test]
     fn matching_defaults_distinguishes_same_named_executables() {
-        let apps = [
-            DefApp { name: "One".into(), exe: r"C:\One\app.exe".into() },
-            DefApp { name: "Two".into(), exe: r"C:\Two\app.exe".into() },
-        ];
+        let apps = [DefApp { name: "One".into(), exe: r"C:\One\app.exe".into() }, DefApp { name: "Two".into(), exe: r"C:\Two\app.exe".into() }];
         assert_eq!(current_handler(&apps, r"C:\Two\APP.EXE", None), Some(1));
         assert_eq!(current_handler(&apps, "app.exe", None), None);
         assert_eq!(current_handler(&apps, "app.exe", Some("One")), Some(0));
