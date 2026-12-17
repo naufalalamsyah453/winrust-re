@@ -14,8 +14,9 @@ use windows::Win32::Graphics::{
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 
 pub const TIMER:usize=0x5752;
-const FULL_MS:u32=240;
-const ICON_MS:u32=280;
+const FULL_MS:u32=300;
+const ICON_MS:u32=340;
+const FALLBACK_TIMER:usize=0x5753;
 const CACHE_LIMIT:u64=64<<20;
 
 #[derive(Clone)]
@@ -32,13 +33,14 @@ struct Motion {
 thread_local!{
     static CACHE:RefCell<VecDeque<Preview>>=const{RefCell::new(VecDeque::new())};
     static LIVE:RefCell<Option<Motion>>=const{RefCell::new(None)};
+    static FALLBACK:RefCell<Option<ThumbnailMotion>>=const{RefCell::new(None)};
     static ANCHOR:Cell<Option<(isize,RECT,u64)>>=const{Cell::new(None)};
     static LAST_FRAME:Cell<Option<(isize,RECT,u64)>>=const{Cell::new(None)};
 }
 /// Small bounded diagnostic, with no file names or screenshot contents.
 pub fn note(message:&str){
     use std::io::Write;
-    let path=winrust_common::local_file("window-motion.txt");
+    let path=winrust_common::local_file("window-motion.log");
     if let Some(dir)=path.parent(){let _=std::fs::create_dir_all(dir);}
     if std::fs::metadata(&path).is_ok_and(|m|m.len()>128*1024){let _=std::fs::remove_file(&path);}
     if let Ok(mut f)=std::fs::OpenOptions::new().create(true).append(true).open(path){let _=writeln!(f,"{message}");}
@@ -176,16 +178,17 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
 }
 pub unsafe fn stop(){
     if let Some(m)=LIVE.with_borrow_mut(|s|s.take()){KillTimer(m.bar,TIMER);drop(m);}
+    if let Some(m)=FALLBACK.with_borrow_mut(|s|s.take()){KillTimer(m.bar,FALLBACK_TIMER);drop(m);}
 }
 pub unsafe fn reset(){stop();CACHE.with_borrow_mut(|c|c.clear());ANCHOR.set(None);LAST_FRAME.set(None);}
 /// A destroyed or independently restored window cannot reuse an old picture.
 pub unsafe fn forget(w:HWND){
     CACHE.with_borrow_mut(|c|c.retain(|p|p.target!=w as isize));
-    if LIVE.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&m.target==w)){stop();}
+    if LIVE.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&m.target==w)) || FALLBACK.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&m.target==w)){stop();}
 }
 /// Don't activate a delayed restore after the user changed foreground.
 pub unsafe fn foreground(w:HWND){
-    if LIVE.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&w!=m.from&&w!=m.target&&w!=m.bar)){stop();}
+    if LIVE.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&w!=m.from&&w!=m.target&&w!=m.bar)) || FALLBACK.with_borrow(|s|s.as_ref().is_some_and(|m|m.restore&&w!=m.from&&w!=m.target&&w!=m.bar)){stop();}
 }
 unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pid:u32,tid:u32,ms:u32)->Option<()>{
     let(host,full,tiny)=poses(picture.rect,anchor,icon);
@@ -215,8 +218,8 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
     target.SetRoot(&root).ok()?;dc.Commit().ok()?;
     let bar=BAR.load(Relaxed) as HWND;if bar.is_null(){return None}
     // Show the initial pose once; later frames are compositor-generated.
-    let below=bars::cur().map_or(HWND_TOPMOST,|b|b.hwnd);
-    if SetWindowPos(hwnd,below,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{return None}
+    // A secondary bar can be in a different z-order band; explicitly stay above the app.
+    if SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{return None}
     if !restore{DwmFlush();}
     let ax=curve(dc,start.x,end.x,ms,restore)?;let ay=curve(dc,start.y,end.y,ms,restore)?;
     let a_scale=curve(dc,start.scale,end.scale,ms,restore)?;
@@ -247,16 +250,19 @@ pub unsafe fn begin(w:HWND,anchor:Option<(i32,i32)>,restore:bool)->bool{
             while c.len()>4||c.iter().map(|p|p.picture.bytes()).sum::<u64>()>CACHE_LIMIT{c.pop_front();}
         });}p
     };
-    let Some(picture)=picture else{note("native fallback: no usable preview");return false};
+    let Some(rect)=picture.as_ref().map(|p|p.rect).or_else(||native_frame(w)) else{note("native fallback: no window geometry");return false};
     let mut mi:MONITORINFO=zeroed();mi.cbSize=size_of::<MONITORINFO>()as u32;
     // Use the cached visible frame rather than a minimized HWND's offscreen
     // rectangle, keeping center-mode correct on secondary monitors.
-    if GetMonitorInfoW(MonitorFromRect(&picture.rect,MONITOR_DEFAULTTONEAREST),&mut mi)==0||!contains(mi.rcMonitor,picture.rect){return false}
+    if GetMonitorInfoW(MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST),&mut mi)==0{return false}
     let center=((mi.rcWork.left+mi.rcWork.right)/2,(mi.rcWork.top+mi.rcWork.bottom)/2);
     let icon=mode==WindowMotion::Icon;let at=if icon{anchor.unwrap_or(center)}else{center};
     let ms=if motion==Anim::Reduced{85}else if icon{ICON_MS}else{FULL_MS};
-    let ok=show(picture,at,icon,restore,w,pid,tid,ms).is_some();
-    note(&format!("GPU transition accepted={ok} origin={at:?} duration={ms}ms"));ok
+    let ok=picture.is_some_and(|p|show(p,at,icon,restore,w,pid,tid,ms).is_some());
+    note(&format!("GPU transition accepted={ok} origin={at:?} duration={ms}ms"));
+    if ok{return true}
+    let ok=show_thumbnail(rect,at,icon,restore,w,pid,tid,ms).is_some();
+    note(&format!("DWM thumbnail fallback accepted={ok}"));ok
 }
 pub unsafe fn tick(bar:HWND){
     KillTimer(bar,TIMER);
@@ -267,6 +273,66 @@ pub unsafe fn tick(bar:HWND){
     drop(m); // release the temporary HWND before the real app is touched
     if restore{bring(w);}
 }
+// DWM owns the live thumbnail; no screenshot is required, including for windows
+// minimized using their own caption. Only the destination rectangle is updated.
+use windows_sys::Win32::Graphics::Dwm::{DwmRegisterThumbnail,DwmUnregisterThumbnail,DwmUpdateThumbnailProperties,DWM_THUMBNAIL_PROPERTIES,DWM_TNP_RECTDESTINATION,DWM_TNP_OPACITY,DWM_TNP_VISIBLE,DWM_TNP_SOURCECLIENTAREAONLY};
+struct ThumbnailMotion{
+    cover:Cover, thumbnail:isize, bar:HWND,target:HWND,pid:u32,tid:u32,from:HWND,
+    restore:bool,host:RECT,full:Pose,tiny:Pose,rect:RECT,started:u64,ms:u32
+}
+impl Drop for ThumbnailMotion{fn drop(&mut self){unsafe{DwmUnregisterThumbnail(self.thumbnail);}}}
+fn interpolate(a:Pose,b:Pose,u:f32)->Pose{
+    let lerp=|x:f32,y:f32|x+(y-x)*u;
+    Pose{x:lerp(a.x,b.x),y:lerp(a.y,b.y),scale:lerp(a.scale,b.scale),opacity:lerp(a.opacity,b.opacity)}
+}
+unsafe fn thumbnail_frame(m:&ThumbnailMotion,t:f32)->bool{
+    let t=t.clamp(0.0,1.0);
+    let u=if m.restore{1.0-(1.0-t).powi(3)}else{t*t*(3.0-2.0*t)};
+    let(a,b)=if m.restore{(m.tiny,m.full)}else{(m.full,m.tiny)};
+    let p=interpolate(a,b,u);
+    let(w,h)=bounds(m.rect);
+    let x=p.x.round()as i32;let y=p.y.round()as i32;
+    // A thumbnail destination is in the client coordinates of its top-level
+    // host. Resize the host to the thumbnail itself to avoid a black surround.
+    let ww=(w as f32*p.scale).round().max(1.0)as i32;
+    let hh=(h as f32*p.scale).round().max(1.0)as i32;
+    if SetWindowPos(m.cover.0,HWND_TOPMOST,m.host.left+x,m.host.top+y,ww,hh,SWP_NOACTIVATE|SWP_NOOWNERZORDER)==0{return false}
+    let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:DWM_TNP_RECTDESTINATION|DWM_TNP_OPACITY|DWM_TNP_VISIBLE|DWM_TNP_SOURCECLIENTAREAONLY,
+        rcDestination:RECT{left:0,top:0,right:ww,bottom:hh},rcSource:zeroed(),opacity:(p.opacity*255.0).round()as u8,fVisible:1,fSourceClientAreaOnly:0};
+    DwmUpdateThumbnailProperties(m.thumbnail,&props)>=0
+}
+unsafe fn show_thumbnail(rect:RECT,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pid:u32,tid:u32,ms:u32)->Option<()>{
+    let(wd,ht)=bounds(rect);if wd<32||ht<32{return None}
+    let mut affinity=0;if GetWindowDisplayAffinity(w,&mut affinity)!=0&&affinity!=0{return None}
+    let(host,full,tiny)=poses(rect,anchor,icon);
+    let bar=BAR.load(Relaxed)as HWND;if bar.is_null(){return None}
+    let class=wide("WinRustWindowMotionThumbnail");let hi=GetModuleHandleW(null());
+    RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:hi,lpszClassName:class.as_ptr(),..zeroed()});
+    let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT,class.as_ptr(),null(),WS_POPUP,rect.left,rect.top,wd,ht,null_mut(),null_mut(),hi,null());
+    if hwnd.is_null(){return None}
+    let cover=Cover(hwnd);let mut thumbnail=0isize;
+    if DwmRegisterThumbnail(hwnd,w,&mut thumbnail)<0{return None}
+    let m=ThumbnailMotion{cover,thumbnail,bar,target:w,pid,tid,from:GetForegroundWindow(),restore,host,full,tiny,rect,started:GetTickCount64(),ms};
+    if !thumbnail_frame(&m,0.0){return None}
+    if SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{return None}
+    if SetTimer(bar,FALLBACK_TIMER,15,None)==0{return None}
+    FALLBACK.set(Some(m));Some(())
+}
+pub unsafe fn thumbnail_tick(bar:HWND){
+    let Some(m)=FALLBACK.with_borrow_mut(|s|s.take())else{KillTimer(bar,FALLBACK_TIMER);return};
+    let elapsed=GetTickCount64().saturating_sub(m.started);
+    let mut pid=0;let tid=GetWindowThreadProcessId(m.target,&mut pid);
+    let valid=IsWindow(m.target)!=0&&pid==m.pid&&tid==m.tid;
+    if valid&&elapsed<u64::from(m.ms)&&thumbnail_frame(&m,elapsed as f32/m.ms as f32){
+        FALLBACK.set(Some(m));return
+    }
+    KillTimer(bar,FALLBACK_TIMER);
+    let w=m.target;let fg=GetForegroundWindow();
+    let restore=valid&&m.restore&&IsIconic(w)!=0&&(fg==m.from||fg==m.bar||fg.is_null());
+    drop(m);
+    if restore{bring(w)}
+}
+pub const THUMBNAIL_TIMER:usize=FALLBACK_TIMER;
 #[cfg(test)]
 mod tests{
     use super::*;
