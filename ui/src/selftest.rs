@@ -482,9 +482,11 @@ fn restore_ab(visual: bool) -> i32 {
             unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE); }
             pump(100);
             rep.check(unsafe { IsIconic(hwnd) != 0 }, &format!("{mode}: minimized"));
-            let n = with(hwnd, |h| h.frames).unwrap_or(0);
+            let (n, rebuilds) = with(hwnd, |h| (h.frames, h.restore_rebuilds)).unwrap_or_default();
             unsafe { ShowWindow(hwnd, SW_RESTORE); }
             check(&mut rep, "restore", n);
+            rep.check(with(hwnd, |h| h.restore_rebuilds) == Some(rebuilds + u32::from(composed)),
+                &format!("{mode}: exactly one fresh composition target after minimize"));
             unsafe { ShowWindow(hwnd, SW_HIDE); }
             pump(100);
             let n = with(hwnd, |h| h.frames).unwrap_or(0);

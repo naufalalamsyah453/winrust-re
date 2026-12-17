@@ -106,6 +106,10 @@ pub(crate) struct Host {
     /// What the shadow was last painted for: its picture's size (device pixels), the window's, and the scale.
     shadow_key: (i32, i32, i32, i32, u32),
     shadow_shown: bool,
+    // A minimized DComp host may retain a stale compositor target. Rebuild once
+    // after the next restore, not on every focus change or repaint.
+    restore_rebuild: bool,
+    pub(crate) restore_rebuilds: u32,
     pacing_on: bool,
     due: Option<u64>,
     tracking: (bool, bool),
@@ -302,6 +306,18 @@ impl Host {
     /// Redraw after the window manager has finished restoring or showing the window.
     fn reshow(&mut self) {
         if unsafe { IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 } { return; }
+        if self.composed && self.restore_rebuild {
+            self.restore_rebuild = false;
+            self.restore_rebuilds += 1;
+            // Release the old target before creating a new one for the same HWND.
+            // Do not reset the shared GPU device or recreate the application window.
+            unsafe { ShowWindow(self.shadow, SW_HIDE); }
+            self.shadow_shown = false;
+            self.surf = Surface::composed();
+            gfx::forget_window(whwnd(self.hwnd));
+            gfx::commit();
+            self.lost = false;
+        }
         self.frame();
         if self.composed {
             if !self.surf.rebind(whwnd(self.hwnd)) {
@@ -309,6 +325,8 @@ impl Host {
                 self.core.ask_redraw();
             }
             gfx::commit();
+            // Flush the application's own commit, not just the taskbar's device.
+            unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush(); }
         }
     }
 
@@ -324,7 +342,7 @@ impl Host {
             return;
         }
         // SAFETY: plain queries on our own windows.
-        let show = self.presentation_ready()
+        let show = !self.restore_rebuild && self.presentation_ready()
             && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 && IsZoomed(self.hwnd) == 0 }
             && self.stand != Stand::Full && !tiled(self.hwnd);
         if !show {
@@ -857,6 +875,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let minimized = wp as u32 == SIZE_MINIMIZED;
             event(hwnd, |h| {
                 if minimized {
+                    h.restore_rebuild = h.composed;
                     unsafe { KillTimer(hwnd, T_RESHOW) };
                     if h.shadow_shown {
                         // SAFETY: hiding our own window.
@@ -894,6 +913,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             } else {
                 unsafe { KillTimer(hwnd, T_RESHOW) };
                 with(hwnd, |h| {
+                    h.restore_rebuild = h.composed;
                     if h.shadow_shown {
                         // SAFETY: hiding our own window.
                         unsafe { ShowWindow(h.shadow, SW_HIDE) };
@@ -1391,6 +1411,8 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             dpi: real,
             shadow_key: (0, 0, 0, 0, 0),
             shadow_shown: false,
+            restore_rebuild: false,
+            restore_rebuilds: 0,
             pacing_on: false,
             due: None,
             tracking: (false, false),
