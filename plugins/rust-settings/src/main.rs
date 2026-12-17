@@ -949,7 +949,7 @@ fn main() {
     winrust_common::crash::install("rust-settings"); // a panic leaves its message in %LOCALAPPDATA%\WinRust\crash.log before the abort
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--assoc-policy") {
-        std::process::exit(if sysx::association_policy_cli(&args[1..]) { 0 } else { 1 });
+        std::process::exit(if os::association_policy_cli(&args[1..]) { 0 } else { 1 });
     }
     if args.first().map(String::as_str) == Some("--nightlight") {
         return ext::night_helper(); // the colour filter's background process, see ext.rs

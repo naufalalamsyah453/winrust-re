@@ -251,6 +251,12 @@ pub fn set_os(o: Rc<dyn Os>) {
     OS.with(|s| *s.borrow_mut() = Some(o));
 }
 
+/// Entry of the dedicated elevated policy helper process, never called by the window.
+pub fn association_policy_cli(args: &[String]) -> bool {
+    if cfg!(test) { return false; }
+    sysx::association_policy_cli(args)
+}
+
 /// The real system.
 pub struct Live;
 

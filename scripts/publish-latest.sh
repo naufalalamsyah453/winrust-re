@@ -13,13 +13,13 @@ test -s dist/plugin-launcher.exe
 # Refuse to publish a stale build if another main commit superseded it.
 test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
 # Numeric releases remain immutable except for this explicitly requested, one-time v0.8.12 replacement.
-# Only replace the exact prior release from its direct successor; future same-version pushes are refused.
+# Permit the exact corrective successor of the failed native-association build; future same-version pushes are refused.
 replace=0
 if gh release view "$version" >/dev/null 2>&1; then
   previous="$(gh api "repos/$GH_REPO/git/ref/tags/$version" --jq .object.sha)"
   if [[ "$previous" != "$GITHUB_SHA" ]]; then
     if [[ "$version" == v0.8.12 && "$previous" == 3d57b4d7582907bea33eaaa21a502ac2c108b0e4 ]] &&
-       [[ "$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.parents[0].sha')" == "$previous" ]]; then
+       [[ "$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.parents[0].sha')" == 25b153d284b7cb7eef898f1d732b8890bb5535cb ]]; then
       replace=1
     else
       echo "Version already released; bump Cargo.toml and Cargo.lock."; exit 1

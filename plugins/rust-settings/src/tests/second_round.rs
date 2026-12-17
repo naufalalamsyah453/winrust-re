@@ -424,9 +424,13 @@ fn the_apps_page_shows_size_and_date_and_sorts_by_them() {
 }
 
 #[test]
-fn the_link_rows_say_before_the_click_that_windows_settings_opens() {
+fn association_rows_describe_scope_and_sign_in_policy_without_opening_windows_settings() {
     let (s, _d) = win("defaults");
-    let sub = |k: &str| s.pg.groups[0].rows.iter().find(|l| l.key == k).map(|l| l.sub.clone()).unwrap();
-    assert!(sub("def:Web").contains("Windows") && sub("def:Mail").contains("Windows"), "{} / {}", sub("def:Web"), sub("def:Mail"));
-    assert!(!sub("def:Photos").contains("Windows"));
+    let group = &s.pg.groups[0];
+    let sub = |k: &str| group.rows.iter().find(|l| l.key == k).map(|l| l.sub.clone()).unwrap();
+    assert!(sub("def:Web").contains("HTTP / HTTPS"));
+    assert!(sub("def:Mail").contains("Selects mailto"));
+    assert!(sub("def:Photos").contains("Selects .jpg"));
+    assert!(group.foot.contains("device-wide policy approval and sign-in"));
+    assert!(group.foot.contains("No Windows Settings app opens"));
 }
