@@ -544,7 +544,20 @@ fn own_items(paths: &[PathBuf]) -> Vec<ShellItem> {
 /// The items and flags of the request for how the wait ended.
 fn choose(built: Built, paths: &[PathBuf]) -> (Vec<ShellItem>, u32) {
     match built {
-        Built::Ready(items) => (items, 0),
+        Built::Ready(mut items) => {
+            if let [p] = paths {
+                if p.is_absolute() && !crate::recycle::is_bin(p) {
+                    // Stable own commands: no dependency on undocumented/localized shell verbs.
+                    items.retain(|i| !i.verb.eq_ignore_ascii_case("properties"));
+                    items.push(ShellItem::new(syn::PROPS, "properties", "Properties"));
+                    if p.is_file() {
+                        items.retain(|i| !i.verb.eq_ignore_ascii_case("openas"));
+                        items.push(ShellItem::new(syn::CHOOSE_APP, "openas", "Choose another app"));
+                    }
+                }
+            }
+            (items, 0)
+        },
         Built::Failed | Built::Slow => (own_items(paths), rq::SLOW),
     }
 }

@@ -41,6 +41,7 @@ mod fm; // the file manager window (winrust-ui): tabs, toolbar, sidebar, table, 
 mod rows; // a folder's rows: listing, order, date groups, the texts of the columns
 mod files; // open, run as administrator, properties, new, paste; files out of a .zip
 mod filedialogs; // WinRust-owned Properties and Open with windows
+mod properties; // detailed filesystem property pages
 mod gate; // one start at a time for a file, and whether it is still starting
 mod search; // the rust-search services, or a walk of the folder
 mod sh; // the shell through COM: file operations, the clipboard, drag and drop
