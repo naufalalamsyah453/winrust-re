@@ -1258,7 +1258,7 @@ fn a_games_menus_have_open_tabs_folder_bar_and_steams_uninstall_and_no_run_as_ad
     // the grid's menu
     let at = middle(p.lay.cell(cell_named(&p, "Ember Grove"), 0.0));
     right_click(&mut p, at);
-    assert_eq!(menu_icons(&p), [G_OPEN, G_TAG, G_FOLDER, G_BAR_PIN, G_TRASH]);
+    assert_eq!(menu_icons(&p), [G_OPEN, G_TAG, G_FOLDER, G_PIN, G_BAR_PIN, G_TRASH]);
     let (_, danger, what) = uninstall_row(&p).expect("a game always has the row");
     assert!(danger && what == Removal::Steam(990_001));
     assert!(p.escape());
