@@ -268,7 +268,7 @@ fn fit_edges(r: RECT, old: RECT, want: RECT, f: i32) -> RECT {
 /// under the bar, and is then maximized again. Both steps are posted to the window's own thread: a hung window must not hold up
 /// the bar.
 pub(crate) unsafe fn remaximize_lost(h: HWND) {
-    if h.is_null() || IsIconic(h) != 0 || bars::of(h).is_some() {
+    if h.is_null() || restore_pending(h) || IsIconic(h) != 0 || bars::of(h).is_some() {
         return;
     }
     let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
@@ -386,7 +386,7 @@ fn fit_allowed(seen: &mut Fitted, w: isize, n: RECT) -> bool {
 /// WPF_ASYNCWINDOWPLACEMENT posts the request to the window's own thread, so a hung window cannot hold the bar thread. Once per
 /// rectangle: see `FITTED`. Called for every window button on each refresh, so the cheap tests come first.
 pub(crate) unsafe fn fit_normal(w: HWND) {
-    if IsZoomed(w) == 0 || IsIconic(w) != 0 || IsWindowVisible(w) == 0 || bars::of(w).is_some() || IsHungAppWindow(w) != 0 {
+    if restore_pending(w) || IsZoomed(w) == 0 || IsIconic(w) != 0 || IsWindowVisible(w) == 0 || bars::of(w).is_some() || IsHungAppWindow(w) != 0 {
         return;
     }
     let mut wp: WINDOWPLACEMENT = zeroed();

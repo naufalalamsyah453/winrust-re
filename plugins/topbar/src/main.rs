@@ -530,9 +530,14 @@ unsafe fn force_fg(hw: HWND) {
 /// Activate a visible window without changing its geometry; restore a minimized one once.
 pub(crate) unsafe fn bring(w: HWND) {
     if IsWindow(w) == 0 { return; }
-    if restore_pending(w) && IsIconic(w) != 0 { return; }
+    if restore_pending(w) { return; }
     cancel_pending_restore();
     cancel_present_refresh();
+    if begin_host_restore(w) {
+        bars::invalidate_all();
+        return;
+    }
+    // Older WinRust builds and third-party apps keep the Win32 fallback.
     if IsIconic(w) == 0 {
         if GetForegroundWindow() != w { force_fg(w); }
         queue_present_refresh(w);
@@ -546,7 +551,7 @@ pub(crate) unsafe fn bring(w: HWND) {
     let tid = GetWindowThreadProcessId(w, &mut pid);
     let bar = BAR.load(Relaxed) as HWND;
     if !bar.is_null() && tid != 0 && SetTimer(bar, RESTORE_TIMER, RESTORE_POLL_MS, None) != 0 {
-        PENDING_RESTORE.set(Some(PendingRestore { w, tid, pid, from: GetForegroundWindow(), started: GetTickCount64() }));
+        PENDING_RESTORE.set(Some(PendingRestore { w, tid, pid, from: GetForegroundWindow(), started: GetTickCount64(), token: 0 }));
     }
     if ShowWindowAsync(w, restore_cmd(flags)) == 0 { cancel_pending_restore(); }
     bars::invalidate_all();
@@ -555,10 +560,61 @@ pub(crate) unsafe fn bring(w: HWND) {
 pub(crate) const RESTORE_TIMER: usize = 0x5253;
 
 #[derive(Clone, Copy)]
-struct PendingRestore { w: HWND, tid: u32, pid: u32, from: HWND, started: u64 }
+struct PendingRestore { w: HWND, tid: u32, pid: u32, from: HWND, started: u64, token: usize }
 
 thread_local! {
     static PENDING_RESTORE: Cell<Option<PendingRestore>> = const { Cell::new(None) };
+}
+
+unsafe fn begin_host_restore(w: HWND) -> bool {
+    use winrust_ui::window::{supports_taskbar_restore, publish_taskbar_restore, clear_taskbar_restore, WM_TASKBAR_RESTORE};
+    if !supports_taskbar_restore(w) { return false; }
+    let bar = BAR.load(Relaxed) as HWND;
+    let mut pid = 0;
+    let tid = GetWindowThreadProcessId(w, &mut pid);
+    if bar.is_null() || tid == 0 { return false; }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let token = NEXT.fetch_add(1, Relaxed).max(1);
+    let from = GetForegroundWindow();
+    if SetTimer(bar, RESTORE_TIMER, RESTORE_POLL_MS, None) == 0 { return false; }
+    if !publish_taskbar_restore(bar, w, from, token) {
+        KillTimer(bar, RESTORE_TIMER);
+        return false;
+    }
+    PENDING_RESTORE.set(Some(PendingRestore { w, tid, pid, from, started: GetTickCount64(), token }));
+    // Transfer foreground permission when Windows grants it. If UIPI blocks
+    // the private message (an elevated app), use the ordinary Win32 path.
+    let _ = AllowSetForegroundWindow(pid);
+    if PostMessageW(w, WM_TASKBAR_RESTORE, token, bar as isize) == 0 {
+        cancel_pending_restore();
+        clear_taskbar_restore(bar);
+        return false;
+    }
+    true
+}
+
+fn host_restore_current(p: PendingRestore, w: HWND, token: usize) -> bool {
+    p.token != 0 && p.token == token && p.w == w
+}
+
+pub(crate) unsafe fn host_restore_ack(w: HWND, token: usize) {
+    let Some(p) = PENDING_RESTORE.get().filter(|p| host_restore_current(*p, w, token)) else { return; };
+    let mut pid = 0;
+    let same = IsWindow(w) != 0 && GetWindowThreadProcessId(w, &mut pid) == p.tid && pid == p.pid;
+    let fg = GetForegroundWindow();
+    if same && IsWindowVisible(w) != 0 && IsIconic(w) == 0 && (fg == p.from || fg.is_null()) {
+        SetForegroundWindow(w);
+    }
+    cancel_pending_restore();
+    bars::invalidate_all();
+}
+
+/// Do not cancel a legitimate transition to its target or back to the original
+/// foreground. A different foreground means the user has moved on.
+pub(crate) unsafe fn host_restore_foreground(w: HWND) {
+    if PENDING_RESTORE.get().is_some_and(|p| p.token != 0 && !w.is_null() && w != p.w && w != p.from) {
+        cancel_pending_restore();
+    }
 }
 
 pub(crate) fn restore_pending(w: HWND) -> bool {
@@ -566,9 +622,12 @@ pub(crate) fn restore_pending(w: HWND) -> bool {
 }
 
 pub(crate) unsafe fn cancel_pending_restore() {
-    if PENDING_RESTORE.take().is_some() {
+    if let Some(p) = PENDING_RESTORE.take() {
         let bar = BAR.load(Relaxed) as HWND;
-        if !bar.is_null() { KillTimer(bar, RESTORE_TIMER); }
+        if !bar.is_null() {
+            KillTimer(bar, RESTORE_TIMER);
+            if p.token != 0 { winrust_ui::window::clear_taskbar_restore(bar); }
+        }
     }
 }
 
@@ -602,6 +661,16 @@ pub(crate) unsafe fn restore_tick(bar: HWND) {
     let tid = GetWindowThreadProcessId(p.w, &mut pid);
     let same = IsWindow(p.w) != 0 && tid == p.tid && pid == p.pid;
     let fg = GetForegroundWindow();
+    if p.token != 0 {
+        // Wait for the host's acknowledgement rather than interpreting an
+        // active HWND as a successfully rendered window. Never re-show a late
+        // request, which could undo a newer minimize.
+        if !same || GetTickCount64().saturating_sub(p.started) >= u64::from(RESTORE_WAIT_MS)
+            || (!fg.is_null() && fg != p.w && fg != p.from && fg != bar) {
+            cancel_pending_restore();
+        }
+        return;
+    }
     match restore_followup(GetTickCount64().saturating_sub(p.started), same, IsIconic(p.w) != 0, fg == p.w, fg == p.from || fg.is_null()) {
         RestoreFollowup::Wait => {}
         RestoreFollowup::Stop => cancel_pending_restore(),
@@ -648,7 +717,8 @@ pub(crate) unsafe fn queue_present_refresh(w: HWND) {
     if w.is_null() || GetForegroundWindow() != w || IsIconic(w) != 0 || IsWindowVisible(w) == 0 { return; }
     // Only our app hosts implement the private refresh message. Never send it
     // to arbitrary third-party windows where WM_APP may have another meaning.
-    if GetPropW(w, wide("WinRust.ClientFrame").as_ptr()).is_null() { return; }
+    if GetPropW(w, wide("WinRust.ClientFrame").as_ptr()).is_null()
+        || winrust_ui::window::supports_taskbar_restore(w) { return; }
     let mut pid = 0;
     let tid = GetWindowThreadProcessId(w, &mut pid);
     if tid == 0 { return; }
@@ -1071,6 +1141,16 @@ mod tests {
         assert_eq!(look(50, false, false, false, true), F::Stop);
         assert_eq!(look(50, true, false, false, false), F::Stop);
         assert_eq!(look(50, true, true, false, false), F::Stop);
+    }
+
+    #[test]
+    fn restore_ack_rejects_stale_tokens_and_other_windows() {
+        let w = 1usize as super::HWND;
+        let p = super::PendingRestore { w, tid: 1, pid: 1, from: std::ptr::null_mut(), started: 0, token: 42 };
+        assert!(super::host_restore_current(p, w, 42));
+        assert!(!super::host_restore_current(p, w, 41));
+        assert!(!super::host_restore_current(p, 2usize as super::HWND, 42));
+        assert!(!super::host_restore_current(super::PendingRestore { token: 0, ..p }, w, 0));
     }
 
     #[test]

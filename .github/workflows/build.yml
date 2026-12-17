@@ -26,11 +26,23 @@ jobs:
       - name: Test rust-search
         run: cargo test
         working-directory: plugins/rust-search
-      - name: Test app renderer restore A/B (Win32 lifecycle)
+      - name: Test taskbar restore protocol and app renderers
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath ".\target\release\rust-explorer.exe" -ArgumentList "--selftest","restore-ab" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "Renderer restore A/B failed: $($p.ExitCode)" }
+          $cases = @(
+            @("rust-explorer.exe", "restore-ab"),
+            @("rust-explorer.exe", "restore-app"),
+            @("rust-settings.exe", "restore-app"),
+            @("rtaskmgr-win32.exe", "restore-app"),
+            @("rs-notepad.exe", "restore-app"),
+            @("rs-calc.exe", "restore-app"),
+            @("rs-regedit.exe", "restore-app")
+          )
+          foreach ($case in $cases) {
+            Write-Host "Restore test: $($case[0]) $($case[1])"
+            $p = Start-Process -FilePath ".\target\release\$($case[0])" -ArgumentList "--selftest",$case[1] -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Restore failed for $($case[0]): $($p.ExitCode)" }
+          }
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         with:

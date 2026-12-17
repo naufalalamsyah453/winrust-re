@@ -229,6 +229,9 @@ pub(crate) unsafe fn win_meta(w: HWND) -> (String, HICON) {
 /// A minimized window that Windows left as a caption stub on the desktop (it sits at the bottom left with its restore /
 /// maximize / close buttons) goes off screen, as explorer's taskbar would have done. Restoring it is unaffected.
 pub(crate) unsafe fn hide_stub(w: HWND) {
+    // The new host manages its own transition: never queue a cross-thread move
+    // to -32000 that could execute after its next restore.
+    if winrust_ui::window::supports_taskbar_restore(w) { return; }
     let mut r: RECT = zeroed();
     if !restore_pending(w) && IsIconic(w) != 0 && GetWindowRect(w, &mut r) != 0 && r.left > -30000 {
         // async: this runs on every refresh, and a busy app must not make the bar wait for it
@@ -335,6 +338,7 @@ pub(crate) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
     let relevant = match ev {
         0x0003 => {
+            host_restore_foreground(w);
             desks_win::focused(w); // the bar's own desktop gives the focus back to this window when the user returns to it
             remaximize_lost(w); // in front now: a window under the bar's strip that lost its maximized state is put right
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change

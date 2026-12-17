@@ -32,7 +32,8 @@ const HT_BOTTOMRIGHT: isize = 17;
 pub fn run(args: &[String], demo: fn(&str) -> Box<dyn App>) -> i32 {
     match args.first().map(String::as_str) {
         Some("stage") => stage(args.get(1).map_or("stage.png", String::as_str), demo),
-        Some("restore-ab") => restore_ab(args.get(1).is_some_and(|s| s == "visual")),
+        Some("restore-ab") => restore_ab(args.get(1).is_some_and(|s| s == "visual"), None),
+        Some("restore-app") => restore_ab(false, Some(demo)),
         Some("memory") => memory(demo),
         Some("widgets") => widgets(demo),
         _ => window(demo),
@@ -442,7 +443,25 @@ impl App for RestoreMarker {
 /// Test real Win32 show/minimize/restore/hide cycles in both backends. The visual
 /// variant must be run on an unlocked interactive desktop: it samples the actual
 /// screen after each transition, rather than treating a valid surface as proof.
-fn restore_ab(visual: bool) -> i32 {
+fn restore_ab(visual: bool, demo: Option<fn(&str) -> Box<dyn App>>) -> i32 {
+    use crate::window::{publish_taskbar_restore, clear_taskbar_restore, WM_TASKBAR_RESTORE, WM_TASKBAR_RESTORED};
+    use winrust_common::wide;
+    unsafe extern "system" fn ack_proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
+        unsafe {
+            if m == WM_TASKBAR_RESTORED {
+                SetPropW(h, wide("WinRust.TestAck").as_ptr(), w as _);
+                0
+            } else { DefWindowProcW(h, m, w, l) }
+        }
+    }
+    let bar = unsafe {
+        let hi = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+        let cls = wide("winrust_restore_test_bar");
+        crate::frame::register_class(hi, &cls, Some(ack_proc), false);
+        CreateWindowExW(0, cls.as_ptr(), cls.as_ptr(), WS_POPUP, -6000, -6000, 10, 10, std::ptr::null_mut(), std::ptr::null_mut(), hi, std::ptr::null())
+    };
+    if bar.is_null() { return 1; }
+    let mut token = 100usize;
     let mut rep = Report(0);
     let available = gfx::compose_windows();
     if !available { println!("SKIP DComp: unavailable on this machine"); }
@@ -452,7 +471,8 @@ fn restore_ab(visual: bool) -> i32 {
         let mode = if composed { "DComp" } else { "native" };
         let o = Options { class: if composed { "winrust_restore_dc" } else { "winrust_restore_native" }, size: (640.0, 440.0), icon: 0, place_file: None };
         let at = if visual { (60, 60) } else { (-5000, -5000) };
-        let Some(hwnd) = create(Box::new(RestoreMarker), &o, composed, Some(at)) else {
+        let app = demo.map_or_else(|| Box::new(RestoreMarker) as Box<dyn App>, |f| f(""));
+        let Some(hwnd) = create(app, &o, composed, Some(at)) else {
             rep.check(false, &format!("{mode}: create")); continue;
         };
         if visual {
@@ -483,8 +503,18 @@ fn restore_ab(visual: bool) -> i32 {
             pump(100);
             rep.check(unsafe { IsIconic(hwnd) != 0 }, &format!("{mode}: minimized"));
             let (n, rebuilds) = with(hwnd, |h| (h.frames, h.restore_rebuilds)).unwrap_or_default();
-            unsafe { ShowWindow(hwnd, SW_RESTORE); }
+            token += 1;
+            unsafe {
+                let from = GetForegroundWindow();
+                rep.check(publish_taskbar_restore(bar, hwnd, from, token), "publish restore request");
+                // A cancelled/older request must leave the window minimized.
+                SendMessageW(hwnd, WM_TASKBAR_RESTORE, token - 1, bar as isize);
+                rep.check(IsIconic(hwnd) != 0, "stale restore ignored");
+                rep.check(PostMessageW(hwnd, WM_TASKBAR_RESTORE, token, bar as isize) != 0, "post restore request");
+            }
             check(&mut rep, "restore", n);
+            rep.check(unsafe { GetPropW(bar, wide("WinRust.TestAck").as_ptr()) as usize == token }, "host acknowledged committed frame");
+            unsafe { clear_taskbar_restore(bar); }
             rep.check(with(hwnd, |h| h.restore_rebuilds) == Some(rebuilds + u32::from(composed)),
                 &format!("{mode}: exactly one fresh composition target after minimize"));
             unsafe { ShowWindow(hwnd, SW_HIDE); }
@@ -496,6 +526,7 @@ fn restore_ab(visual: bool) -> i32 {
         unsafe { DestroyWindow(hwnd); }
         pump(50);
     }
+    unsafe { DestroyWindow(bar); }
     println!("restore A/B: {} failed checks", rep.0);
     rep.0
 }

@@ -431,6 +431,18 @@ pub fn commit() {
     }
 }
 
+/// Only used for explicit activation, on the app's own UI thread. Unlike
+/// commit(), this reports ordinary commit errors too and waits for processing.
+pub(crate) fn commit_and_wait() -> bool {
+    let Some(d) = current_dev() else { return false };
+    let Some(dc) = d.dcomp.as_ref() else { return false };
+    let result = unsafe { dc.Commit().and_then(|()| dc.WaitForCommitCompletion()) };
+    if result.as_ref().is_err_and(|e| device_gone(e)) {
+        lose_device();
+    }
+    result.is_ok()
+}
+
 /// A rectangle of a window's click region, device pixels in window coordinates; `r` rounds its corners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgn {

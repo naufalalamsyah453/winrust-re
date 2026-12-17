@@ -91,6 +91,94 @@ const T_DUE: usize = 2;
 const T_RESHOW: usize = 3;
 /// Posted by the WinRust taskbar after a foreground/restore transition.
 pub const WM_PRESENT_REFRESH: u32 = WM_APP + 121;
+/// Versioned taskbar-to-host protocol; the owner thread does the restore and
+/// acknowledges only after submitting and synchronizing its new frame.
+pub const WM_TASKBAR_RESTORE: u32 = WM_APP + 122;
+pub const WM_TASKBAR_RESTORED: u32 = WM_APP + 123;
+const RESTORE_CAP: &str = "WinRust.RestoreProtocol.1";
+const RESTORE_TOKEN: &str = "WinRust.RestoreToken";
+const RESTORE_TARGET: &str = "WinRust.RestoreTarget";
+const RESTORE_FROM: &str = "WinRust.RestoreFrom";
+
+pub unsafe fn supports_taskbar_restore(hwnd: HWND) -> bool {
+    unsafe { !GetPropW(hwnd, wide(RESTORE_CAP).as_ptr()).is_null() }
+}
+
+/// These properties live on the requesting taskbar, not on the app. A newer
+/// click clears them, so a delayed message cannot restore an obsolete window.
+pub unsafe fn clear_taskbar_restore(bar: HWND) {
+    unsafe {
+        RemovePropW(bar, wide(RESTORE_TOKEN).as_ptr());
+        RemovePropW(bar, wide(RESTORE_TARGET).as_ptr());
+        RemovePropW(bar, wide(RESTORE_FROM).as_ptr());
+    }
+}
+
+pub unsafe fn publish_taskbar_restore(bar: HWND, hwnd: HWND, from: HWND, token: usize) -> bool {
+    unsafe {
+        clear_taskbar_restore(bar);
+        let ok = token != 0
+            && SetPropW(bar, wide(RESTORE_TARGET).as_ptr(), hwnd) != 0
+            && (from.is_null() || SetPropW(bar, wide(RESTORE_FROM).as_ptr(), from) != 0)
+            && SetPropW(bar, wide(RESTORE_TOKEN).as_ptr(), token as _) != 0;
+        if !ok { clear_taskbar_restore(bar); }
+        ok
+    }
+}
+
+unsafe fn current_taskbar_restore(bar: HWND, hwnd: HWND, token: usize) -> bool {
+    unsafe {
+        token != 0 && IsWindow(bar) != 0
+            && GetPropW(bar, wide(RESTORE_TOKEN).as_ptr()) as usize == token
+            && GetPropW(bar, wide(RESTORE_TARGET).as_ptr()) == hwnd
+    }
+}
+
+unsafe fn restore_foreground_allowed(bar: HWND, hwnd: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        fg.is_null() || fg == hwnd || fg == bar || fg == GetPropW(bar, wide(RESTORE_FROM).as_ptr())
+    }
+}
+
+unsafe fn restore_from_taskbar(hwnd: HWND, bar: HWND, token: usize) -> bool {
+    unsafe {
+        if !current_taskbar_restore(bar, hwnd, token) || !restore_foreground_allowed(bar, hwnd) { return false; }
+        // Do not hold a Host borrow over ShowWindow/SetForegroundWindow: Win32
+        // synchronously calls our own window procedure during the transition.
+        if with(hwnd, |h| {
+            h.restore_in_progress = true;
+            h.restore_rebuild = h.composed;
+            if h.shadow_shown { ShowWindow(h.shadow, SW_HIDE); h.shadow_shown = false; }
+        }).is_none() { return false; }
+        if IsIconic(hwnd) != 0 {
+            let mut p: WINDOWPLACEMENT = std::mem::zeroed();
+            p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            let maxed = GetWindowPlacement(hwnd, &mut p) != 0 && p.flags & WPF_RESTORETOMAXIMIZED != 0;
+            ShowWindow(hwnd, if maxed { SW_SHOWMAXIMIZED } else { SW_RESTORE });
+        } else if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        KillTimer(hwnd, T_RESHOW);
+        // The main visual is rebuilt once, after all synchronous window messages
+        // have returned. In particular no shadow or stale frame is submitted in
+        // WM_SIZE during this operation.
+        event(hwnd, |h| {
+            h.restore_in_progress = false;
+            h.reshow();
+            None
+        });
+        let ready = with(hwnd, |h| h.presentation_ready() && (!h.composed || gfx::commit_and_wait())).unwrap_or(false)
+            && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+        if !ready || !current_taskbar_restore(bar, hwnd, token) { return false; }
+        if restore_foreground_allowed(bar, hwnd) && GetForegroundWindow() != hwnd {
+            SetForegroundWindow(hwnd);
+        }
+        let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        PostMessageW(bar, WM_TASKBAR_RESTORED, token, hwnd as isize);
+        true
+    }
+}
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const HT_CLIENT: LRESULT = 1;
 
@@ -109,6 +197,7 @@ pub(crate) struct Host {
     // A minimized DComp host may retain a stale compositor target. Rebuild once
     // after the next restore, not on every focus change or repaint.
     restore_rebuild: bool,
+    restore_in_progress: bool,
     pub(crate) restore_rebuilds: u32,
     pacing_on: bool,
     due: Option<u64>,
@@ -232,6 +321,7 @@ fn is_zoomed(hwnd: HWND) -> bool {
 impl Host {
     /// What a frame draws: the window's content, then (composed) the shadow window if its look changed.
     pub(crate) fn frame(&mut self) {
+        if self.restore_in_progress { return; }
         // SAFETY: plain queries on our own window.
         if unsafe { IsIconic(self.hwnd) } != 0 {
             // minimized: no frames, whatever is still moving; restoring draws one
@@ -244,6 +334,18 @@ impl Host {
         let (w, h) = client_px(self.hwnd);
         if w <= 0 || h <= 0 {
             return;
+        }
+        // Rebuild before the first restored frame, including non-taskbar
+        // restores (Alt+Tab, the system menu, and older taskbar binaries).
+        if self.composed && self.restore_rebuild && unsafe { IsWindowVisible(self.hwnd) != 0 } {
+            self.restore_rebuild = false;
+            self.restore_rebuilds += 1;
+            unsafe { if !self.shadow.is_null() { ShowWindow(self.shadow, SW_HIDE); } }
+            self.shadow_shown = false;
+            self.surf = Surface::composed();
+            gfx::forget_window(whwnd(self.hwnd));
+            gfx::commit();
+            self.lost = false;
         }
         let native_scale = self.dpi.max(1) as f32 / 96.0;
         let s = if self.core.app.fixed_size().is_some() {
@@ -306,18 +408,7 @@ impl Host {
     /// Redraw after the window manager has finished restoring or showing the window.
     fn reshow(&mut self) {
         if unsafe { IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 } { return; }
-        if self.composed && self.restore_rebuild {
-            self.restore_rebuild = false;
-            self.restore_rebuilds += 1;
-            // Release the old target before creating a new one for the same HWND.
-            // Do not reset the shared GPU device or recreate the application window.
-            unsafe { ShowWindow(self.shadow, SW_HIDE); }
-            self.shadow_shown = false;
-            self.surf = Surface::composed();
-            gfx::forget_window(whwnd(self.hwnd));
-            gfx::commit();
-            self.lost = false;
-        }
+        if self.restore_in_progress { return; }
         self.frame();
         if self.composed {
             if !self.surf.rebind(whwnd(self.hwnd)) {
@@ -342,7 +433,7 @@ impl Host {
             return;
         }
         // SAFETY: plain queries on our own windows.
-        let show = !self.restore_rebuild && self.presentation_ready()
+        let show = !self.restore_in_progress && !self.restore_rebuild && self.presentation_ready()
             && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 && IsZoomed(self.hwnd) == 0 }
             && self.stand != Stand::Full && !tiled(self.hwnd);
         if !show {
@@ -753,6 +844,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             None
         });
         return 0;
+    }
+    if msg == WM_TASKBAR_RESTORE {
+        return isize::from(unsafe { restore_from_taskbar(hwnd, lp as HWND, wp) });
     }
     if msg == WM_PRESENT_REFRESH {
         // This message never activates, shows or moves a window.
@@ -1235,7 +1329,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_DESTROY => {
             // SAFETY: the marker belongs to this window.
-            unsafe { RemovePropW(hwnd, wide("WinRust.ClientFrame").as_ptr()) };
+            unsafe {
+                RemovePropW(hwnd, wide("WinRust.ClientFrame").as_ptr());
+                RemovePropW(hwnd, wide(RESTORE_CAP).as_ptr());
+            }
             crate::dnd::refuse(hwnd as isize);
             pacing::set(hwnd as isize, false);
             let host = HOSTS.with_borrow_mut(|m| m.remove(&(hwnd as isize)));
@@ -1368,6 +1465,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
         }
         // The topbar snap engine can distinguish our custom client-drawn frame from third-party DWM frames.
         SetPropW(hwnd, wide("WinRust.ClientFrame").as_ptr(), 1usize as _);
+        SetPropW(hwnd, wide(RESTORE_CAP).as_ptr(), 1usize as _);
         let shadow = if composed {
             let name = wide(&format!("{}_shadow", o.class));
             crate::frame::register_class(hi, &name, Some(DefWindowProcW), false);
@@ -1412,6 +1510,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             shadow_key: (0, 0, 0, 0, 0),
             shadow_shown: false,
             restore_rebuild: false,
+            restore_in_progress: false,
             restore_rebuilds: 0,
             pacing_on: false,
             due: None,
