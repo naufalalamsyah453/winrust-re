@@ -32,6 +32,7 @@ const HT_BOTTOMRIGHT: isize = 17;
 pub fn run(args: &[String], demo: fn(&str) -> Box<dyn App>) -> i32 {
     match args.first().map(String::as_str) {
         Some("stage") => stage(args.get(1).map_or("stage.png", String::as_str), demo),
+        Some("restore-ab") => restore_ab(args.get(1).is_some_and(|s| s == "visual")),
         Some("memory") => memory(demo),
         Some("widgets") => widgets(demo),
         _ => window(demo),
@@ -425,6 +426,75 @@ fn stage(png: &str, demo: fn(&str) -> Box<dyn App>) -> i32 {
     unsafe { DestroyWindow(hwnd) };
     pump(30);
     println!("stage: on the screen for {} ms", began.elapsed().as_millis());
+    rep.0
+}
+
+/// A solid marker makes the live screen check independent of any particular app's UI,
+/// theme, folder contents or active-caption painting.
+struct RestoreMarker;
+impl App for RestoreMarker {
+    fn title(&self) -> String { "WinRust restore A/B probe".into() }
+    fn draw(&mut self, c: &mut crate::gfx::Canvas<'_>, f: &mut crate::frame::Frame<'_>) {
+        c.fill(crate::gfx::Rect::new(0.0, 0.0, f.size.0, f.size.1), 0.0, crate::gfx::Rgba::css(32, 180, 100, 1.0));
+    }
+}
+
+/// Test real Win32 show/minimize/restore/hide cycles in both backends. The visual
+/// variant must be run on an unlocked interactive desktop: it samples the actual
+/// screen after each transition, rather than treating a valid surface as proof.
+fn restore_ab(visual: bool) -> i32 {
+    let mut rep = Report(0);
+    let available = gfx::compose_windows();
+    if !available { println!("SKIP DComp: unavailable on this machine"); }
+    for composed in [true, false] {
+        if composed && !available { continue; }
+        if !composed { gfx::compose_off(); }
+        let mode = if composed { "DComp" } else { "native" };
+        let o = Options { class: if composed { "winrust_restore_dc" } else { "winrust_restore_native" }, size: (640.0, 440.0), icon: 0, place_file: None };
+        let at = if visual { (60, 60) } else { (-5000, -5000) };
+        let Some(hwnd) = create(Box::new(RestoreMarker), &o, composed, Some(at)) else {
+            rep.check(false, &format!("{mode}: create")); continue;
+        };
+        if visual {
+            unsafe { SetWindowPos(hwnd, HWND_TOPMOST, at.0, at.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE); }
+        }
+        let check = |rep: &mut Report, phase: &str, before: u32| {
+            pump(300);
+            let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+            let ready = with(hwnd, |h| h.frames > before && h.presentation_ready()).unwrap_or(false);
+            rep.check(visible && ready, &format!("{mode}: {phase}, visible and fresh backing store"));
+            if visual {
+                unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush(); }
+                let (x, y) = client_origin(hwnd);
+                let (w, h) = client_size(hwnd);
+                let mut shot = Surface::new();
+                let ok = w > 0 && h > 0 && shot.grab(x + w / 2, y + h / 2, 1, 1);
+                let px = shot.pixels().first().copied().unwrap_or(0);
+                let channel = |shift: u32| ((px >> shift) & 255) as i32;
+                rep.check(ok && (channel(16) - 32).abs() < 12 && (channel(8) - 180).abs() < 12 && (channel(0) - 100).abs() < 12,
+                    &format!("{mode}: {phase}, actual screen pixel {px:08x}"));
+            }
+        };
+        let n = with(hwnd, |h| h.frames).unwrap_or(0);
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+        check(&mut rep, "show", n);
+        for _ in 0..3 {
+            unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE); }
+            pump(100);
+            rep.check(unsafe { IsIconic(hwnd) != 0 }, &format!("{mode}: minimized"));
+            let n = with(hwnd, |h| h.frames).unwrap_or(0);
+            unsafe { ShowWindow(hwnd, SW_RESTORE); }
+            check(&mut rep, "restore", n);
+            unsafe { ShowWindow(hwnd, SW_HIDE); }
+            pump(100);
+            let n = with(hwnd, |h| h.frames).unwrap_or(0);
+            unsafe { ShowWindow(hwnd, SW_SHOWNA); }
+            check(&mut rep, "show after hide", n);
+        }
+        unsafe { DestroyWindow(hwnd); }
+        pump(50);
+    }
+    println!("restore A/B: {} failed checks", rep.0);
     rep.0
 }
 

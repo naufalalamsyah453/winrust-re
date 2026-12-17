@@ -292,15 +292,23 @@ impl Host {
         self.arm();
     }
 
-    /// Rebind and redraw on the window's own thread after the restore/activation transition.
+    /// Redraw after the window manager has finished restoring or showing the window.
     fn reshow(&mut self) {
-        if !self.composed || unsafe { IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 } { return; }
+        if unsafe { IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 } { return; }
         self.frame();
-        if !self.surf.rebind(whwnd(self.hwnd)) {
-            self.lost = true;
-            self.core.ask_redraw();
+        if self.composed {
+            if !self.surf.rebind(whwnd(self.hwnd)) {
+                self.lost = true;
+                self.core.ask_redraw();
+            }
+            gfx::commit();
         }
-        gfx::commit();
+    }
+
+    /// The backing store matches the current client and its device is alive.
+    /// This does not by itself prove that the desktop compositor displayed the pixels.
+    pub(crate) fn presentation_ready(&self) -> bool {
+        !self.lost && self.surf.is_current() && self.surf.size() == client_px(self.hwnd)
     }
 
     /// The shadow window follows the visible window: its place, its z-order right under it, and its picture when the size changed.
@@ -820,6 +828,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let minimized = wp as u32 == SIZE_MINIMIZED;
             event(hwnd, |h| {
                 if minimized {
+                    unsafe { KillTimer(hwnd, T_RESHOW) };
                     if h.shadow_shown {
                         // SAFETY: hiding our own window.
                         unsafe { ShowWindow(h.shadow, SW_HIDE) };
@@ -827,7 +836,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 } else {
                     h.frame();
-                    if h.composed { unsafe { SetTimer(hwnd, T_RESHOW, 40, None) }; }
+                    unsafe { SetTimer(hwnd, T_RESHOW, 40, None) };
                 }
                 None
             });
@@ -1388,6 +1397,11 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
     }
 }
 
+/// Candidate compatibility mode for the app host only; taskbar/panels keep their own renderer.
+fn app_uses_dcomp(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.eq_ignore_ascii_case("dcomp"))
+}
+
 /// Opens the window, runs the message loop until it closes, and returns the exit code. COM and the DPI awareness are set up
 /// here; call [`quit`] with the code to leave without the loader's teardown.
 pub fn run(app: Box<dyn App>, o: Options) -> i32 {
@@ -1398,7 +1412,12 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
     }
     style::follow_system();
     gfx::fast_start();
-    let composed = gfx::compose_windows();
+    // Native redirected windows keep a DWM redirection bitmap even when the DComp
+    // visual of an active/restored app would go missing. Direct2D still draws on the GPU.
+    // Opt back into DComp for A/B diagnosis; WINRUST_ULW remains a force-fallback override.
+    let choice = std::env::var("WINRUST_APP_RENDERER").ok();
+    let composed = app_uses_dcomp(choice.as_deref()) && gfx::compose_windows();
+    if !composed { gfx::compose_off(); }
     let Some(hwnd) = create(app, &o, composed, None) else { return 1 };
     // SAFETY: the loop of our own thread; the first frame is on the surface, so showing the window cannot flash.
     unsafe {
@@ -1488,6 +1507,15 @@ pub fn set_clipboard_text(hwnd: isize, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_renderer_defaults_to_native_and_dcomp_is_explicit() {
+        assert!(!app_uses_dcomp(None));
+        assert!(!app_uses_dcomp(Some("native")));
+        assert!(!app_uses_dcomp(Some("unknown")));
+        assert!(app_uses_dcomp(Some("dcomp")));
+        assert!(app_uses_dcomp(Some("DCOMP")));
+    }
 
     const MONITOR: Px = (0, 0, 1920, 1080);
     const WORK: Px = (0, 0, 1920, 1040);

@@ -26,6 +26,11 @@ jobs:
       - name: Test rust-search
         run: cargo test
         working-directory: plugins/rust-search
+      - name: Test app renderer restore A/B (Win32 lifecycle)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath ".\target\release\rust-explorer.exe" -ArgumentList "--selftest","restore-ab" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Renderer restore A/B failed: $($p.ExitCode)" }
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         with:
