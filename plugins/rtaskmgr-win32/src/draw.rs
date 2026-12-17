@@ -317,32 +317,7 @@ impl Tm {
         let tfont = Font::new(20.0, 600).tracking(-0.01);
         let tw = c.measure(title, tfont).ceil();
         // the window's buttons: 26 round, 8 apart, 12 from the edge
-        let bx = if !winrust_common::style::ROUND_CAPTION.get() {
-            winrust_ui::widgets::caption::win11_buttons(c, f, Rect::new(x0, 0.0, mw, HEAD_H), &winrust_ui::widgets::caption::THREE_BUTTONS)
-        } else {
-        let right = x0 + mw - 12.0;
-        let bx = right - 94.0;
-        for (i, (id, d)) in [(WIN_MIN, "M6 12h12"), (WIN_MAX, if f.maximized() { "M8.5 8.5h9v9h-9zM6 15V6h9" } else { "M6.5 6.5h11v11h-11z" }), (WIN_CLOSE, "M7 7l10 10M17 7L7 17")].into_iter().enumerate() {
-            let b = Rect::new(bx + i as f32 * 34.0, HEAD_H / 2.0 - 13.0, 26.0, 26.0);
-            let hot = f.item(id, b);
-            f.hand();
-            let glide = f.tween(id, 2, f32::from(f.hover == Some(id)), 280, SPRING);
-            let (bg, col) = if id == WIN_CLOSE { (ink(0.07).mix(look::red_soft(0.22), hot.hover), T2.mix(look::RED, hot.hover)) } else { (ink(0.07 + 0.09 * hot.hover), T2.mix(T1, hot.hover)) };
-            c.transformed(b.cx(), b.cy(), 1.0 - 0.14 * hot.press, 0.0, 0.0, |c| {
-                c.fill(b, 13.0, bg);
-                let (dy, k, turn) = match id {
-                    WIN_MIN => (2.0 * glide, 1.0, 0.0),
-                    WIN_MAX => (0.0, 1.0 + 0.2 * glide, 0.0),
-                    _ => (0.0, 1.0, 90.0 * glide),
-                };
-                c.icon(d, (b.cx(), b.cy() + dy), 12.0 * k, 2.4, col, turn);
-            });
-            if hot.focus {
-                c.ring(b.inset(-3.0), 16.0, 2.0, focus_ring().fade(0.9));
-            }
-        }
-            bx
-        };
+        let bx = winrust_ui::widgets::caption::window_buttons(c, f, Rect::new(x0, 0.0, mw, HEAD_H));
         // the buttons of the page, right to left
         let acts = self.head_actions();
         let compact = mw < 880.0;

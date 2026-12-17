@@ -177,27 +177,7 @@ impl View {
         let t = Rect::new(12.0, 12.0, 20.0, 20.0);
         c.fill(t, 6.0, TEAL);
         c.icon(D_CHIP, (t.cx(), t.cy()), 12.0, 2.4, TEAL_INK, 0.0);
-        let bx = if !winrust_common::style::ROUND_CAPTION.get() {
-            winrust_ui::widgets::caption::win11_buttons(c, f, Rect::new(0.0, 0.0, w, HEAD), &winrust_ui::widgets::caption::THREE_BUTTONS)
-        } else {
-        let bx = w - 8.0 - 3.0 * 28.0 - 2.0 * 8.0;
-        let max = f.maximized();
-        let btns = [(WIN_MIN, D_MIN, texts::minimize()), (WIN_MAX, if max { D_RESTORE } else { D_MAX }, if max { texts::restore() } else { texts::maximize() }), (WIN_CLOSE, D_CLOSE, texts::close())];
-        for (i, (id, d, tip)) in btns.into_iter().enumerate() {
-            let b = Rect::new(bx + 36.0 * i as f32, 8.0, 28.0, 28.0);
-            let hot = f.item(id, b);
-            f.hand();
-            f.tip(tip);
-            let plate = Rgba::white(0.07 + 0.07 * hot.hover);
-            let (plate, ink) = if id == WIN_CLOSE { (plate.mix(DANGER, hot.hover), T2.mix(Rgba::pure_white(1.0), hot.hover)) } else { (plate, T2.mix(T1, hot.hover)) };
-            c.transformed(b.cx(), b.cy(), 1.0 - 0.08 * hot.press, 0.0, 0.0, |c| {
-                c.fill(b, 14.0, plate);
-                c.icon(d, (b.cx(), b.cy()), 12.0, 2.2, ink, 0.0);
-            });
-            ring(c, b, 14.0, hot);
-        }
-            bx
-        };
+        let bx = winrust_ui::widgets::caption::window_buttons(c, f, Rect::new(0.0, 0.0, w, HEAD));
         let mut right = bx - 8.0;
         if !self.admin {
             let font = Font::new(12.0, 400);

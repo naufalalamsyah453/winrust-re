@@ -34,15 +34,26 @@ const WIN11_WIDTH: f32 = 40.0;
 const WIN11_HEIGHT: f32 = 32.0;
 pub const THREE_BUTTONS: [crate::frame::Id; 3] = [WIN_MIN, WIN_MAX, WIN_CLOSE];
 
-fn win11_rect(r: Rect, n: usize, i: usize) -> Rect {
-    Rect::new(r.x + r.w - (n - i) as f32 * WIN11_WIDTH, r.y, WIN11_WIDTH, r.h.min(WIN11_HEIGHT))
+fn control_scale(r: Rect, ratio: f32, round: bool, n: usize) -> f32 {
+    if n == 0 { return 1.0; }
+    let (width, height) = if round { (34.0 * n as f32 + 2.0, 30.0) } else { (WIN11_WIDTH * n as f32, WIN11_HEIGHT) };
+    ratio.max(1.0).min(r.w / width).min(r.h / height).max(0.01)
 }
+
+fn win11_rect_scaled(r: Rect, n: usize, i: usize, k: f32) -> Rect {
+    let w = WIN11_WIDTH * k;
+    Rect::new(r.x + r.w - (n - i) as f32 * w, r.y, w, r.h.min(WIN11_HEIGHT * k))
+}
+
+#[cfg(test)]
+fn win11_rect(r: Rect, n: usize, i: usize) -> Rect { win11_rect_scaled(r, n, i, 1.0) }
 
 /// Draw the selected window controls using the host's normal non-client maximize hit testing.
 /// Returns the left edge so the caller can reserve space for its own toolbar.
 pub fn win11_buttons(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, ids: &[crate::frame::Id]) -> f32 {
+    let k = control_scale(r, f.caption_scale(), false, ids.len());
     for (i, &id) in ids.iter().enumerate() {
-        let b = win11_rect(r, ids.len(), i);
+        let b = win11_rect_scaled(r, ids.len(), i, k);
         let (d, tip) = match id {
             WIN_MIN => (MIN_D, "Minimize"),
             WIN_MAX if f.maximized() => (RESTORE_D, "Restore"),
@@ -58,10 +69,10 @@ pub fn win11_buttons(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, ids: &[crat
             (look::T1.alpha(0.08 * amount), look::T1)
         };
         c.fill(b, 0.0, bg);
-        c.icon(d, (b.cx(), b.cy()), 20.0, 1.2, ink, 0.0);
+        c.icon(d, (b.cx(), b.cy()), 20.0 * k, 1.2 * k, ink, 0.0);
         if hot.focus { c.ring(b.inset(2.0), 0.0, 1.5, look::focus_ring()); }
     }
-    r.x + r.w - ids.len() as f32 * WIN11_WIDTH
+    r.x + r.w - ids.len() as f32 * WIN11_WIDTH * k
 }
 
 
@@ -73,7 +84,8 @@ pub fn caption(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, cap: &Caption<'_>
 
     // right to left: buttons (26, gap 8, 10 from the edge), the separator (1, margin 6, gap 10), the tools
     let round = winrust_common::style::ROUND_CAPTION.get();
-    let btns_x = r.x + r.w - if round { 104.0 } else { THREE_BUTTONS.len() as f32 * WIN11_WIDTH };
+    let k = control_scale(r, f.caption_scale(), round, 3);
+    let btns_x = r.x + r.w - (if round { 104.0 } else { 3.0 * WIN11_WIDTH }) * k;
     let sep_x = btns_x - 10.0 - 6.0 - 1.0;
     c.fill(Rect::new(sep_x, r.cy() - 10.0, 1.0, 20.0), 0.0, Rgba::white(0.08));
     let tools = Rect::new(sep_x - 6.0 - 10.0 - cap.tools_w, r.y, cap.tools_w, r.h);
@@ -92,68 +104,47 @@ pub fn caption(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, cap: &Caption<'_>
         c.text_fit(cap.sub, Rect::new(sx, r.y + 1.0, (x + room - sx).max(0.0), r.h), Font::new(12.0, 400).tabular(), look::T3, Align::Start);
     }
 
-    if !round {
-        win11_buttons(c, f, r, &THREE_BUTTONS);
-        return tools;
-    }
-    let max_d = if cap.max { RESTORE_D } else { MAX_D };
-    for (i, (id, d)) in [(WIN_MIN, MIN_D), (WIN_MAX, max_d), (WIN_CLOSE, CLOSE_D)].into_iter().enumerate() {
-        let b = Rect::new(btns_x + i as f32 * 34.0, r.cy() - 13.0, 26.0, 26.0);
-        let hot = f.item(id, b);
-        f.hand();
-        let glide = f.tween(id, 2, f32::from(f.hover == Some(id)), 280, SPRING); // the icon's own motion, `.wb svg`
-        let (bg, ink) = if id == WIN_CLOSE {
-            (Rgba::white(0.07).mix(Rgba::css(229, 72, 77, 0.22), hot.hover), look::T2.mix(look::RED, hot.hover))
-        } else {
-            (Rgba::white(0.07 + 0.09 * hot.hover), look::T2.mix(look::T1, hot.hover))
-        };
-        let k = 1.0 - 0.14 * hot.press;
-        c.transformed(b.cx(), b.cy(), k, 0.0, 0.0, |c| {
-            c.fill(b, 13.0, bg);
-            let (dy, scale, turn) = match id {
-                WIN_MIN => (2.0 * glide, 1.0, 0.0),
-                WIN_MAX => (0.0, 1.0 + 0.2 * glide, 0.0),
-                _ => (0.0, 1.0, 90.0 * glide),
-            };
-            c.icon(d, (b.cx(), b.cy() + dy), 12.0 * scale, 2.2, ink, turn);
-        });
-        if hot.focus {
-            c.ring(b.inset(-3.0), 16.0, 2.0, look::focus_ring().fade(0.9));
-        }
-    }
+    window_buttons(c, f, r);
     let _ = BODY;
     tools
 }
 
-/// Only the three round window buttons (`winBtns`), for an app whose caption is its own (tabs in the bar): `r` is the caption strip, the
-/// buttons stand at its right end, 10 from the edge. Returns the x of the left edge of the first one.
+/// Explorer's caption controls, shared by every resizable app. Body fitting does not
+/// reduce their physical DPI unless the caption itself is too small.
 pub fn window_buttons(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) -> f32 {
-    if !winrust_common::style::ROUND_CAPTION.get() { return win11_buttons(c, f, r, &THREE_BUTTONS); }
-    let btns_x = r.x + r.w - 10.0 - 94.0;
-    let max_d = if f.maximized() { RESTORE_D } else { MAX_D };
-    for (i, (id, d)) in [(WIN_MIN, MIN_D), (WIN_MAX, max_d), (WIN_CLOSE, CLOSE_D)].into_iter().enumerate() {
-        let b = Rect::new(btns_x + i as f32 * 34.0, r.cy() - 13.0, 26.0, 26.0);
+    window_buttons_for(c, f, r, &THREE_BUTTONS)
+}
+
+pub fn window_buttons_for(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, ids: &[crate::frame::Id]) -> f32 {
+    if !winrust_common::style::ROUND_CAPTION.get() { return win11_buttons(c, f, r, ids); }
+    let k = control_scale(r, f.caption_scale(), true, ids.len());
+    let btns_x = r.x + r.w - (34.0 * ids.len() as f32 + 2.0) * k;
+    for (i, &id) in ids.iter().enumerate() {
+        let (d, tip) = match id {
+            WIN_MIN => (MIN_D, "Minimize"),
+            WIN_MAX if f.maximized() => (RESTORE_D, "Restore"),
+            WIN_MAX => (MAX_D, "Maximize"),
+            _ => (CLOSE_D, "Close"),
+        };
+        let b = Rect::new(btns_x + i as f32 * 34.0 * k, r.cy() - 13.0 * k, 26.0 * k, 26.0 * k);
         let hot = f.item(id, b);
-        f.hand();
+        f.hand(); f.tip(tip);
         let glide = f.tween(id, 2, f32::from(f.hover == Some(id)), 280, SPRING);
         let (bg, ink) = if id == WIN_CLOSE {
             (Rgba::white(0.07).mix(Rgba::css(229, 72, 77, 0.22), hot.hover), look::T2.mix(look::RED, hot.hover))
         } else {
             (Rgba::white(0.07 + 0.09 * hot.hover), look::T2.mix(look::T1, hot.hover))
         };
-        let k = 1.0 - 0.14 * hot.press;
-        c.transformed(b.cx(), b.cy(), k, 0.0, 0.0, |c| {
-            c.fill(b, 13.0, bg);
+        c.transformed(b.cx(), b.cy(), 1.0 - 0.14 * hot.press, 0.0, 0.0, |c| {
+            c.fill(b, 13.0 * k, bg);
             let (dy, scale, turn) = match id {
                 WIN_MIN => (2.0 * glide, 1.0, 0.0),
                 WIN_MAX => (0.0, 1.0 + 0.2 * glide, 0.0),
                 _ => (0.0, 1.0, 90.0 * glide),
             };
-            c.icon(d, (b.cx(), b.cy() + dy), 12.0 * scale, 2.2, ink, turn);
+            c.icon(d, (b.cx(), b.cy() + dy * k), 12.0 * scale * k, 2.2 * k, ink, turn);
         });
-        if hot.focus {
-            c.ring(b.inset(-3.0), 16.0, 2.0, look::focus_ring().fade(0.9));
-        }
+        if hot.focus { c.ring(b.inset(-3.0 * k), 16.0 * k, 2.0 * k, look::focus_ring().fade(0.9)); }
     }
     btns_x
 }
@@ -161,6 +152,14 @@ pub fn window_buttons(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caption_keeps_native_dpi_when_body_fits() {
+        let r = Rect::new(0.0, 0.0, 800.0, 56.0);
+        let k = control_scale(r, 1.5 / 1.125, false, 3);
+        let b = win11_rect_scaled(r, 3, 0, k);
+        assert!((b.w * 1.125 - 60.0).abs() < 0.01);
+        assert!((26.0 * control_scale(r, 1.5 / 1.125, true, 3) * 1.125 - 39.0).abs() < 0.01);
+    }
     #[test]
     fn win11_caption_cells_are_contiguous_and_flush_right() {
         for width in [380.0, 720.0, 1440.0] {

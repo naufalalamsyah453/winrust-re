@@ -465,6 +465,8 @@ impl Frame<'_> {
 
     /// The window is maximized: a caption draws "restore" for "maximize".
     #[must_use]
+    pub fn caption_scale(&self) -> f32 { self.mo.caption_scale.max(1.0) }
+
     pub fn maximized(&self) -> bool {
         self.mo.maximized
     }
@@ -564,6 +566,8 @@ impl Frame<'_> {
 /// The transitions of a panel's items.
 #[derive(Default)]
 pub struct Motion {
+    /// Native monitor DPI divided by the effective body scale.
+    pub caption_scale: f32,
     t: HashMap<(i32, u8), (Transition, u32)>,
     /// The frame being drawn (for `sweep`).
     epoch: u32,

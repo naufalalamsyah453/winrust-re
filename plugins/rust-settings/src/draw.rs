@@ -420,29 +420,8 @@ impl Settings {
             c.ring(b.inset(-3.0), 11.0, 2.0, winrust_ui::widgets::look::focus_ring().fade(0.9));
         }
         let title = if self.q.text.trim().is_empty() { crate::page_title(self.page) } else { t!("Поиск", "Search").into() };
-        c.text_fit(&title, Rect::new(side + 62.0, 0.0, (w - side - 62.0 - if winrust_common::style::ROUND_CAPTION.get() { 120.0 } else { 130.0 }).max(0.0), HEAD_H), Font::new(18.0, 600).tracking(-0.01), T1, Align::Start);
-        // the window's buttons, as `winBtns` of every mockup
-        if !winrust_common::style::ROUND_CAPTION.get() {
-            winrust_ui::widgets::caption::win11_buttons(c, f, Rect::new(0.0, 0.0, w, HEAD_H), &winrust_ui::widgets::caption::THREE_BUTTONS);
-        } else {
-        let x0 = w - 12.0 - 94.0;
-        for (i, (id, d)) in [(WIN_MIN, "M6 12h12"), (WIN_MAX, if f.maximized() { "M8.5 8.5h9v9h-9zM6 15V6h9" } else { "M6.5 6.5h11v11h-11z" }), (WIN_CLOSE, "M7 7l10 10M17 7L7 17")].into_iter().enumerate() {
-            let r = Rect::new(x0 + i as f32 * 34.0, 15.0, 26.0, 26.0);
-            let hot = f.item(id, r);
-            f.hand();
-            let glide = f.tween(id, 2, f32::from(f.hover == Some(id)), 280, SPRING);
-            let (bg, fg) = if id == WIN_CLOSE { (ink(0.07).mix(Rgba::css(229, 72, 77, 0.22), hot.hover), T2.mix(RED, hot.hover)) } else { (ink(0.07 + 0.09 * hot.hover), T2.mix(T1, hot.hover)) };
-            c.transformed(r.cx(), r.cy(), 1.0 - 0.14 * hot.press, 0.0, 0.0, |c| {
-                c.fill(r, 13.0, bg);
-                let (dy, k, turn) = match id {
-                    WIN_MIN => (2.0 * glide, 1.0, 0.0),
-                    WIN_MAX => (0.0, 1.0 + 0.2 * glide, 0.0),
-                    _ => (0.0, 1.0, 90.0 * glide),
-                };
-                c.icon(d, (r.cx(), r.cy() + dy), 12.0 * k, 2.4, fg, turn);
-            });
-        }
-        }
+        let bx = winrust_ui::widgets::caption::window_buttons(c, f, Rect::new(0.0, 0.0, w, HEAD_H));
+        c.text_fit(&title, Rect::new(side + 62.0, 0.0, (bx - side - 72.0).max(0.0), HEAD_H), Font::new(18.0, 600).tracking(-0.01), T1, Align::Start);
     }
 
     // -----------------------------------------------------------------------------------------------------------------

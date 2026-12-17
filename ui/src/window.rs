@@ -353,6 +353,7 @@ impl Host {
         } else {
             responsive_scale(native_scale, (w, h), self.core.app.min_size())
         };
+        self.core.mo.caption_scale = native_scale / s;
         if self.core.scale != s {
             let ratio = self.core.scale / s;
             self.core.pointer = self.core.pointer.map(|(x, y)| (x * ratio, y * ratio));
