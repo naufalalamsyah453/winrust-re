@@ -1633,7 +1633,13 @@ impl Content for SettingsPanel {
                 self.relook(cx);
             }
             i if (ANIM..ANIM + 3).contains(&i) => style::set_anim(Anim::ALL[(i - ANIM) as usize]),
-            i if (WINDOW_MOTION..WINDOW_MOTION+3).contains(&i) => { style::set_window_motion(style::WindowMotion::ALL[(i-WINDOW_MOTION) as usize]); unsafe { crate::window_motion::stop(); } }
+            i if (WINDOW_MOTION..WINDOW_MOTION+3).contains(&i) => {
+                let mode=style::WindowMotion::ALL[(i-WINDOW_MOTION) as usize];
+                if style::set_window_motion(mode) {
+                    unsafe { crate::window_motion::stop(); }
+                    self.say(cx,match mode{style::WindowMotion::Off=>"Window motion: Off",style::WindowMotion::Center=>"Window motion: Screen center",style::WindowMotion::Icon=>"Window motion: Taskbar icon"});
+                } else { self.say(cx,"Could not save window motion setting. Check WinRust folder permissions."); }
+            }
             i if (TRANSFER_ENGINE..TRANSFER_ENGINE+2).contains(&i) => style::ADAPTIVE_TRANSFER.set(i==TRANSFER_ENGINE+1),
             ALT_SPACE => {
                 self.sys.search_key = !self.sys.search_key;

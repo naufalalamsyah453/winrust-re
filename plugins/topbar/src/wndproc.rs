@@ -112,13 +112,16 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 (Some(&w), true) => {
                     // like the Windows taskbar: the active app's button minimizes it, a minimized one restores, any other raises
                     let fg = GetForegroundWindow();
-                    let anchor=bars::cur().and_then(|b|b.ui.borrow().as_ref().and_then(|u|u.screen_center(h)));
+                    let icon_rect=bars::cur().and_then(|b|b.ui.borrow().as_ref().and_then(|u|u.screen_rect(h)));
+                    let anchor=icon_rect.map(|(l,t,r,b)|((l+r)/2,(t+b)/2));
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
+                        window_motion::remember_anchor(fg,icon_rect);
                         window_motion::begin(fg,anchor,false);
                         minimize_from_bar(fg);
                     } else {
                         // The preview expands while the real window is still minimized.
                         // Only the completion callback invokes the existing restore path.
+                        window_motion::remember_anchor(w,icon_rect);
                         if IsIconic(w)==0 || !window_motion::begin(w,anchor,true) { bring(w); }
                     }
                 }
@@ -139,6 +142,21 @@ struct ShellHookInfo {
 /// flies there instead of to the bottom left corner of the screen.
 unsafe fn min_rect(info: *mut ShellHookInfo, _bar: HWND) {
     let w = (*info).hwnd;
+    // Windows may run its own native minimize animation, including when a
+    // GPU preview is unavailable. Never unconditionally target the icon.
+    match i18n::style::window_motion(){
+        i18n::style::WindowMotion::Center=>{
+            if let Some(r)=window_motion::native_center(w){(*info).rc=r;window_motion::note("native anchor: center");return}
+        }
+        i18n::style::WindowMotion::Icon=>{
+            if let Some(r)=window_motion::native_icon(w){(*info).rc=r;window_motion::note("native anchor: clicked icon");return}
+        }
+        i18n::style::WindowMotion::Off=>{
+            // The custom engine is off. Use the current window frame rather
+            // than advertising a long shrink towards a taskbar button.
+            if let Some(r)=window_motion::native_frame(w){(*info).rc=r;window_motion::note("native anchor: window frame (Off)");return}
+        }
+    }
     let exe = exe_of(w);
     // the button on the bar of the window's own monitor (the others when it has none there), by the window, else by its exe
     let at = bars::monitor_of(w);

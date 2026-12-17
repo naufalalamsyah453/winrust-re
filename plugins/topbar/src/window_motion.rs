@@ -32,6 +32,41 @@ struct Motion {
 thread_local!{
     static CACHE:RefCell<VecDeque<Preview>>=const{RefCell::new(VecDeque::new())};
     static LIVE:RefCell<Option<Motion>>=const{RefCell::new(None)};
+    static ANCHOR:Cell<Option<(isize,RECT,u64)>>=const{Cell::new(None)};
+    static LAST_FRAME:Cell<Option<(isize,RECT,u64)>>=const{Cell::new(None)};
+}
+/// Small bounded diagnostic, with no file names or screenshot contents.
+pub fn note(message:&str){
+    use std::io::Write;
+    let path=winrust_common::local_file("window-motion.txt");
+    if let Some(dir)=path.parent(){let _=std::fs::create_dir_all(dir);}
+    if std::fs::metadata(&path).is_ok_and(|m|m.len()>128*1024){let _=std::fs::remove_file(&path);}
+    if let Ok(mut f)=std::fs::OpenOptions::new().create(true).append(true).open(path){let _=writeln!(f,"{message}");}
+}
+pub unsafe fn remember_anchor(w:HWND,r:Option<(i32,i32,i32,i32)>){
+    ANCHOR.set(r.map(|(l,t,r,b)|(w as isize,RECT{left:l,top:t,right:r,bottom:b},GetTickCount64())));
+    if IsIconic(w)==0{
+        let(l,t,r,b)=ui::live::frame_of(w as isize);
+        if r>l&&b>t{LAST_FRAME.set(Some((w as isize,RECT{left:l,top:t,right:r,bottom:b},GetTickCount64())));}
+    }
+}
+pub unsafe fn native_icon(w:HWND)->Option<RECT>{
+    ANCHOR.get().filter(|(h,_,at)|*h==w as isize&&GetTickCount64().saturating_sub(*at)<2500).map(|(_,r,_)|r)
+}
+pub unsafe fn native_frame(w:HWND)->Option<RECT>{
+    if let Some((_,r,_))=LAST_FRAME.get().filter(|(h,_,at)|*h==w as isize&&GetTickCount64().saturating_sub(*at)<2500){return Some(r)}
+    if let Some(r)=CACHE.with_borrow(|c|c.iter().find(|p|p.target==w as isize).map(|p|p.picture.rect)){return Some(r)}
+    if IsIconic(w)==0{let(l,t,r,b)=ui::live::frame_of(w as isize);if r>l&&b>t{return Some(RECT{left:l,top:t,right:r,bottom:b})}}
+    // GetWindowPlacement returns work-area coordinates for top-level
+    // ordinary windows, so prefer the known frame above.
+    None
+}
+pub unsafe fn native_center(w:HWND)->Option<RECT>{
+    let mon=native_frame(w).map_or_else(||MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),|r|MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST));
+    let mut mi:MONITORINFO=zeroed();mi.cbSize=size_of::<MONITORINFO>()as u32;
+    if GetMonitorInfoW(mon,&mut mi)==0{return None}
+    let x=(mi.rcWork.left+mi.rcWork.right)/2;let y=(mi.rcWork.top+mi.rcWork.bottom)/2;
+    Some(RECT{left:x-18,top:y-12,right:x+18,bottom:y+12})
 }
 fn bounds(r:RECT)->(i32,i32){(r.right-r.left,r.bottom-r.top)}
 fn contains(a:RECT,b:RECT)->bool{a.left<=b.left&&a.top<=b.top&&a.right>=b.right&&a.bottom>=b.bottom}
@@ -111,15 +146,18 @@ unsafe fn upload(rect:RECT,ctx:&ID3D11DeviceContext,surface:&IDCompositionSurfac
     ok
 }
 unsafe fn capture(w:HWND)->Option<Picture>{
-    if GetForegroundWindow()!=w||IsIconic(w)!=0{return None}
+    if GetForegroundWindow()!=w||IsIconic(w)!=0{note("capture skipped: not visible foreground");return None}
     let mut affinity=0u32;if GetWindowDisplayAffinity(w,&mut affinity)!=0&&affinity!=0{return None}
     let(l,t,r,b)=ui::live::frame_of(w as isize);let rect=RECT{left:l,top:t,right:r,bottom:b};
     let mut mi:MONITORINFO=zeroed();mi.cbSize=size_of::<MONITORINFO>()as u32;
-    if GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),&mut mi)==0||!contains(mi.rcMonitor,rect){return None}
+    if GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),&mut mi)==0{note("capture skipped: monitor unavailable");return None}
+    // Maximized/tiling frames can extend a few pixels beyond the monitor.
+    // Clip to the visible portion rather than silently losing all motion.
+    let rect=RECT{left:rect.left.max(mi.rcMonitor.left),top:rect.top.max(mi.rcMonitor.top),right:rect.right.min(mi.rcMonitor.right),bottom:rect.bottom.min(mi.rcMonitor.bottom)};
     let(wd,ht)=bounds(rect);if wd<32||ht<32||wd as u64*ht as u64*4>CACHE_LIMIT{return None}
-    let(dc,ctx,dev,adapter)=desks_slide::motion_device()?;
+    let Some((dc,ctx,dev,adapter))=desks_slide::motion_device()else{note("capture skipped: GPU device unavailable");return None};
     let surface=dc.CreateSurface(wd as u32,ht as u32,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_IGNORE).ok()?;
-    if !duplicate(rect,&ctx,&dev,&adapter,&surface)&&!upload(rect,&ctx,&surface){return None}
+    if !duplicate(rect,&ctx,&dev,&adapter,&surface)&&!upload(rect,&ctx,&surface){note("capture skipped: DXGI and GDI upload failed");return None}
     dc.Commit().ok()?;
     Some(Picture{rect,dc,surface})
 }
@@ -129,7 +167,7 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
 pub unsafe fn stop(){
     if let Some(m)=LIVE.with_borrow_mut(|s|s.take()){KillTimer(m.bar,TIMER);drop(m);}
 }
-pub unsafe fn reset(){stop();CACHE.with_borrow_mut(|c|c.clear());}
+pub unsafe fn reset(){stop();CACHE.with_borrow_mut(|c|c.clear());ANCHOR.set(None);LAST_FRAME.set(None);}
 /// A destroyed or independently restored window cannot reuse an old picture.
 pub unsafe fn forget(w:HWND){
     CACHE.with_borrow_mut(|c|c.retain(|p|p.target!=w as isize));
@@ -186,7 +224,8 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
 /// True if the visual transition was accepted; false means act immediately.
 pub unsafe fn begin(w:HWND,anchor:Option<(i32,i32)>,restore:bool)->bool{
     stop();let mode=i18n::style::window_motion();let motion=i18n::style::anim();
-    if mode==WindowMotion::Off||motion==Anim::Off||!desks_slide::may_animate(){CACHE.with_borrow_mut(|c|c.clear());return false}
+    note(&format!("request mode={mode:?} interface={motion:?} restore={restore} anchor={anchor:?}"));
+    if mode==WindowMotion::Off||motion==Anim::Off||!desks_slide::may_animate(){note("custom motion disabled by setting or system accessibility/power policy");CACHE.with_borrow_mut(|c|c.clear());return false}
     let mut pid=0;let tid=GetWindowThreadProcessId(w,&mut pid);if pid==0||tid==0{return false}
     let picture=if restore{
         CACHE.with_borrow_mut(|c|{let i=c.iter().position(|p|p.target==w as isize&&p.pid==pid&&p.tid==tid)?;Some(c.remove(i)?.picture)})
@@ -198,7 +237,7 @@ pub unsafe fn begin(w:HWND,anchor:Option<(i32,i32)>,restore:bool)->bool{
             while c.len()>4||c.iter().map(|p|p.picture.bytes()).sum::<u64>()>CACHE_LIMIT{c.pop_front();}
         });}p
     };
-    let Some(picture)=picture else{return false};
+    let Some(picture)=picture else{note("native fallback: no usable preview");return false};
     let mut mi:MONITORINFO=zeroed();mi.cbSize=size_of::<MONITORINFO>()as u32;
     // Use the cached visible frame rather than a minimized HWND's offscreen
     // rectangle, keeping center-mode correct on secondary monitors.
@@ -206,7 +245,8 @@ pub unsafe fn begin(w:HWND,anchor:Option<(i32,i32)>,restore:bool)->bool{
     let center=((mi.rcWork.left+mi.rcWork.right)/2,(mi.rcWork.top+mi.rcWork.bottom)/2);
     let icon=mode==WindowMotion::Icon;let at=if icon{anchor.unwrap_or(center)}else{center};
     let ms=if motion==Anim::Reduced{85}else if icon{ICON_MS}else{FULL_MS};
-    show(picture,at,icon,restore,w,pid,tid,ms).is_some()
+    let ok=show(picture,at,icon,restore,w,pid,tid,ms).is_some();
+    note(&format!("GPU transition accepted={ok} origin={at:?} duration={ms}ms"));ok
 }
 pub unsafe fn tick(bar:HWND){
     KillTimer(bar,TIMER);

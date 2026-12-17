@@ -295,7 +295,16 @@ impl WindowMotion {
     pub fn parse(s:&str)->Self{Self::ALL.into_iter().find(|v|v.name().eq_ignore_ascii_case(s.trim())).unwrap_or_default()}
 }
 pub fn window_motion()->WindowMotion{WindowMotion::ALL[WINDOW_MOTION.get(|s|WindowMotion::parse(s)as usize)]}
-pub fn set_window_motion(v:WindowMotion){WINDOW_MOTION.set(v as usize,v.name());}
+pub fn set_window_motion(v:WindowMotion)->bool{
+    // Do not optimistically show a selection that failed to reach the shared
+    // settings file (the next style reload would silently undo it).
+    let Some(path)=WINDOW_MOTION.path() else{return false};
+    if path.parent().is_none_or(|p|std::fs::create_dir_all(p).is_err())||std::fs::write(&path,v.name()).is_err(){return false}
+    WINDOW_MOTION.cur.store(v as u8,Relaxed);
+    WINDOW_MOTION.at.store(now_ms(),Relaxed);
+    unsafe{PostMessageW(HWND_BROADCAST,msg(),0,0)};
+    true
+}
 static APP_ICON: Choice = Choice::new("app-icon.txt");
 
 /// The sizes the "App icons" row offers, in dips. 0 is Auto: the design's own size (30, the dock's 40).
