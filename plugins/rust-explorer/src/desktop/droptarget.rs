@@ -161,12 +161,11 @@ impl IDropTarget_Impl for DropT_Impl {
             return Ok(());
         }
         if crate::recycle::is_bin(&to) {
-            // the shell's own confirmation and undo; the source is told it was a move only when the files did go to the bin (it
-            // removes its originals on a move: a cancelled or failed delete must not cost it them)
-            self.dropped(&o, pt, DROPEFFECT_MOVE);
-            let done = fileop(self.main as *mut c_void, Op::Delete, &paths, &to).is_ok();
-            unsafe { *e = bin_drop_effect(done) };
-            unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), WM_APP, WPARAM(0), LPARAM(0)); }
+            // The asynchronous WinRust confirmation owns the deletion. Never tell
+            // the drag source to remove its originals, even if the user confirms later.
+            self.dropped(&o, pt, DROPEFFECT_NONE);
+            unsafe { *e = bin_drop_effect(false) };
+            crate::transfer_popup::ask_delete(self.main, paths, false);
             return Ok(());
         }
         if super::desk() { super::desk::want_near((pt.x, pt.y)); } // the new icons appear at the drop point, on whichever monitor

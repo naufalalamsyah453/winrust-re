@@ -320,16 +320,8 @@ pub fn run(owner: isize, d: Do) {
             crate::paste(hw(owner), &dir);
             post(owner, MSG_RELOAD);
         }),
-        Do::Delete { paths, dir } => defer(move || {
-            // the shell's own confirmation and undo
-            let _ = crate::sh::fileop(hw(owner), crate::sh::Op::Delete, &paths, &dir);
-            post(owner, MSG_RELOAD);
-        }),
-        Do::Purge { paths, dir } => defer(move || {
-            // the window asked already; what cannot be deleted the shell says itself
-            let _ = crate::sh::fileop(hw(owner), crate::sh::Op::Purge { ask: false }, &paths, &dir);
-            post(owner, MSG_RELOAD);
-        }),
+        Do::Delete { paths, .. } => crate::transfer_popup::ask_delete(owner, paths, false),
+        Do::Purge { paths, .. } => { if !crate::jobs::delete(owner, paths, true) { crate::transfer_popup::job_error("Another file operation is running. Try again.".into()); } },
         Do::Props(p) => crate::properties(&p),
         Do::ItemMenu { dir, paths, at } => defer(move || {
             let at = at.map(|p| screen_of(owner, p));

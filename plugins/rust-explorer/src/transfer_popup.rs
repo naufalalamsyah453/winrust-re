@@ -16,16 +16,16 @@ pub fn show(p:Arc<Progress>){
 }
 struct Transfer{p:Arc<Progress>,last:Instant,bytes:u64,speed:f64,history:VecDeque<f64>}
 impl Transfer{
-    fn new(p:Arc<Progress>)->Self{let bytes=p.bytes.load(Relaxed);Self{p,last:Instant::now(),bytes,speed:0.0,history:VecDeque::new()}}
+    fn new(p:Arc<Progress>)->Self{let bytes=if p.total_bytes.load(Relaxed)==0 {p.files.load(Relaxed)} else {p.bytes.load(Relaxed)};Self{p,last:Instant::now(),bytes,speed:0.0,history:VecDeque::new()}}
     fn sample(&mut self){
-        let b=self.p.bytes.load(Relaxed);let now=Instant::now();let dt=now.duration_since(self.last).as_secs_f64().max(0.01);
+        let b=if self.p.total_bytes.load(Relaxed)==0 {self.p.files.load(Relaxed)} else {self.p.bytes.load(Relaxed)};let now=Instant::now();let dt=now.duration_since(self.last).as_secs_f64().max(0.01);
         let rate=b.saturating_sub(self.bytes) as f64/dt;
         self.speed=if self.p.paused.load(Relaxed){0.0}else{self.speed*0.55+rate*0.45};
         self.last=now;self.bytes=b;self.history.push_back(rate);if self.history.len()>45{self.history.pop_front();}
     }
 }
 impl App for Transfer{
-    fn title(&self)->String{"File transfer".into()}
+    fn title(&self)->String{self.p.what.clone()}
     fn popup(&self)->bool{true}
     fn caption_height(&self)->f32{0.0}
     fn min_size(&self)->(f32,f32){(450.0,350.0)}
@@ -39,14 +39,17 @@ impl App for Transfer{
         c.text_fit(&p.route.lock().unwrap(),Rect::new(20.0,53.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         let percent=frac.map_or("Preparing…".into(),|n|format!("{:.0}%",n*100.0));
         c.text_fit(&percent,Rect::new(20.0,80.0,w/2.0,36.0),Font::new(28.0,600),look::accent(),Align::Start);
-        c.text_fit(&format!("{}/s",crate::size_text(self.speed as u64)),Rect::new(w/2.0,80.0,w/2.0-20.0,36.0),look::BODY,look::T1,Align::End);
+        let rate=if total==0 {format!("{:.1} items/s",self.speed)} else {format!("{}/s",crate::size_text(self.speed as u64))};
+        c.text_fit(&rate,Rect::new(w/2.0,80.0,w/2.0-20.0,36.0),look::BODY,look::T1,Align::End);
         let track=Rect::new(20.0,125.0,w-40.0,8.0);c.fill(track,4.0,look::T1.alpha(0.12));
         if let Some(n)=frac{c.fill(Rect::new(track.x,track.y,track.w*n as f32,8.0),4.0,look::accent());}
         let graph=Rect::new(20.0,146.0,w-40.0,60.0);c.fill(graph,8.0,look::CARD);
         let max=self.history.iter().copied().fold(1.0,f64::max);let bw=graph.w/45.0;
         for(i,v)in self.history.iter().enumerate(){let bh=(graph.h*(*v/max) as f32).max(1.0);c.fill(Rect::new(graph.x+i as f32*bw,graph.y+graph.h-bh,(bw-2.0).max(1.0),bh),1.0,look::accent().alpha(0.65));}
-        let eta=if total>b&&self.speed>1.0&&!p.paused.load(Relaxed){format!("~{} s remaining",((total-b)as f64/self.speed).ceil() as u64)}else{"Estimating time…".into()};
-        c.text_fit(&format!("{} / {} files · {} / {}",files,tf,crate::size_text(b),crate::size_text(total)),Rect::new(20.0,214.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
+        let remaining=if total==0 {tf.saturating_sub(files)} else {total.saturating_sub(b)};
+        let eta=if remaining>0&&self.speed>0.0&&!p.paused.load(Relaxed){format!("~{} s remaining",(remaining as f64/self.speed).ceil() as u64)}else{"Estimating time…".into()};
+        let counts=if total==0 {format!("{} / {} items",files,tf)} else {format!("{} / {} files · {} / {}",files,tf,crate::size_text(b),crate::size_text(total))};
+        c.text_fit(&counts,Rect::new(20.0,214.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
         c.text_fit(&eta,Rect::new(20.0,240.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&p.current.lock().unwrap(),Rect::new(20.0,266.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         button(c,f,HIDE,Rect::new(20.0,h-46.0,90.0,30.0),"Hide",Kind::Quiet);
@@ -60,4 +63,69 @@ impl App for Transfer{
     }
     fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
     fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){if msg==TICK{if self.p.done.load(Relaxed){cx.close_window()}else{self.sample();cx.invalidate();}}}
+}
+
+const CONFIRM:Id=21;
+const DISMISS:Id=22;
+static ASKING:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+
+/// A single WinRust popup, with no Explorer confirmation or destructive action
+/// until the user explicitly chooses the action button.
+pub fn ask_delete(owner:isize, paths:Vec<std::path::PathBuf>, permanent:bool){
+    if paths.is_empty()||ASKING.swap(true,Relaxed){return}
+    if std::thread::Builder::new().name("delete-confirmation".into()).spawn(move||{
+        let _=run(Box::new(DeleteConfirm{owner,paths,permanent,busy:false}),Options{class:"WinRustDeleteConfirmation",size:(440.0,210.0),icon:0,place_file:None});
+        ASKING.store(false,Relaxed);
+    }).is_err(){ASKING.store(false,Relaxed);}
+}
+struct DeleteConfirm{owner:isize,paths:Vec<std::path::PathBuf>,permanent:bool,busy:bool}
+impl App for DeleteConfirm{
+    fn title(&self)->String{"Delete items".into()}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
+    fn min_size(&self)->(f32,f32){(420.0,210.0)}
+    fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
+        let(w,h)=f.size;
+        c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        let title=if self.permanent{"Delete permanently?"}else{"Move to Recycle Bin?"};
+        c.text_fit(title,Rect::new(20.0,14.0,w-40.0,35.0),Font::new(22.0,600),look::T1,Align::Start);
+        let subject=if let [p]=self.paths.as_slice(){p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()}else{format!("{} selected items",self.paths.len())};
+        c.text_fit(&subject,Rect::new(20.0,54.0,w-40.0,28.0),look::BODY,look::T1,Align::Start);
+        let body=if self.busy{"Another file operation is running. Try again."}else if self.permanent{"This action cannot be undone."}else{"You can restore these items from the Recycle Bin."};
+        c.text_fit(body,Rect::new(20.0,90.0,w-40.0,28.0),look::BODY,look::T2,Align::Start);
+        button(c,f,DISMISS,Rect::new(w-220.0,h-50.0,90.0,32.0),"Cancel",Kind::Quiet);
+        button(c,f,CONFIRM,Rect::new(w-120.0,h-50.0,100.0,32.0),if self.permanent{"Delete"}else{"Recycle"},Kind::Danger);
+    }
+    fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
+        match id{
+            DISMISS=>cx.close_window(),
+            CONFIRM=>{if crate::jobs::delete(self.owner,self.paths.clone(),self.permanent){cx.close_window()}else{self.busy=true;cx.invalidate();}},
+            _=>{}
+        }
+    }
+    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
+}
+
+pub fn job_error(message:String){
+    let _=std::thread::Builder::new().name("file-operation-error".into()).spawn(move||{
+        let _=run(Box::new(JobError{message}),Options{class:"WinRustFileOperationError",size:(560.0,300.0),icon:0,place_file:None});
+    });
+}
+struct JobError{message:String}
+impl App for JobError{
+    fn title(&self)->String{"File operation".into()}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
+    fn min_size(&self)->(f32,f32){(480.0,300.0)}
+    fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
+        let(w,h)=f.size;
+        c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        c.text_fit("File operation incomplete",Rect::new(20.0,14.0,w-40.0,35.0),Font::new(22.0,600),look::T1,Align::Start);
+        let mut lines=self.message.lines();
+        for i in 0..7 {if let Some(line)=lines.next(){c.text_fit(line,Rect::new(20.0,58.0+i as f32*24.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}}
+        if lines.next().is_some(){c.text_fit("Additional items failed.",Rect::new(20.0,228.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
+        button(c,f,DISMISS,Rect::new(w-120.0,h-40.0,100.0,30.0),"Close",Kind::Accent);
+    }
+    fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){if id==DISMISS{cx.close_window()}}
+    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
 }

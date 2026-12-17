@@ -109,7 +109,7 @@ pub(crate) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], key: bool) {
         Some(MENU_RUNAS) => run_as(h, &paths[0]),
         Some(MENU_COPY_PATH) => shellmenu::copy_paths_text(h, paths),
         Some(MENU_PROPS) => properties(&paths[0]),
-        Some(MENU_DELETE) => { let _ = sh::fileop(h, sh::Op::Delete, paths, &dir.to_path_buf()); reload(h); }
+        Some(MENU_DELETE) => crate::transfer_popup::ask_delete(h as isize, paths.to_vec(), false),
         Some(MENU_PIN) => { if let Err(e) = pins::toggle_pin(&paths[0]) { warn(h, &e); } }
         Some(MENU_RENAME) => rename_row(&paths[0]),
         Some(MENU_ZIP) => {
@@ -637,8 +637,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                         let (list, dir, paths) = selected();
                         match vk {
                             0x1B if jobs::busy() => { jobs::cancel(); return 0; } // Esc stops packing / unpacking
-                            // Shift+Del deletes for good: the desktop has no dialog of ours, so Windows' own "delete permanently?" box asks
-                            0x2E if !without_bin(&paths).is_empty() => { let _ = sh::fileop(h, if GetKeyState(VK_SHIFT as i32) < 0 { sh::Op::Purge { ask: true } } else { sh::Op::Delete }, &without_bin(&paths), &dir); }
+                            0x2E if !without_bin(&paths).is_empty() => crate::transfer_popup::ask_delete(h as isize, without_bin(&paths), GetKeyState(VK_SHIFT as i32) < 0),
                             0x71 => {
                                 let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                                 if i >= 0 { put(list, LVM_EDITLABELW, i as usize, 0); }
@@ -700,7 +699,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 let err = *Box::from_raw(wp as *mut Option<String>);
                 cut_finished(err.is_none());
                 reload(h);
-                if let Some(e) = err { MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING); }
+                if let Some(e) = err { crate::transfer_popup::job_error(e); }
                 0
             }
             // NM_RCLICK returns 1, so this only sees what it missed: the Menu key and Shift+F10 on the list (at the selected row,

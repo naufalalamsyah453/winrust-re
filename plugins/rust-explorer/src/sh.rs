@@ -45,7 +45,7 @@ pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<
     unsafe {
         let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
         fo.SetOwnerWindow(HWND(h))?;
-        fo.SetOperationFlags(purge_flags(op).unwrap_or(if matches!(op, Op::Delete) { FOF_ALLOWUNDO } else { FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR }))?;
+        fo.SetOperationFlags(purge_flags(op).unwrap_or(if matches!(op, Op::Delete) { FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FILEOPERATION_FLAGS(0x00080000 | 0x00100000) } else { FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR }))?;
         let item = |p: &PathBuf| SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(p).as_ptr()), None);
         let dest = if matches!(op, Op::Delete | Op::Purge { .. }) { None } else { Some(item(to)?) };
         for p in from {

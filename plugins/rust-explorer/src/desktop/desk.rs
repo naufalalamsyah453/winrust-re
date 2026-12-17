@@ -498,7 +498,11 @@ pub fn drag_end(h: HWND, list: HWND) -> bool {
         let paths = without_bin(&paths); // the Recycle Bin itself goes nowhere but along with the pointer
         if let (Some(t), false) = (target, paths.is_empty()) {
             // onto the Recycle Bin: into the bin; onto a folder: into the folder
-            let _ = sh::fileop(h as _, if recycle::is_bin(&t) { sh::Op::Delete } else { sh::Op::Move }, &paths, &t);
+            if recycle::is_bin(&t) {
+                crate::transfer_popup::ask_delete(h as isize, paths, false);
+            } else {
+                let _ = sh::fileop(h as _, sh::Op::Move, &paths, &t);
+            }
             let _ = dir;
             unsafe { PostMessageW(h, WM_APP, 0, 0) }; // reload: the moved icons are gone from here
             return true;

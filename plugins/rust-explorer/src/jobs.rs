@@ -118,6 +118,69 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<(), String>
     true
 }
 
+/// Delete only the explicitly selected paths. Recycle uses the Windows storage API
+/// silently (never an Explorer window); permanent removal uses Rust's filesystem API.
+/// The count measures selected items, not descendants. Cancel stops before the next item.
+pub fn delete(h: isize, paths: Vec<PathBuf>, permanent: bool) -> bool {
+    if paths.is_empty() { return false; }
+    spawn(h, if permanent { "Deleting permanently".into() } else { "Moving to Recycle Bin".into() }, move |p| {
+        p.total_files.store(paths.len() as u64, Relaxed);
+        *p.route.lock().unwrap() = if permanent { "Permanent deletion".into() } else { "Recycle Bin".into() };
+        p.pausable.store(true, Relaxed);
+        // A worker needs its own COM apartment for the silent recycling service.
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        let com = !permanent && unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok() };
+        if !permanent && !com { return Err("Could not initialize the recycling service. Nothing deleted.".into()); }
+        struct Apartment(bool);
+        impl Drop for Apartment { fn drop(&mut self) { if self.0 { unsafe { CoUninitialize() }; } } }
+        let _apartment = Apartment(com);
+        let mut failed = Vec::new();
+        let mut removed = 0usize;
+        for path in paths {
+            if !p.wait_copy() { return Err(format!("Deletion cancelled. {removed} selected item(s) completed; remaining items were not processed.{}",
+                if failed.is_empty() { String::new() } else { format!("\n{}", failed.join("\n")) })); }
+            *p.current.lock().unwrap() = path.display().to_string();
+            match delete_one(&path, permanent) {
+                Ok(()) => removed += 1,
+                Err(e) => failed.push(format!("{}: {e}", path.display())),
+            }
+            p.files.fetch_add(1, Relaxed);
+        }
+        if failed.is_empty() { Ok(()) } else {
+            Err(format!("{removed} item(s) completed; {} failed:\n{}", failed.len(), failed.join("\n")))
+        }
+    })
+}
+
+fn delete_one(path: &Path, permanent: bool) -> Result<(), String> {
+    if !path.is_absolute() || path.file_name().is_none() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) ||
+        path.components().any(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin")) {
+        return Err("Not a deletable filesystem item".into());
+    }
+    let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if permanent {
+        // Windows remove_dir_all does not follow symlinks or directory junctions.
+        use std::os::windows::fs::MetadataExt;
+        let result = if m.is_dir() {
+            if m.file_attributes() & 0x400 != 0 { fs::remove_dir(path) } else { fs::remove_dir_all(path) }
+        } else { fs::remove_file(path) };
+        return result.map_err(|e| e.to_string());
+    }
+    // Remote/unsupported volumes must never silently become permanent deletes.
+    let mut components = path.components();
+    let root = match components.next() {
+        Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) =>
+            PathBuf::from(prefix.as_os_str()).join("\\"),
+        _ => return Err("This location cannot be recycled. Use Shift+Delete only if you want permanent deletion.".into()),
+    };
+    let root = crate::w(&root.to_string_lossy());
+    if unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } != 3 {
+        return Err("This drive cannot be safely recycled. No permanent deletion was attempted.".into());
+    }
+    crate::sh::fileop(std::ptr::null_mut(), crate::sh::Op::Delete, &[path.to_path_buf()], &PathBuf::new())
+        .map_err(|e| e.to_string())
+}
+
 // ---------- walking ----------
 
 /// A file or folder to create: (source, path relative to the destination, size; None = folder).
@@ -952,5 +1015,27 @@ mod adaptive_benchmark {
         let p=Progress::new(String::new());p.pausable.store(true,Relaxed);assert!(p.begin_finalize());
         p.request_cancel();p.toggle_pause();assert!(!p.cancelled());assert!(!p.paused.load(Relaxed));
         let q=Progress::new(String::new());q.request_cancel();assert!(!q.begin_finalize());
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+    #[test]
+    fn permanent_delete_removes_only_requested_items_and_refuses_roots() {
+        let root=std::env::temp_dir().join(format!("wr-delete-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("folder")).unwrap();
+        fs::write(root.join("folder").join("inside.txt"),b"inside").unwrap();
+        fs::write(root.join("keep.txt"),b"keep").unwrap();
+        fs::write(root.join("delete.txt"),b"delete").unwrap();
+        assert!(delete_one(Path::new("C:\\"),true).is_err());
+        assert!(delete_one(Path::new("relative.txt"),true).is_err());
+        delete_one(&root.join("delete.txt"),true).unwrap();
+        delete_one(&root.join("folder"),true).unwrap();
+        assert!(!root.join("delete.txt").exists());
+        assert!(!root.join("folder").exists());
+        assert_eq!(fs::read(root.join("keep.txt")).unwrap(),b"keep");
+        fs::remove_dir_all(root).unwrap();
     }
 }

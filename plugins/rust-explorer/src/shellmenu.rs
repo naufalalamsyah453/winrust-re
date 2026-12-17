@@ -272,6 +272,10 @@ impl Backend for Session {
             let (mut src, _) = self.src();
             menu::Source::verb(&mut src, id)
         };
+        if verb.eq_ignore_ascii_case("delete") && self.paths.iter().all(|p| p.is_absolute() && !crate::recycle::is_bin(p)) {
+            crate::transfer_popup::ask_delete(h.0 as isize, self.paths.clone(), false);
+            return false;
+        }
         if matches!(verb.to_ascii_lowercase().as_str(), "cut" | "copy") && self.paths.iter().all(|p| p.is_absolute()) {
             if let Err(e) = crate::sh::clip_set(h.0, &self.paths, verb.eq_ignore_ascii_case("cut")) {
                 crate::warn(h.0, &format!("Clipboard operation failed: {e}"));
@@ -545,6 +549,13 @@ fn own_items(paths: &[PathBuf]) -> Vec<ShellItem> {
 fn choose(built: Built, paths: &[PathBuf]) -> (Vec<ShellItem>, u32) {
     match built {
         Built::Ready(mut items) => {
+            if !paths.is_empty() && paths.iter().all(|p| p.is_absolute() && !crate::recycle::is_bin(p)) {
+                if let Some(i) = items.iter_mut().find(|i| i.verb.eq_ignore_ascii_case("delete")) {
+                    i.id = syn::DELETE;
+                } else {
+                    items.push(ShellItem::new(syn::DELETE, "delete", "Delete"));
+                }
+            }
             if let [p] = paths {
                 if p.is_absolute() && !crate::recycle::is_bin(p) {
                     // Stable own commands: no dependency on undocumented/localized shell verbs.
@@ -865,9 +876,7 @@ fn own(w: &dyn Win, hw: *mut c_void, s: &Live, id: u32) {
         syn::PROPS => if let [p] = s.paths.as_slice() { crate::properties(p) },
         syn::CHOOSE_APP => if let [p] = s.paths.as_slice() { crate::choose_app(p) },
         syn::DELETE => {
-            // the shell's own confirmation and undo, as the Delete key has them
-            let _ = crate::sh::fileop(hw, crate::sh::Op::Delete, &s.paths, &s.dir);
-            w.reload(hw);
+            crate::transfer_popup::ask_delete(hw as isize, s.paths.clone(), false);
         }
         syn::CUT | syn::COPY => {
             if let Err(e) = crate::sh::clip_set(hw, &s.paths, id == syn::CUT) { crate::warn(hw, &format!("Clipboard operation failed: {e}")); }
