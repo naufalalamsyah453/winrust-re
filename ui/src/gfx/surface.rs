@@ -186,6 +186,15 @@ impl Surface {
     /// so a frame of the client's size fits. What reaches the screen is cut by the next [`commit`]. False for a DIB surface
     /// (see [`Surface::blit`]) or a lost device.
     pub fn show(&self, hwnd: HWND) -> bool {
+        self.show_inner(hwnd, false)
+    }
+
+    /// Reassert the visual after activation/restore even if the cached surface has not changed.
+    pub(crate) fn rebind(&self, hwnd: HWND) -> bool {
+        self.show_inner(hwnd, true)
+    }
+
+    fn show_inner(&self, hwnd: HWND, rebind: bool) -> bool {
         let Some(c) = self.comp.as_ref().filter(|_| self.composed) else { return false };
         let Some(dev) = current_dev().filter(|d| d.epoch == c.epoch) else { return false };
         let key = hwnd.0 as isize;
@@ -204,12 +213,18 @@ impl Surface {
         // SAFETY: calls on our own visual; the surface is alive for the whole call.
         unsafe {
             let id = c.surf.as_raw() as usize;
-            if tgt.content != id {
-                ok &= tgt.visual.SetContent(&c.surf).is_ok();
-                tgt.content = id;
+            if rebind || tgt.content != id {
+                let bound = tgt.visual.SetContent(&c.surf).is_ok();
+                if bound { tgt.content = id; }
+                ok &= bound;
+            }
+            if rebind || tgt.opacity != 255 {
+                let opaque = tgt.visual.SetOpacity2(1.0).is_ok();
+                if opaque { tgt.opacity = 255; }
+                ok &= opaque;
             }
         }
-        c.bound.set(Some(key));
+        if ok { c.bound.set(Some(key)); }
         ok
     }
 

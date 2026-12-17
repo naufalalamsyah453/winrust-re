@@ -109,17 +109,38 @@ impl Host {
         self.end_pick(true);
     }
 
+    /// Release only capture owned by the picker, never the independent recording control.
+    unsafe fn reset_pick_input(&self) {
+        if let Some(p) = &self.pick {
+            if p.views.iter().any(|v| v.hwnd == GetCapture()) { ReleaseCapture(); }
+            reset_pick_cursor();
+        }
+    }
+
+    /// One teardown for capture, cancel, and recording startup; clear visuals and cursor before returning to the app.
+    unsafe fn drop_pick(&mut self) {
+        self.reset_pick_input();
+        for id in [T_FLASH, T_END, T_RAISED] { KillTimer(self.ctl, id); }
+        if let Some(p) = self.pick.take() {
+            for v in &p.views { ShowWindow(v.hwnd, SW_HIDE); }
+            drop(p);
+            gfx::commit();
+            reset_pick_cursor();
+            gfx::trim();
+        }
+    }
+
     /// Takes the picker away: with its fade (`animate`), or at once.
     unsafe fn end_pick(&mut self, animate: bool) {
+        self.reset_pick_input();
         let Some(p) = &mut self.pick else { return };
         if animate && !p.hidden {
             p.busy = true;
             p.snip.close(now());
-            SetTimer(self.ctl, T_END, 190, None);
+            if SetTimer(self.ctl, T_END, 190, None) == 0 { self.drop_pick(); return; }
             self.request();
         } else {
-            self.pick = None;
-            gfx::trim();
+            self.drop_pick();
         }
     }
 
@@ -194,13 +215,11 @@ impl Host {
                 if let Some(p) = &mut self.pick {
                     p.snip.close(t);
                 }
-                SetTimer(self.ctl, T_END, 190, None);
+                if SetTimer(self.ctl, T_END, 190, None) == 0 { self.drop_pick(); return; }
                 self.request();
             }
             T_END => {
-                KillTimer(self.ctl, T_END);
-                self.pick = None;
-                gfx::trim();
+                self.drop_pick();
             }
             T_RAISED => {
                 KillTimer(self.ctl, T_RAISED);
@@ -442,7 +461,8 @@ impl Host {
         });
         p.busy = true;
         p.snip.flash(now());
-        SetTimer(self.ctl, T_FLASH, 330, None);
+        self.reset_pick_input();
+        if SetTimer(self.ctl, T_FLASH, 330, None) == 0 { self.drop_pick(); return; }
         self.request();
     }
 
@@ -476,7 +496,8 @@ impl Host {
         deliver(px, (w, h), p.snip.opts, copy_only);
         p.busy = true;
         p.snip.flash(now());
-        SetTimer(self.ctl, T_FLASH, 330, None);
+        self.reset_pick_input();
+        if SetTimer(self.ctl, T_FLASH, 330, None) == 0 { self.drop_pick(); return; }
         self.request();
     }
 
@@ -511,8 +532,7 @@ impl Host {
         KillTimer(self.ctl, T_COUNT);
         COUNTING.store(false, Relaxed);
         if self.count.take().is_some() {
-            self.pick = None;
-            gfx::trim();
+            self.drop_pick();
         }
     }
 

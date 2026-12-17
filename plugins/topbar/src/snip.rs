@@ -24,7 +24,7 @@ use windows_sys::Win32::{
     Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute},
     UI::{
         HiDpi::{GetDpiForMonitor, SetThreadDpiAwarenessContext},
-        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
         WindowsAndMessaging::{
             GetCursorPos, GetWindowTextW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SetCursor,
             SetWindowDisplayAffinity,
@@ -385,6 +385,12 @@ fn cursor_pos() -> (i32, i32) {
     (p.x, p.y)
 }
 
+/// Clear the picker's cursor without waiting for a physical mouse move (keyboard copy never moves it).
+unsafe fn reset_pick_cursor() {
+    CURSOR.set(IDC_ARROW as usize);
+    SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+}
+
 fn cursor_for(s: &Snip, pt: (i32, i32), hit: Hit) -> usize {
     use model::Grip;
     let c = match hit {
@@ -412,7 +418,7 @@ unsafe extern "system" fn pick_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_ERASEBKGND => 1,
         WM_SETCURSOR => {
             let c = CURSOR.get();
-            let mine = with(|h| h.pick.as_ref().is_some_and(|p| p.views.iter().any(|v| v.hwnd == hwnd))).unwrap_or(false);
+            let mine = with(|h| h.pick.as_ref().is_some_and(|p| !p.locked() && !p.hidden && p.views.iter().any(|v| v.hwnd == hwnd))).unwrap_or(false);
             if mine && c != 0 {
                 SetCursor(LoadCursorW(null_mut(), c as *const u16));
             } else {

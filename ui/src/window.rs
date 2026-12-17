@@ -84,6 +84,8 @@ pub fn shadow_extent(w: f32, h: f32) -> (f32, f32) {
 
 const T_WAKE: usize = 1;
 const T_DUE: usize = 2;
+// A deferred compositor refresh after the window manager finishes showing or activating us.
+const T_RESHOW: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const HT_CLIENT: LRESULT = 1;
 
@@ -288,6 +290,17 @@ impl Host {
         }
         self.apply_theme();
         self.arm();
+    }
+
+    /// Rebind and redraw on the window's own thread after the restore/activation transition.
+    fn reshow(&mut self) {
+        if !self.composed || unsafe { IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 } { return; }
+        self.frame();
+        if !self.surf.rebind(whwnd(self.hwnd)) {
+            self.lost = true;
+            self.core.ask_redraw();
+        }
+        gfx::commit();
     }
 
     /// The shadow window follows the visible window: its place, its z-order right under it, and its picture when the size changed.
@@ -758,6 +771,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // the frame is drawn by us: nothing of the system's, and no repaint when the activation changes
         WM_NCACTIVATE => return unsafe { DefWindowProcW(hwnd, msg, wp, -1) },
+        WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE => {
+            // Do not rely on keyboard focus changing: an already focused child can keep it.
+            unsafe { SetTimer(hwnd, T_RESHOW, 40, None) };
+        }
         WM_NCPAINT | WM_ERASEBKGND => return 1,
         WM_PAINT => {
             // SAFETY: validates our own window's update region and, without DirectComposition, blits the last frame.
@@ -810,6 +827,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 } else {
                     h.frame();
+                    if h.composed { unsafe { SetTimer(hwnd, T_RESHOW, 40, None) }; }
                 }
                 None
             });
@@ -833,7 +851,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_SHOWWINDOW => {
-            if wp == 0 {
+            if wp != 0 {
+                unsafe { SetTimer(hwnd, T_RESHOW, 40, None) };
+            } else {
+                unsafe { KillTimer(hwnd, T_RESHOW) };
                 with(hwnd, |h| {
                     if h.shadow_shown {
                         // SAFETY: hiding our own window.
@@ -1068,8 +1089,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER => {
             let id = wp;
-            // SAFETY: both timers are one-shot.
-            if id == T_WAKE {
+            // SAFETY: these timers are one-shot.
+            if id == T_RESHOW {
+                unsafe { KillTimer(hwnd, T_RESHOW) };
+                event(hwnd, |h| { h.reshow(); None });
+            } else if id == T_WAKE {
                 unsafe { KillTimer(hwnd, T_WAKE) };
                 event(hwnd, |h| {
                     h.core.wake(now);
