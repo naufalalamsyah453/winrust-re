@@ -98,7 +98,7 @@ fn browse_exe(owner: isize) -> Option<String> {
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             d.SetTitle(w!("Choose an application (.exe)")).ok()?;
             d.SetOptions(d.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
-            d.Show(HWND(owner as *mut _)).ok()?;
+            d.Show(Some(HWND(owner as *mut _))).ok()?;
             let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             let result = p.to_string().ok();
             CoTaskMemFree(Some(p.0.cast()));
