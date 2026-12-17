@@ -2,7 +2,7 @@
 //! Native system queries and explicit, permission-checked settings changes.
 use std::path::PathBuf;
 use winrust_common::{reg,wide};
-use winrust_ui::{anim::now_ms,core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},caption::window_buttons,field,field_model::{Ev,TextField},look},window::{Options,run as run_window,quit}};
+use winrust_ui::{anim::now_ms,core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},field,field_model::{Ev,TextField},look},window::{Options,run as run_window,quit}};
 type Rows=Vec<(String,String)>;
 const TABS:[&str;5]=["Computer name","Hardware","Advanced","System protection","Remote"];
 const KEYS:[&str;5]=["computer","hardware","advanced","protection","remote"];
@@ -136,17 +136,20 @@ impl SystemProps{
         button(c,f,TYPE,Rect::new(20.0,478.0,160.0,32.0),if self.expand{"REG_EXPAND_SZ"}else{"REG_SZ"},Kind::Quiet);
         button(c,f,DELETE,Rect::new(188.0,478.0,140.0,32.0),if self.delete_confirm.is_some(){"Confirm delete"}else{"Delete"},Kind::Quiet);
         button(c,f,SAVE,Rect::new(w-120.0,478.0,100.0,32.0),"Save",Kind::Accent);
-        c.text_fit("Changes may require a new sign-in; existing processes retain their environment.",Rect::new(20.0,h-47.0,w-40.0,30.0),Font::new(12.0,400),look::T2,Align::Start);
+        c.text_fit("Changes may require a new sign-in.",Rect::new(20.0,h-47.0,w-140.0,30.0),Font::new(12.0,400),look::T2,Align::Start);
+        button(c,f,CLOSE,Rect::new(w-112.0,h-48.0,92.0,32.0),"Close",Kind::Quiet);
     }
 }
 impl App for SystemProps{
     fn title(&self)->String{"System Properties".into()}
     fn min_size(&self)->(f32,f32){(600.0,570.0)}
-    fn caption_height(&self)->f32{46.0}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
+    fn close(&mut self,cx:&mut Cx)->bool{if self.restoring{cx.toast("Wait for the restore-point request to finish.",None);false}else{true}}
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         let head=Rect::new(0.0,0.0,w,46.0);c.fill(head,0.0,look::MENU_SOLID);
-        let end=window_buttons(c,f,head);c.text_fit("System Properties",Rect::new(16.0,0.0,(end-24.0).max(0.0),46.0),look::BODY,look::T1,Align::Start);
+        c.text_fit("System Properties",Rect::new(20.0,0.0,w-40.0,46.0),look::BODY,look::T1,Align::Start);
         if self.env{self.paint_env(c,f,w,h);return}
         c.text_fit(TABS[self.tab],Rect::new(20.0,54.0,w-40.0,38.0),Font::new(22.0,600),look::T1,Align::Start);
         let tw=(w-40.0)/5.0;

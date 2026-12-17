@@ -8,7 +8,7 @@ use winrust_ui::{
     core::App,
     frame::{Button, Cx, Frame, Id, Mods},
     gfx::{Align, Canvas, Font, Rect},
-    widgets::{button::{button, Kind}, caption::window_buttons, field, field_model::{Ev, TextField}, look},
+    widgets::{button::{button, Kind}, field, field_model::{Ev, TextField}, look},
     window::{Options, run as run_window, quit},
 };
 
@@ -166,14 +166,14 @@ impl App for FileDialog {
         if self.choose { "Open with".into() } else { format!("{} — Properties", label(&self.path)) }
     }
     fn min_size(&self) -> (f32, f32) { (440.0, if self.choose { 480.0 } else { 430.0 }) }
-    fn caption_height(&self) -> f32 { HEAD }
+    fn popup(&self) -> bool { true }
+    fn caption_height(&self) -> f32 { 0.0 }
     fn draw(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>) {
         let (w,h) = f.size;
         c.fill(Rect::new(0.0, 0.0, w, h), 0.0, look::WELL);
         let r = Rect::new(0.0, 0.0, w, HEAD);
         c.fill(r, 0.0, look::MENU_SOLID);
-        let end = window_buttons(c, f, r);
-        c.text_fit(&self.title(), Rect::new(16.0, 0.0, (end - 24.0).max(0.0), HEAD), Font::new(13.0, 600), look::T1, Align::Start);
+        c.text_fit(&self.title(), Rect::new(20.0, 0.0, w - 40.0, HEAD), Font::new(13.0, 600), look::T1, Align::Start);
         self.paint_chooser(c, f, w, h);
     }
     fn click(&mut self, id: Id, _b: Button, _x: f32, _y: f32, cx: &mut Cx) {

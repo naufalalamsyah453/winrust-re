@@ -19,6 +19,8 @@ pub const EDGE: f32 = 6.0;
 /// An application: it draws itself and answers what happens to it. It is told nothing of windows, so it can be driven by tests.
 pub trait App {
     fn title(&self) -> String;
+    /// A transient, non-taskbar window. Outside mouse presses dismiss it.
+    fn popup(&self) -> bool { false }
     fn min_size(&self) -> (f32, f32) {
         (560.0, 380.0)
     }

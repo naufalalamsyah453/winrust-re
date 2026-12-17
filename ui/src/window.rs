@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, GCS_RESULTREADSTR, GCS_RESULTSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -89,6 +89,7 @@ const T_WAKE: usize = 1;
 const T_DUE: usize = 2;
 // A deferred compositor refresh after the window manager finishes showing or activating us.
 const T_RESHOW: usize = 3;
+const T_POPUP: usize = 4;
 /// Posted by the WinRust taskbar after a foreground/restore transition.
 pub const WM_PRESENT_REFRESH: u32 = WM_APP + 121;
 /// Versioned taskbar-to-host protocol; the owner thread does the restore and
@@ -194,6 +195,7 @@ pub(crate) struct Host {
     /// What the shadow was last painted for: its picture's size (device pixels), the window's, and the scale.
     shadow_key: (i32, i32, i32, i32, u32),
     shadow_shown: bool,
+    popup_buttons: u8,
     // A minimized DComp host may retain a stale compositor target. Rebuild once
     // after the next restore, not on every focus change or repaint.
     restore_rebuild: bool,
@@ -247,6 +249,29 @@ fn frame_px(dpi: u32) -> i32 {
     // SAFETY: a plain computation on a local rectangle.
     unsafe { AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, 0, 0, dpi) };
     -r.left
+}
+
+/// Track only mouse buttons, never keyboard input. Ignore the initiating click
+/// until it is released; a new outside press also works on nonactivating bars.
+fn popup_mouse() -> u8 {
+    [1i32, 2, 4, 5, 6].iter().enumerate().fold(0, |bits,(i,&vk)| {
+        if unsafe { GetAsyncKeyState(vk) } < 0 { bits | (1 << i) } else { bits }
+    })
+}
+fn popup_outside(hwnd: HWND) -> bool {
+    unsafe {
+        let mut p: POINT = std::mem::zeroed();
+        let mut r: RECT = std::mem::zeroed();
+        if GetCursorPos(&mut p)==0 || GetWindowRect(hwnd,&mut r)==0 { return false; }
+        p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom
+    }
+}
+fn popup_rect(work: RECT, size: (i32,i32)) -> (i32,i32,i32,i32) {
+    let aw=(work.right-work.left).max(1);
+    let ah=(work.bottom-work.top).max(1);
+    let w=size.0.max(1).min((aw-24).max(1));
+    let h=size.1.max(1).min((ah-24).max(1));
+    (work.left+(aw-w)/2,work.top+(ah-h)/2,w,h)
 }
 
 fn client_px(hwnd: HWND) -> (i32, i32) {
@@ -873,6 +898,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     match msg {
         WM_NCCALCSIZE => {
+            // A transient WS_POPUP has no system caption or resize frame.
+            if unsafe { GetWindowLongW(hwnd,GWL_STYLE) } as u32 & WS_POPUP != 0 { return 0; }
             // wParam TRUE: lParam points to the NCCALCSIZE_PARAMS of this call, whose first rectangle is the window going in and
             // the client coming out; FALSE: lParam is that one rectangle
             // SAFETY: as the message says.
@@ -899,6 +926,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_NCHITTEST => {
+            if with(hwnd,|h|h.core.app.popup())==Some(true) { return HTCLIENT as LRESULT; }
             // SAFETY: the system's own answer for the frame's invisible borders first.
             let def = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             if def != HT_CLIENT {
@@ -924,6 +952,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE => {
             // Do not rely on keyboard focus changing: an already focused child can keep it.
             unsafe { SetTimer(hwnd, T_RESHOW, 40, None) };
+        }
+        WM_ACTIVATE => {
+            // For ordinary activating clicks, catch even presses shorter than
+            // the popup timer. Do not dismiss on keyboard focus or UAC alone.
+            if with(hwnd,|h|h.core.app.popup())==Some(true) && popup_mouse()!=0 && popup_outside(hwnd) {
+                unsafe { PostMessageW(hwnd,WM_CLOSE,0,0) };
+            }
         }
         WM_NCPAINT | WM_ERASEBKGND => return 1,
         WM_PAINT => {
@@ -1246,6 +1281,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if id == T_RESHOW {
                 unsafe { KillTimer(hwnd, T_RESHOW) };
                 event(hwnd, |h| { h.reshow(); None });
+            } else if id == T_POPUP {
+                let buttons=popup_mouse();
+                let outside=popup_outside(hwnd);
+                let dismiss=with(hwnd,|h|{
+                    let previous=std::mem::replace(&mut h.popup_buttons,buttons);
+                    h.core.app.popup() && outside && (buttons & !previous)!=0
+                })==Some(true);
+                if dismiss { unsafe { PostMessageW(hwnd,WM_CLOSE,0,0) }; }
             } else if id == T_WAKE {
                 unsafe { KillTimer(hwnd, T_WAKE) };
                 event(hwnd, |h| {
@@ -1442,8 +1485,9 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
         crate::frame::register_class(hi, &class, Some(proc), true);
         let dpi = GetDpiForSystem();
         let scale = dpi as f32 / 96.0;
-        let ex = if composed { WS_EX_NOREDIRECTIONBITMAP } else { 0 };
-        let fr = if composed { frame_px(dpi) } else { 0 };
+        let popup = app.popup();
+        let ex = (if composed { WS_EX_NOREDIRECTIONBITMAP } else { 0 }) | if popup { WS_EX_TOOLWINDOW } else { 0 };
+        let fr = if composed && !popup { frame_px(dpi) } else { 0 };
         let (cw, ch) = ((o.size.0 * scale).round() as i32, (o.size.1 * scale).round() as i32);
         let (mut x, mut y, mut w, mut h) = (CW_USEDEFAULT, CW_USEDEFAULT, cw + 2 * fr, ch + fr);
         let mut maxed = false;
@@ -1454,7 +1498,16 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             }
         }
         // a window of one size has no maximizing: no double click on its caption, no Win+Up, no snapping
-        let style = if app.fixed_size().is_some() { WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX } else { WS_OVERLAPPEDWINDOW };
+        let style = if popup { WS_POPUP } else if app.fixed_size().is_some() { WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX } else { WS_OVERLAPPEDWINDOW };
+        if popup {
+            let mut point:POINT=std::mem::zeroed();
+            GetCursorPos(&mut point);
+            let mut mi:MONITORINFO=std::mem::zeroed();
+            mi.cbSize=size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromPoint(point,MONITOR_DEFAULTTONEAREST),&mut mi)!=0 {
+                (x,y,w,h)=popup_rect(mi.rcWork,(cw,ch));
+            }
+        }
         if let Some((ax, ay)) = at {
             (x, y) = (ax, ay);
         }
@@ -1465,8 +1518,10 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             return None;
         }
         // The topbar snap engine can distinguish our custom client-drawn frame from third-party DWM frames.
-        SetPropW(hwnd, wide("WinRust.ClientFrame").as_ptr(), 1usize as _);
-        SetPropW(hwnd, wide(RESTORE_CAP).as_ptr(), 1usize as _);
+        if !popup {
+            SetPropW(hwnd, wide("WinRust.ClientFrame").as_ptr(), 1usize as _);
+            SetPropW(hwnd, wide(RESTORE_CAP).as_ptr(), 1usize as _);
+        }
         let shadow = if composed {
             let name = wide(&format!("{}_shadow", o.class));
             crate::frame::register_class(hi, &name, Some(DefWindowProcW), false);
@@ -1510,6 +1565,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             dpi: real,
             shadow_key: (0, 0, 0, 0, 0),
             shadow_shown: false,
+            popup_buttons: popup_mouse(),
             restore_rebuild: false,
             restore_in_progress: false,
             restore_rebuilds: 0,
@@ -1531,7 +1587,15 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
         HOSTS.with_borrow_mut(|m| m.insert(hwnd as isize, host));
         with(hwnd, |h| h.core.app.start(hwnd as isize));
         gfx::notify_hardware(hwnd as isize);
-        if real != dpi {
+        if popup {
+            if at.is_none() {
+                if let Some(work)=monitor_work(hwnd) {
+                    let k=real.max(1) as f32/96.0;
+                    let (x,y,w,h)=popup_rect(work,((o.size.0*k).round() as i32,(o.size.1*k).round() as i32));
+                    SetWindowPos(hwnd,null_mut(),x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+                }
+            }
+        } else if real != dpi {
             // made on a screen of another DPI than the system's: the size was worked out for the wrong one
             let f2 = if composed { frame_px(real) } else { 0 };
             let k = real as f32 / 96.0;
@@ -1561,6 +1625,30 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    // One popup per kind (and elevation level, to allow explicit UAC handoff).
+    // A session-local named mutex covers simultaneous launches, including the
+    // short interval before FindWindow can see the first popup.
+    struct PopupLock(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for PopupLock {
+        fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } }
+    }
+    let popup=app.popup();
+    let _lock=if popup {
+        use windows_sys::Win32::{Foundation::{GetLastError,ERROR_ALREADY_EXISTS},System::Threading::CreateMutexW};
+        let name=wide(&format!(r"Local\WinRust.Popup.{}.{}",o.class,winrust_common::proc::elevated()));
+        let h=unsafe { CreateMutexW(null(),0,name.as_ptr()) };
+        if h.is_null() { return 1; }
+        let exists=unsafe { GetLastError() }==ERROR_ALREADY_EXISTS;
+        let lock=PopupLock(h);
+        if exists {
+            unsafe {
+                let old=FindWindowW(wide(o.class).as_ptr(),null());
+                if !old.is_null() { SetForegroundWindow(old); }
+            }
+            return 0;
+        }
+        Some(lock)
+    } else { None };
     style::follow_system();
     gfx::fast_start();
     // Keep the accelerated DirectComposition renderer by default. The native
@@ -1575,6 +1663,12 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
         let hidden = with(hwnd, |h| h.core.app.start_hidden()).unwrap_or(false);
         if IsZoomed(hwnd) == 0 && !hidden {
             ShowWindow(hwnd, SW_SHOW);
+            if popup {
+                // Poll only while this short-lived popup is open. No global hook
+                // and no input capture: the clicked underlying app receives it.
+                SetTimer(hwnd,T_POPUP,30,None);
+                SetForegroundWindow(hwnd);
+            }
         }
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -1781,5 +1875,15 @@ mod responsive_tile_tests {
         assert_eq!(responsive_scale(1.5, (1200, 1000), (720.0, 460.0)), 1.5);
         assert_eq!(responsive_min_px((380.0, 300.0), 1.5, None), (570, 450));
         assert_eq!(responsive_scale(2.0, (1920, 1080), (720.0, 460.0)), 2.0);
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+    #[test] fn centered_popup_stays_in_work_area() {
+        let r=RECT{left:-1920,top:0,right:0,bottom:1100};
+        assert_eq!(popup_rect(r,(1000,800)),(-1460,150,1000,800));
+        assert_eq!(popup_rect(r,(4000,3000)),(-1908,12,1896,1076));
     }
 }

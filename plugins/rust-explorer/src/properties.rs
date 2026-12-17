@@ -1,7 +1,7 @@
 //! WinRust filesystem Properties: no Explorer property sheet or shell UI.
 use std::{path::{Path, PathBuf}, os::windows::{fs::MetadataExt, io::AsRawHandle}};
 use winrust_common::{reg, wide_os};
-use winrust_ui::{core::App, frame::{Button,Cx,Frame,Id,Mods}, gfx::{Align,Canvas,Font,Rect}, widgets::{button::{button,Kind},caption::window_buttons,look}, window::{Options,run as run_window,quit}};
+use winrust_ui::{core::App, frame::{Button,Cx,Frame,Id,Mods}, gfx::{Align,Canvas,Font,Rect}, widgets::{button::{button,Kind},look}, window::{Options,run as run_window,quit}};
 type Rows = Vec<(String,String)>;
 const TABS: [&str;5] = ["General","Details","Security","Sharing","Previous versions"];
 const TAB: Id = 30;
@@ -167,12 +167,13 @@ impl Props{
 impl App for Props{
     fn title(&self)->String{format!("{} — Properties",label(&self.path))}
     fn min_size(&self)->(f32,f32){(510.0,550.0)}
-    fn caption_height(&self)->f32{46.0}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         let head=Rect::new(0.0,0.0,w,46.0);c.fill(head,0.0,look::MENU_SOLID);
-        let end=window_buttons(c,f,head);c.text_fit(&self.title(),Rect::new(16.0,0.0,(end-24.0).max(0.0),46.0),look::BODY,look::T1,Align::Start);
+        c.text_fit(&self.title(),Rect::new(20.0,0.0,w-40.0,46.0),look::BODY,look::T1,Align::Start);
         c.text_fit(&label(&self.path),Rect::new(20.0,50.0,w-40.0,38.0),Font::new(22.0,600),look::T1,Align::Start);
         let tw=(w-40.0)/TABS.len() as f32;
         for(i,name)in TABS.iter().enumerate(){button(c,f,TAB+i as Id,Rect::new(20.0+i as f32*tw,92.0,tw-4.0,32.0),name,if self.tab==i{Kind::Accent}else{Kind::Quiet});}
