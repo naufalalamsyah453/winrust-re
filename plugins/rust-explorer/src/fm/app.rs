@@ -525,6 +525,7 @@ impl App for Fm {
                 }
             }
             ID_JOB_CANCEL => self.be.run(self.hwnd, Do::JobCancel),
+            ID_JOB_SHOW => self.be.run(self.hwnd, Do::JobShow),
             ID_PV_OPEN => {
                 if self.at_bin() {
                     // the preview's button of an item in the bin puts it back
@@ -876,8 +877,8 @@ impl App for Fm {
         cx.invalidate();
     }
 
-    fn close(&mut self, _cx: &mut Cx) -> bool {
-        true
+    fn close(&mut self, cx: &mut Cx) -> bool {
+        if self.be.busy(){cx.toast("A file transfer is still running. Hide its popup or cancel the job first.",None);false}else{true}
     }
 }
 

@@ -141,6 +141,7 @@ pub enum Do {
     Thumb { path: PathBuf, icon: bool, size: i32 },
     Eject(PathBuf),
     JobCancel,
+    JobShow,
     /// The folder shown changed: other programs that ask the shell what this window shows are told, and the folder is watched.
     Navigated(PathBuf),
     /// Nothing is watched (This PC, search results).

@@ -608,6 +608,7 @@ dependencies = [
  "windows-core",
  "windows-sys",
  "winrust-common",
+ "winrust-transfer",
  "winrust-ui",
  "zip",
 ]
@@ -1156,6 +1157,10 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
 ]
+
+[[package]]
+name = "winrust-transfer"
+version = "0.1.0"
 
 [[package]]
 name = "winrust-ui"

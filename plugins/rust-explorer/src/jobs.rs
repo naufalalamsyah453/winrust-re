@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicIsize, Ordering::Relaxed},
     },
     time::Instant,
 };
@@ -18,18 +18,29 @@ pub struct Progress {
     pub total_files: AtomicU64,
     pub bytes: AtomicU64,
     pub total_bytes: AtomicU64,
-    cancel: AtomicBool, // Esc: packing and unpacking stop at the next step
-    done: AtomicBool, // this job's own end: its ticker stops on it, not on RUNNING (a job that starts next sets that again)
+    pub(crate) cancel: AtomicBool,
+    pub(crate) paused: AtomicBool,
+    pub(crate) pausable: AtomicBool,
+    pub(crate) finalizing: AtomicBool,
+    pub(crate) popup_open: AtomicBool,
+    pub(crate) popup_hwnd: AtomicIsize,
+    pub(crate) current: Mutex<String>,
+    pub(crate) route: Mutex<String>, // Esc: packing and unpacking stop at the next step
+    pub(crate) done: AtomicBool, // this job's own end: its ticker stops on it, not on RUNNING (a job that starts next sets that again)
     started: Instant,
 }
 
 impl Progress {
     fn new(what: String) -> Arc<Progress> {
-        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), done: false.into(), started: Instant::now() })
+        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), paused: false.into(), pausable: false.into(), finalizing: false.into(), popup_open: false.into(), popup_hwnd: 0.into(), current: Mutex::new(String::new()), route: Mutex::new(String::new()), done: false.into(), started: Instant::now() })
     }
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
+    }
+    fn wait_copy(&self) -> bool {
+        while self.paused.load(Relaxed) && !self.cancelled() { std::thread::sleep(std::time::Duration::from_millis(35)); }
+        !self.cancelled()
     }
 }
 
@@ -53,6 +64,8 @@ pub fn progress() -> Option<(String, Option<f32>)> {
     Some((label, frac))
 }
 
+pub fn show_progress() { if let Some(p)=JOB.lock().unwrap().clone() { crate::transfer_popup::show(p); } }
+
 pub fn busy() -> bool {
     RUNNING.load(Relaxed)
 }
@@ -61,7 +74,7 @@ pub fn busy() -> bool {
 /// or unpack removes its half-made archive or folder. Only a 7z unpack cannot be stopped (its library has no hook).
 pub fn cancel() {
     if let Some(p) = JOB.lock().unwrap().as_ref() {
-        p.cancel.store(true, Relaxed);
+        if !p.finalizing.load(Relaxed) { p.cancel.store(true, Relaxed); p.paused.store(false,Relaxed); }
     }
 }
 
@@ -72,12 +85,16 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<(), String>
     }
     let p = Progress::new(what);
     *JOB.lock().unwrap() = Some(p.clone());
+    let delayed=p.clone();
+    std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(450)); if !delayed.done.load(Relaxed) { crate::transfer_popup::show(delayed); } });
     let ticker = std::thread::spawn({
         let p = p.clone();
         move || {
             // tell the window a few times a second while the job runs: it draws the progress
             while !p.done.load(Relaxed) {
                 unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as _, super::fm::live::MSG_TICK, 0, 0) };
+                let popup=p.popup_hwnd.load(Relaxed);
+                if popup!=0 { winrust_ui::window::post(popup,crate::transfer_popup::TICK,0,0); }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             drop(p);
@@ -87,6 +104,8 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<(), String>
         let r = f(&p);
         *JOB.lock().unwrap() = None;
         p.done.store(true, Relaxed);
+        let popup=p.popup_hwnd.load(Relaxed);
+        if popup!=0 { winrust_ui::window::post(popup,crate::transfer_popup::TICK,0,0); }
         RUNNING.store(false, Relaxed);
         let _ = ticker.join();
         let msg = Box::new(r.err());
@@ -252,16 +271,17 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
     use windows_sys::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, CopyFileExW};
     unsafe extern "system" fn cb(_total: i64, done: i64, _st: i64, _sd: i64, _id: u32, _r: u32, _s: *mut core::ffi::c_void, _d: *mut core::ffi::c_void, data: *const core::ffi::c_void) -> u32 {
         let (prog, last) = unsafe { &mut *(data as *mut (&Progress, u64)) };
-        prog.bytes.fetch_add(done as u64 - *last, Relaxed);
-        *last = done as u64;
-        if prog.cancelled() { 1 } else { 0 } // PROGRESS_CANCEL: the copy of this file stops and its half-written target is deleted by Windows
+        let n=(done.max(0) as u64).max(*last);
+        prog.bytes.fetch_add(n.saturating_sub(*last), Relaxed);
+        *last = n;
+        if !prog.wait_copy() { 1 } else { 0 } // PROGRESS_CANCEL: the copy of this file stops and its half-written target is deleted by Windows
     }
     // a path past MAX_PATH goes to CopyFileExW in its \\?\ form (it would not find the file otherwise)
     let w = |p: &Path| -> Vec<u16> { crate::longpath::wide(p) };
     let mut state: (&Progress, u64) = (p, 0);
     let flags = COPY_FILE_FAIL_IF_EXISTS | if size >= BIG { COPY_FILE_NO_BUFFERING } else { 0 };
     let ok = unsafe { CopyFileExW(w(src).as_ptr(), w(dst).as_ptr(), Some(cb), &mut state as *mut _ as _, std::ptr::null_mut(), flags) } != 0;
-    p.bytes.fetch_add(size.saturating_sub(state.1), Relaxed); // empty files and anything the callback did not report
+    if ok { p.bytes.fetch_add(size.saturating_sub(state.1), Relaxed); } // empty files and anything the callback did not report
     if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
@@ -269,16 +289,32 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
 /// only when every file arrived.
 pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, then_delete: bool) -> bool {
     let what = if then_delete { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制") }.to_string();
-    spawn(h, what, move |p| copy_now(&from, &to, then_delete, p))
+    spawn(h, what, move |p| {
+        p.pausable.store(true,Relaxed);
+        *p.route.lock().unwrap()=format!("{} → {}",from.first().and_then(|p|p.parent()).map_or(String::new(),|p|p.display().to_string()),to.display());
+        copy_now(&from, &to, then_delete, p)
+    })
 }
 
 fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Result<(), String> {
     let mut entries = vec![];
     let mut links = vec![];
+    let adaptive=std::env::var("WINRUST_TRANSFER_ENGINE").is_ok_and(|s|s.eq_ignore_ascii_case("adaptive"));
+    let seek=from.iter().any(|p|seek_penalty(p))||seek_penalty(to);
+    let mut roots=Vec::new();
     for src in from {
         let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?.to_string_lossy().into_owned();
         let top = free_name(to, &name, src.is_dir());
-        walk_links(src, PathBuf::from(top.file_name().unwrap()), &mut entries, &mut links).map_err(|e| format!("{}: {e}", src.display()))?;
+        roots.push((src.clone(),PathBuf::from(top.file_name().unwrap())));
+    }
+    if adaptive && !seek {
+        let (found, skipped)=winrust_transfer::scan(&roots,winrust_transfer::worker_count(false,16,0),||p.wait_copy()).map_err(|e|e.to_string())?;
+        entries=found;links=skipped;
+    } else {
+        for (src,rel) in roots {
+            if !p.wait_copy(){return Err(t!("Отменено", "Cancelled", ja: "キャンセルされました", pt: "Cancelado", zh: "已取消").to_string());}
+            walk_links(&src,rel,&mut entries,&mut links).map_err(|e|format!("{}: {e}",src.display()))?;
+        }
     }
     // A move deletes the source tree, and the folder links in it are not copied (a link may point anywhere): refuse before anything is touched.
     if then_delete && !links.is_empty() {
@@ -293,16 +329,15 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
     }
     let mut files: Vec<&Entry> = entries.iter().filter(|e| e.2.is_some()).collect();
     files.sort_by_key(|e| std::cmp::Reverse(e.2)); // big ones first: the small ones fill the gaps at the end
-    let threads = if seek_penalty(&from[0]) || seek_penalty(to) { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8) };
+    let threads = if adaptive { winrust_transfer::worker_count(seek,files.len(),p.total_bytes.load(Relaxed)) } else if seek { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8) };
     let next = AtomicU64::new(0);
     let errors: Mutex<Vec<String>> = Mutex::new(vec![]);
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
                 while let Some(e) = files.get(next.fetch_add(1, Relaxed) as usize) {
-                    if p.cancelled() {
-                        break;
-                    }
+                    if !p.wait_copy() { break; }
+                    if let Ok(mut name)=p.current.try_lock(){*name=e.0.file_name().unwrap_or_default().to_string_lossy().into_owned();}
                     let dst = to.join(&e.1);
                     match copy_file(&e.0, &dst, e.2.unwrap(), p) {
                         Ok(()) => _ = p.files.fetch_add(1, Relaxed),
@@ -324,6 +359,9 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
         return Err(format!("{} file(s) were not copied:\n{}{more}{kept}", errors.len(), errors[..errors.len().min(5)].join("\n")));
     }
     if then_delete {
+        p.finalizing.store(true,Relaxed);
+        p.paused.store(false,Relaxed);
+        if p.cancelled(){return Err(t!("Отменено", "Cancelled", ja: "キャンセルされました", pt: "Cancelado", zh: "已取消").to_string());}
         let stayed = remove_moved(&entries);
         if !stayed.is_empty() {
             let more = if stayed.len() > 5 { format!("\n... and {} more", stayed.len() - 5) } else { String::new() };

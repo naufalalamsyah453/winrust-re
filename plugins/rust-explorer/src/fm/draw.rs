@@ -517,7 +517,8 @@ impl Fm {
                 let by = b.y + 7.0 + 18.0 + 6.0;
                 let show_free = b.w - 36.0 - 10.0 - 8.0 - fw >= 12.0;
                 let track = Rect::new(b.x + 36.0, by + 5.5, (b.w - 36.0 - 10.0 - if show_free { 8.0 + fw } else { 0.0 }).max(1.0), 3.0);
-                c.fill(track, 2.0, ink(0.10));
+                f.item(ID_JOB_SHOW, track.inset(-5.0));f.hand();f.tip("Show transfer progress");
+            c.fill(track, 2.0, ink(0.10));
                 let fill_w = f.tween(ID_DRIVE + i as Id, 8, track.w * used as f32 / 100.0, 500, EASE);
                 c.fill(Rect::new(track.x, track.y, fill_w, 3.0), 2.0, look::bar_colour(used));
                 if show_free {

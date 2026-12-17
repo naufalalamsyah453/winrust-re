@@ -78,6 +78,7 @@ pub const ID_REN: Id = 534;
 pub const ID_CONTENT: Id = 536;
 pub const ID_PV_BODY: Id = 537;
 pub const ID_DEMO: Id = 540;
+pub const ID_JOB_SHOW: Id = 541;
 pub const ID_LIST: Id = 1000;
 
 pub const MAX_TABS: usize = 40;
