@@ -118,6 +118,7 @@ pub enum Do {
     /// "Run as administrator".
     RunAs(PathBuf),
     Clip { paths: Vec<PathBuf>, cut: bool },
+    ChooseApp(PathBuf),
     Paste(PathBuf),
     Delete { paths: Vec<PathBuf>, dir: PathBuf },
     /// Shift+Del, after the window's question was answered: deleted for good, past the Recycle Bin.
@@ -200,6 +201,7 @@ pub trait Backend: Send + Sync {
     fn can_paste(&self) -> bool {
         true
     }
+    fn cut_paths(&self) -> Vec<PathBuf> { Vec::new() }
     /// What the Recycle Bin holds (the bin is a place of the window like This PC: it is no folder).
     fn bin_items(&self) -> Vec<BinItem> {
         Vec::new()
@@ -258,6 +260,7 @@ impl Backend for Real {
     fn can_paste(&self) -> bool {
         crate::sh::can_paste()
     }
+    fn cut_paths(&self) -> Vec<PathBuf> { crate::sh::cut_paths() }
 
     fn places(&self) -> Places {
         super::live::places()

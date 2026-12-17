@@ -53,6 +53,7 @@ pub const MSG_NET: u32 = WM_APP + 24;
 pub const MSG_TAB_HOP: u32 = WM_APP + 25;
 /// Something to say in a toast: `wp` is a `Box<String>` (`post_boxed`).
 pub const MSG_SAY: u32 = WM_APP + 26;
+pub const MSG_CLIP_CHANGED: u32 = WM_APP + 27;
 /// Posted to wake the subclass so that it runs what was queued.
 const MSG_WAKE: u32 = WM_APP + 60;
 /// The timer that waits for a plugged-in drive to settle: a drive's arrival is several messages, and the first of them comes before
@@ -166,6 +167,12 @@ unsafe extern "system" fn subclass(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             return 1;
         }
     }
+    // WM_CLIPBOARDUPDATE: invalidate every Explorer window on a new cut,
+    // copy, paste or an external clipboard change, without polling/redrawing.
+    if m == 0x031D {
+        unsafe { PostMessageW(h, MSG_CLIP_CHANGED, 0, 0) };
+        return 0;
+    }
     // what the bar's menu answered: the host knows no registered message
     if m == filemenu::act_msg() {
         crate::shellmenu::act_with(&WinHost, h, wp, lp);
@@ -215,7 +222,10 @@ unsafe extern "system" fn subclass(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
     }
     if m == WM_NCDESTROY {
         // SAFETY: removes the subclass this function was installed as.
-        unsafe { RemoveWindowSubclass(h, Some(subclass), 1) };
+        unsafe {
+            let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(windows::Win32::Foundation::HWND(h));
+            RemoveWindowSubclass(h, Some(subclass), 1)
+        };
     }
     // SAFETY: the next procedure of the chain: the host's.
     let r = unsafe { DefSubclassProc(h, m, wp, lp) };
@@ -238,6 +248,7 @@ pub fn attach(hwnd: isize) {
     // SAFETY: our own window; the subclass lives as long as it.
     unsafe {
         SetWindowSubclass(hw(hwnd), Some(subclass), 1, 0);
+        let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(windows::Win32::Foundation::HWND(hw(hwnd)));
         ChangeWindowMessageFilterEx(hw(hwnd), filemenu::act_msg(), MSGFLT_ALLOW, std::ptr::null_mut());
         ChangeWindowMessageFilterEx(hw(hwnd), crate::pins::changed_msg(), MSGFLT_ALLOW, std::ptr::null_mut()); // from a window that is not elevated when this one is
     }
@@ -298,7 +309,13 @@ pub fn run(owner: isize, d: Do) {
                 post(owner, MSG_PLACES);
             });
         }
-        Do::Clip { paths, cut } => _ = crate::sh::clip_set(h, &paths, cut),
+        Do::Clip { paths, cut } => defer(move || {
+            match crate::sh::clip_set(hw(owner), &paths, cut) {
+                Ok(()) => post(owner, MSG_CLIP_CHANGED),
+                Err(e) => { post_boxed(owner, MSG_SAY, format!("Could not {} files: {e}", if cut { "cut" } else { "copy" })); }
+            }
+        }),
+        Do::ChooseApp(p) => crate::choose_app(&p),
         Do::Paste(dir) => defer(move || {
             crate::paste(hw(owner), &dir);
             post(owner, MSG_RELOAD);

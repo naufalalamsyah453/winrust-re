@@ -272,6 +272,12 @@ impl Backend for Session {
             let (mut src, _) = self.src();
             menu::Source::verb(&mut src, id)
         };
+        if matches!(verb.to_ascii_lowercase().as_str(), "cut" | "copy") && self.paths.iter().all(|p| p.is_absolute()) {
+            if let Err(e) = crate::sh::clip_set(h.0, &self.paths, verb.eq_ignore_ascii_case("cut")) {
+                crate::warn(h.0, &format!("Clipboard operation failed: {e}"));
+            }
+            return false;
+        }
         // These verbs must not depend on Explorer's shell window or its OpenWith flyout.
         if let [p] = self.paths.as_slice() {
             if verb.eq_ignore_ascii_case("properties") && p.is_absolute() && !crate::recycle::is_bin(p) {
@@ -850,7 +856,10 @@ fn own(w: &dyn Win, hw: *mut c_void, s: &Live, id: u32) {
             let _ = crate::sh::fileop(hw, crate::sh::Op::Delete, &s.paths, &s.dir);
             w.reload(hw);
         }
-        syn::CUT | syn::COPY => _ = crate::sh::clip_set(hw, &s.paths, id == syn::CUT),
+        syn::CUT | syn::COPY => {
+            if let Err(e) = crate::sh::clip_set(hw, &s.paths, id == syn::CUT) { crate::warn(hw, &format!("Clipboard operation failed: {e}")); }
+            w.reload(hw);
+        },
         _ => {}
     }
 }

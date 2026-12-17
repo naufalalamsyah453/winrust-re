@@ -620,6 +620,7 @@ impl Fm {
         let mut want: Vec<usize> = Vec::new();
         let mut vis: Vec<(Rect, usize)> = Vec::new();
         let dir = self.dir.clone();
+        let cuts = self.be.cut_paths();
         {
             let Fm { rows, drives, bin, places, thumbs, ren, launch, .. } = self;
             let starting = launch.starting(f.now);
@@ -663,6 +664,7 @@ impl Fm {
                     // the name cell: icon, name
                     let ic = (x0 + 8.0 + 11.0, rect.cy());
                     let path = dir.join(&row.name);
+                    let is_cut = cuts.iter().any(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()));
                     let mut shown = false;
                     if !pc && !row.dir {
                         if thumbs.contains_key(&path) {
@@ -677,6 +679,12 @@ impl Fm {
                     }
                     if !shown {
                         look::icon(c, kinds(i), ic, 22.0, 1.6, false);
+                    }
+                    if is_cut {
+                        // The small marker is on the icon, never part of the filename.
+                        let tag = Rect::new(ic.0 + 3.0, ic.1 + 2.0, 11.0, 11.0);
+                        c.fill(tag, 3.0, accent());
+                        c.text_fit("X", tag, Font::new(8.0, 600), Rgba::pure_white(1.0), Align::Center);
                     }
                     let name_x = x0 + 8.0 + 22.0 + 10.0;
                     let name_w = (lay[0].1 - 8.0 - 22.0 - 10.0 - 8.0).max(10.0);
@@ -702,7 +710,8 @@ impl Fm {
                             });
                         }
                     } else {
-                        c.text_fit(&name, Rect::new(name_x, rect.y, name_w, rect.h), BODY_M, if waiting { T3 } else { T1 }, Align::Start);
+                        let shown_name = if is_cut { format!("{name} · Cut") } else { name };
+                        c.text_fit(&shown_name, Rect::new(name_x, rect.y, name_w, rect.h), BODY_M, if waiting || is_cut { T3 } else { T1 }, Align::Start);
                     }
                     // the date (or the free space), the type, the size
                     let tab = BODY.tabular();
@@ -761,6 +770,7 @@ impl Fm {
         let pc = self.at_pc();
         let hits = self.searching();
         let dir = self.dir.clone();
+        let cuts = self.be.cut_paths();
         let hl_row = match &self.drop_hl {
             Some(DropAt::Row(i, _)) => Some(*i),
             _ => None,
@@ -789,6 +799,7 @@ impl Fm {
                 // the icon lifts a little under the pointer
                 let lift = -2.0 * st.hover;
                 let path = dir.join(&row.name);
+                let is_cut = cuts.iter().any(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()));
                 let name = if pc {
                     drives.get(i).map_or_else(String::new, |d| d.label.clone())
                 } else if let Some(b) = bin.get(i) {
@@ -799,6 +810,7 @@ impl Fm {
                     row.name.clone()
                 };
                 let renaming = ren.as_ref().is_some_and(|rn| rn.name == row.name) && !pc && st.cursor;
+                let name = if is_cut { format!("{name} · Cut") } else { name };
                 let nfont = Font::new(12.0, 500);
                 let name_lines = if renaming { 1 } else { c.lines(&name, nfont, rect.w - 16.0).clamp(1, 2) };
                 let has_pic = !pc && !row.dir && thumbs.contains_key(&path);
@@ -828,6 +840,11 @@ impl Fm {
                 if !shown {
                     look::icon(c, row_kind(rows, drives, bin, places, &dir, pc, i), centre, 56.0, 1.25, true);
                 }
+                if is_cut {
+                    let tag = Rect::new(centre.0 + 12.0, centre.1 + 12.0, 28.0, 15.0);
+                    c.fill(tag, 4.0, accent());
+                    c.text_fit("Cut", tag, Font::new(9.0, 600), Rgba::pure_white(1.0), Align::Center);
+                }
                 let ty = top + pic_h + 8.0;
                 if renaming {
                     if let Some(rn) = ren.as_mut() {
@@ -840,9 +857,9 @@ impl Fm {
                 } else {
                     let tw = rect.w - 16.0;
                     if name_lines <= 1 {
-                        c.text_fit(&name, Rect::new(rect.x + 8.0, ty, tw, 15.6), nfont, T1, Align::Center);
+                        c.text_fit(&name, Rect::new(rect.x + 8.0, ty, tw, 15.6), nfont, if is_cut { T3 } else { T1 }, Align::Center);
                     } else {
-                        c.text_wrapped(&name, Rect::new(rect.x + 8.0, ty, tw, 31.2), nfont, T1, 15.6, 2);
+                        c.text_wrapped(&name, Rect::new(rect.x + 8.0, ty, tw, 31.2), nfont, if is_cut { T3 } else { T1 }, 15.6, 2);
                     }
                 }
                 if let Some(d) = drives.get(i).filter(|_| pc) {

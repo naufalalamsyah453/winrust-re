@@ -69,6 +69,13 @@ pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<
 /// Puts `paths` on the system clipboard like Explorer: the shell's own data object plus the "Preferred DropEffect"
 /// marker (copy or cut), so Ctrl+V works in a real Explorer window and in other file managers.
 pub fn clip_set(h: *mut c_void, paths: &[PathBuf], cut: bool) -> Result<()> {
+    if paths.is_empty() { return Err(E_INVALIDARG.into()); }
+    // For real paths use durable CF_HDROP + Preferred DropEffect, not a
+    // shell IDataObject whose SetData or delayed rendering may require Explorer.
+    // Shell namespace items retain the original IDataObject route.
+    if paths.iter().all(|p| p.is_absolute()) {
+        return clip_files(h, paths, cut);
+    }
     unsafe {
         let data: IDataObject = ui(HWND(h), paths)?;
         let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
@@ -81,8 +88,101 @@ pub fn clip_set(h: *mut c_void, paths: &[PathBuf], cut: bool) -> Result<()> {
         *effect = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
         let _ = GlobalUnlock(hg);
         let med = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: hg }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
-        data.SetData(&fmt, &med, true)?; // the data object owns the memory from here
+        if let Err(e) = data.SetData(&fmt, &med, true) {
+            let _ = GlobalFree(Some(hg));
+            return Err(e);
+        }
         OleSetClipboard(&data)
+    }
+}
+
+/// DROPFILES is a fixed 20-byte Win32 header, followed by double-NUL
+/// terminated UTF-16 paths. No pointer-sized fields or lossy conversion.
+fn hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
+    let mut data = vec![0u8; 20];
+    data[..4].copy_from_slice(&20u32.to_le_bytes());
+    data[16..20].copy_from_slice(&1u32.to_le_bytes()); // fWide
+    for p in paths {
+        for u in wide(p) { data.extend_from_slice(&u.to_le_bytes()); }
+    }
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data
+}
+
+fn clip_files(h: *mut c_void, paths: &[PathBuf], cut: bool) -> Result<()> {
+    use windows::Win32::System::DataExchange::{OpenClipboard, CloseClipboard, EmptyClipboard, SetClipboardData};
+    fn block(bytes: &[u8]) -> Result<HGLOBAL> {
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+            let p = GlobalLock(h).cast::<u8>();
+            if p.is_null() { let _ = GlobalFree(Some(h)); return Err(Error::from_thread()); }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            let _ = GlobalUnlock(h);
+            Ok(h)
+        }
+    }
+    let effect = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
+    unsafe {
+        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if fmt == 0 { return Err(Error::from_thread()); }
+        let mut eff = Some(block(&effect.to_le_bytes())?);
+        let mut files = match block(&hdrop_bytes(paths)) {
+            Ok(h) => Some(h),
+            Err(e) => { let _ = GlobalFree(eff.take()); return Err(e); }
+        };
+        // Allocate both before touching the previous clipboard. Briefly retry
+        // transient ownership conflicts, then report rather than failing silently.
+        let mut opened = false;
+        for _ in 0..6 {
+            if OpenClipboard(Some(HWND(h))).is_ok() { opened = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let result = if opened {
+            let r = (|| -> Result<()> {
+                EmptyClipboard()?;
+                SetClipboardData(fmt, Some(HANDLE(eff.unwrap().0)))?;
+                eff = None;
+                SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(files.unwrap().0)))?;
+                files = None;
+                Ok(())
+            })();
+            if r.is_err() && eff.is_none() { let _ = EmptyClipboard(); }
+            let _ = CloseClipboard();
+            r
+        } else { Err(Error::from_thread()) };
+        if let Some(h) = eff { let _ = GlobalFree(Some(h)); }
+        if let Some(h) = files { let _ = GlobalFree(Some(h)); }
+        result
+    }
+}
+
+pub fn clipboard_sequence() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+thread_local! {
+    static CUT_CACHE: std::cell::RefCell<Option<(u32, Vec<PathBuf>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Shared clipboard state across Explorer windows, cached by the OS sequence
+/// number: no COM clipboard reads for every animated frame.
+pub fn cut_paths() -> Vec<PathBuf> {
+    let seq = clipboard_sequence();
+    CUT_CACHE.with_borrow_mut(|cache| {
+        if let Some((s, paths)) = cache.as_ref().filter(|(s, _)| *s == seq) {
+            let _ = s;
+            return paths.clone();
+        }
+        let paths = clip_get().filter(|(_, cut)| *cut).map_or_else(Vec::new, |(p, _)| p);
+        *cache = Some((seq, paths.clone()));
+        paths
+    })
+}
+
+/// Clear only the exact clipboard generation whose move completed.
+pub fn clear_cut_if(seq: u32, paths: &[PathBuf]) {
+    if clipboard_sequence() == seq && crate::clears_cut(paths, true, clip_get()) && clipboard_sequence() == seq {
+        clip_clear();
     }
 }
 
@@ -357,6 +457,16 @@ pub(crate) fn hdrop_paths(o: &IDataObject) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filesystem_clipboard_has_wide_double_nul_dropfiles() {
+        let paths = [PathBuf::from(r"C:\a b\file.txt"), PathBuf::from(r"D:\日本語")];
+        let bytes = hdrop_bytes(&paths);
+        assert_eq!(&bytes[..4], &20u32.to_le_bytes());
+        assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
+        let words: Vec<u16> = bytes[20..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(words, paths.iter().flat_map(|p| wide(p)).chain([0]).collect::<Vec<_>>());
+    }
 
     /// Only windows of our own program take items out of the bin: the other windows of the file manager and the desktop are processes
     /// of the same exe, wherever it is run from; any other program is not.
