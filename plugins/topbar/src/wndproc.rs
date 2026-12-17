@@ -110,9 +110,13 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 (Some(&w), true) => {
                     // like the Windows taskbar: the active app's button minimizes it, a minimized one restores, any other raises
                     let fg = GetForegroundWindow();
+                    let anchor=bars::cur().and_then(|b|b.ui.borrow().as_ref().and_then(|u|u.screen_center(h)));
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
+                        window_motion::begin(fg,anchor,false);
                         minimize_from_bar(fg);
                     } else {
+                        if IsIconic(w)!=0 { window_motion::begin(w,anchor,true); }
+                        else { window_motion::stop(); }
                         bring(w);
                     }
                 }
@@ -241,6 +245,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_ERASEBKGND => return 1,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         winrust_ui::window::WM_TASKBAR_RESTORED => host_restore_ack(lp as HWND, wp),
+        WM_TIMER if wp == window_motion::TIMER => window_motion::tick(hwnd),
         WM_TIMER if wp == RESTORE_TIMER => restore_tick(hwnd),
         WM_TIMER if wp == PRESENT_TIMER => present_tick(hwnd),
         WM_TIMER if wp == 2 => {
@@ -556,6 +561,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         m if m == winrust_common::fg::WM_FORCE => winrust_common::fg::take_foreground(hwnd), // `fg::force` asks a window of ours this way
         WM_DESTROY if hwnd != BAR.load(Relaxed) as HWND => bars::destroyed(hwnd), // another bar's window went
         WM_DESTROY => {
+            window_motion::stop();
             cancel_present_refresh();
             cancel_pending_restore();
             desks_win::bar_ends(); // closed for good: the other desktops' windows come back; a restart keeps them for the next bar

@@ -33,6 +33,7 @@ mod status;
 mod run;
 mod shot;
 mod snapshots;
+mod window_motion;
 mod lang;
 mod qs;
 mod settings;

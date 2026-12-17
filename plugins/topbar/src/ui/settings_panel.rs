@@ -130,6 +130,7 @@ const ISLAND: i32 = 693; // the Dynamic Island
 const ISLAND_FOLD: i32 = 694; // its "fold to a thin line"
 const START_HOME: i32 = 960;
 const CAPTION_STYLE: i32 = 1030;
+const WINDOW_MOTION: i32 = 1040;
 const SETTINGS_SCROLL: i32 = 980;
 const SHOT_COPY: i32 = 990;
 const REC_RES: i32 = 1000;
@@ -957,7 +958,7 @@ impl SettingsPanel {
                         label: t!("Движение интерфейса", "Interface motion", ja: "インターフェイスの動き", pt: "Movimento da interface", zh: "界面动效"),
                         opts: vec![t!("Полные", "Full", ja: "フル", pt: "Completas", zh: "完整"), t!("Короткие", "Reduced", ja: "控えめ", pt: "Reduzidas", zh: "精简"), t!("Выкл.", "Off", ja: "オフ", pt: "Desl.", zh: "关闭")],
                         cur: style::anim() as usize,
-                    }],
+                    }, R::Seg { base: WINDOW_MOTION, label: "Minimize / restore animation", opts: vec!["Off", "Screen center", "Taskbar icon"], cur: style::window_motion() as usize }],
                 },
             ],
         };
@@ -1629,6 +1630,7 @@ impl Content for SettingsPanel {
                 self.relook(cx);
             }
             i if (ANIM..ANIM + 3).contains(&i) => style::set_anim(Anim::ALL[(i - ANIM) as usize]),
+            i if (WINDOW_MOTION..WINDOW_MOTION+3).contains(&i) => { style::set_window_motion(style::WindowMotion::ALL[(i-WINDOW_MOTION) as usize]); crate::window_motion::stop(); }
             ALT_SPACE => {
                 self.sys.search_key = !self.sys.search_key;
                 let on = self.sys.search_key;

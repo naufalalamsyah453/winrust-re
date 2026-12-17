@@ -284,6 +284,17 @@ pub fn set_other_bars(o: OtherBars) {
 }
 
 static ANIM: Choice = Choice::new("anim.txt");
+static WINDOW_MOTION: Choice = Choice::new("window-motion.txt");
+/// Optional taskbar-only transition. Off preserves the tested restore path.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Default)]
+pub enum WindowMotion { #[default] Off, Center, Icon }
+impl WindowMotion {
+    pub const ALL:[Self;3]=[Self::Off,Self::Center,Self::Icon];
+    pub fn name(self)->&'static str{match self{Self::Off=>"off",Self::Center=>"center",Self::Icon=>"icon"}}
+    pub fn parse(s:&str)->Self{Self::ALL.into_iter().find(|v|v.name().eq_ignore_ascii_case(s.trim())).unwrap_or_default()}
+}
+pub fn window_motion()->WindowMotion{WindowMotion::ALL[WINDOW_MOTION.get(|s|WindowMotion::parse(s)as usize)]}
+pub fn set_window_motion(v:WindowMotion){WINDOW_MOTION.set(v as usize,v.name());}
 static APP_ICON: Choice = Choice::new("app-icon.txt");
 
 /// The sizes the "App icons" row offers, in dips. 0 is Auto: the design's own size (30, the dock's 40).
@@ -346,6 +357,7 @@ pub fn reload() {
     store(Style::parse(&name.unwrap_or_default()));
     ACCENT.forget();
     ANIM.forget();
+    WINDOW_MOTION.forget();
     MODE.forget();
 }
 
@@ -1083,6 +1095,7 @@ pub fn reset_all() {
     set_side(Side::Bottom);
     set_bar_size(1);
     set_app_icon(0);
+    set_window_motion(WindowMotion::Off);
     set_autohide(AutoHide::Off);
     set_align_left(false);
     set_start_left(false);
