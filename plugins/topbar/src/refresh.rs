@@ -230,7 +230,7 @@ pub(crate) unsafe fn win_meta(w: HWND) -> (String, HICON) {
 /// maximize / close buttons) goes off screen, as explorer's taskbar would have done. Restoring it is unaffected.
 pub(crate) unsafe fn hide_stub(w: HWND) {
     let mut r: RECT = zeroed();
-    if IsIconic(w) != 0 && GetWindowRect(w, &mut r) != 0 && r.left > -30000 {
+    if !restore_pending(w) && IsIconic(w) != 0 && GetWindowRect(w, &mut r) != 0 && r.left > -30000 {
         // async: this runs on every refresh, and a busy app must not make the bar wait for it
         SetWindowPos(w, null_mut(), -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
@@ -315,6 +315,7 @@ pub(crate) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
     if id != 0 || child != 0 || w.is_null() {
         return; // only whole windows (not carets, cursors, parts of controls)
     }
+    if ev == 0x8001 && restore_pending(w) { cancel_pending_restore(); }
     if ev == 0x0017 || ev == 0x8001 { snapshots::remove(w as isize); }
     if ev == 0x8001 || (ev == 0x8003 && IsWindowVisible(w) == 0) { sw_forget(w); } // destroyed, or hidden (an app that closes to its tray): off the Alt+Tab cards
     let bar = BAR.load(Relaxed) as HWND;

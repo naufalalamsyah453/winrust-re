@@ -7,6 +7,7 @@ use super::*;
 unsafe fn win_num(n: usize) {
     let Some((pin, wins)) = app_at(n) else { return };
     if wins.is_empty() {
+        cancel_pending_restore();
         if let Some(l) = pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| x.lnk.clone()))) {
             open(&l);
         }
@@ -14,9 +15,8 @@ unsafe fn win_num(n: usize) {
     }
     let i = wins.iter().position(|&w| w == GetForegroundWindow());
     let w = i.map_or(wins[0], |i| wins[(i + 1) % wins.len()]);
-    if wins.len() == 1 && i.is_some() {
-        new_request(w); // a delayed restore of this window must not undo the minimize
-        ShowWindow(w, SW_MINIMIZE);
+    if wins.len() == 1 && i.is_some() && IsIconic(w) == 0 {
+        minimize_from_bar(w);
     } else {
         bring(w);
     }
@@ -37,6 +37,7 @@ pub(crate) unsafe fn tile_windows() {
 }
 
 unsafe fn click(h: i32, left: bool, mid: bool) {
+    if h <= 0 || !left { cancel_pending_restore(); }
     match h {
         SEARCH if left => search_toggle(),
         // Task view: our own (`ui::taskview`): the windows of the desktop live, the virtual desktops in a row (#83, #120)
@@ -91,6 +92,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     (wins, p.as_ref().map(|p| p.0.clone()), p.map(|p| p.1).unwrap_or_default())
                 })
                 .unwrap_or_default();
+            if wins.len() != 1 { cancel_pending_restore(); }
             match (wins.first(), left) {
                 // the app runs with its window hidden in the tray (Claude, Discord, Telegram): a new start only wakes the running
                 // copy, which may show nothing (Claude did not); its tray icon brings the window back, as the user's own click does
@@ -109,8 +111,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     // like the Windows taskbar: the active app's button minimizes it, a minimized one restores, any other raises
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
-                        new_request(fg);
-                        ShowWindow(fg, SW_MINIMIZE);
+                        minimize_from_bar(fg);
                     } else {
                         bring(w);
                     }
@@ -238,6 +239,8 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             redraw(hwnd);
         }
         WM_ERASEBKGND => return 1,
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_TIMER if wp == RESTORE_TIMER => restore_tick(hwnd),
         WM_TIMER if wp == 2 => {
             KillTimer(hwnd, 2);
             let h = bars::of(hwnd).map_or(NONE, |b| b.hot.get());
@@ -489,7 +492,8 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 } else if let Some(bar) = bars::of(hwnd) {
                     // no drag: the click the press was holding back, if the pointer is still on the same button
                     let h = hit(&bar, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
-                    if h >= 1 && pin_of_key(h) == Some(drag.pin) {
+                    if h >= 1 && pin_of_key(h) == Some(drag.pin)
+                        && (drag.win.is_null() || btn_at(h).is_some_and(|(_, wins, _)| wins.contains(&drag.win))) {
                         click(h, true, false);
                     }
                 }

@@ -529,16 +529,86 @@ unsafe fn force_fg(hw: HWND) {
 
 /// Activate a visible window without changing its geometry; restore a minimized one once.
 pub(crate) unsafe fn bring(w: HWND) {
-    let _ = new_request(w);
     if IsWindow(w) == 0 { return; }
-    if IsIconic(w) != 0 {
-        let mut p: WINDOWPLACEMENT = zeroed();
-        p.length = size_of::<WINDOWPLACEMENT>() as u32;
-        let flags = if GetWindowPlacement(w, &mut p) != 0 { p.flags } else { 0 };
-        ShowWindowAsync(w, restore_cmd(flags));
-    } else if GetForegroundWindow() != w {
-        force_fg(w);
+    if restore_pending(w) && IsIconic(w) != 0 { return; }
+    cancel_pending_restore();
+    if IsIconic(w) == 0 {
+        if GetForegroundWindow() != w { force_fg(w); }
+        bars::invalidate_all();
+        return;
     }
+    let mut p: WINDOWPLACEMENT = zeroed();
+    p.length = size_of::<WINDOWPLACEMENT>() as u32;
+    let flags = if GetWindowPlacement(w, &mut p) != 0 { p.flags } else { 0 };
+    let mut pid = 0u32;
+    let tid = GetWindowThreadProcessId(w, &mut pid);
+    let bar = BAR.load(Relaxed) as HWND;
+    if !bar.is_null() && tid != 0 && SetTimer(bar, RESTORE_TIMER, RESTORE_POLL_MS, None) != 0 {
+        PENDING_RESTORE.set(Some(PendingRestore { w, tid, pid, from: GetForegroundWindow(), started: GetTickCount64() }));
+    }
+    if ShowWindowAsync(w, restore_cmd(flags)) == 0 { cancel_pending_restore(); }
+    bars::invalidate_all();
+}
+
+pub(crate) const RESTORE_TIMER: usize = 0x5253;
+
+#[derive(Clone, Copy)]
+struct PendingRestore { w: HWND, tid: u32, pid: u32, from: HWND, started: u64 }
+
+thread_local! {
+    static PENDING_RESTORE: Cell<Option<PendingRestore>> = const { Cell::new(None) };
+}
+
+pub(crate) fn restore_pending(w: HWND) -> bool {
+    PENDING_RESTORE.get().is_some_and(|p| p.w == w)
+}
+
+pub(crate) unsafe fn cancel_pending_restore() {
+    if PENDING_RESTORE.take().is_some() {
+        let bar = BAR.load(Relaxed) as HWND;
+        if !bar.is_null() { KillTimer(bar, RESTORE_TIMER); }
+    }
+}
+
+pub(crate) unsafe fn minimize_from_bar(w: HWND) {
+    cancel_pending_restore();
+    if IsWindow(w) != 0 && IsIconic(w) == 0 { ShowWindow(w, SW_MINIMIZE); }
+    bars::invalidate_all();
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestoreFollowup { Wait, Stop, Focus }
+
+// Do not post another show command: it can undo a subsequent minimize.
+// Only focus a restored window while the original foreground is unchanged.
+fn restore_followup(elapsed: u64, same_window: bool, minimized: bool, target_active: bool, foreground_unchanged: bool) -> RestoreFollowup {
+    if !same_window || target_active || !foreground_unchanged || elapsed >= u64::from(RESTORE_WAIT_MS) {
+        RestoreFollowup::Stop
+    } else if minimized {
+        RestoreFollowup::Wait
+    } else {
+        RestoreFollowup::Focus
+    }
+}
+
+pub(crate) unsafe fn restore_tick(bar: HWND) {
+    let Some(p) = PENDING_RESTORE.get() else { KillTimer(bar, RESTORE_TIMER); return; };
+    let mut pid = 0u32;
+    let tid = GetWindowThreadProcessId(p.w, &mut pid);
+    let same = IsWindow(p.w) != 0 && tid == p.tid && pid == p.pid;
+    let fg = GetForegroundWindow();
+    match restore_followup(GetTickCount64().saturating_sub(p.started), same, IsIconic(p.w) != 0, fg == p.w, fg == p.from || fg.is_null()) {
+        RestoreFollowup::Wait => {}
+        RestoreFollowup::Stop => cancel_pending_restore(),
+        RestoreFollowup::Focus => {
+            cancel_pending_restore();
+            if IsWindow(p.w) != 0 && IsIconic(p.w) == 0
+                && (GetForegroundWindow() == p.from || GetForegroundWindow().is_null()) {
+                SetForegroundWindow(p.w);
+            }
+        }
+    }
+    bars::invalidate_all();
 }
 
 /// How long a window gets to come back from `SwitchToThisWindow` before `bring` asks again, and how often it is looked at.
@@ -916,6 +986,18 @@ mod tests {
         super::end_request(w as isize, b);
         assert!(!super::is_current_request(w as isize, b));
         assert!(super::is_current_request(w as isize, super::new_request(w)), "another window's requests are its own");
+    }
+
+    #[test]
+    fn restore_followup_does_not_repeat_show_or_steal_focus() {
+        use super::{RestoreFollowup as F, restore_followup as look};
+        assert_eq!(look(50, true, true, false, true), F::Wait);
+        assert_eq!(look(100, true, false, false, true), F::Focus);
+        assert_eq!(look(100, true, false, true, false), F::Stop);
+        assert_eq!(look(2000, true, true, false, true), F::Stop);
+        assert_eq!(look(50, false, false, false, true), F::Stop);
+        assert_eq!(look(50, true, false, false, false), F::Stop);
+        assert_eq!(look(50, true, true, false, false), F::Stop);
     }
 
     #[test]
