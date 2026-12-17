@@ -56,7 +56,8 @@ fn create_restore()->Result<String,String>{
     rp.dwEventType=100; // BEGIN_SYSTEM_CHANGE
     rp.dwRestorePtType=12; // MODIFY_SETTINGS
     let desc=wide("WinRust manual restore point");
-    rp.szDescription[..desc.len()].copy_from_slice(&desc);
+    // RESTOREPOINTINFOW is packed: construct the array separately, then assign by value.
+    let mut description=[0u16;256];description[..desc.len()].copy_from_slice(&desc);rp.szDescription=description;
     if unsafe{SRSetRestorePointW(&rp,&mut st)}==0||st.nStatus!=0{let rc=st.nStatus;return Err(format!("System Restore request failed (code {rc})."))}
     rp.dwEventType=101;rp.llSequenceNumber=st.llSequenceNumber;
     if unsafe{SRSetRestorePointW(&rp,&mut st)}==0||st.nStatus!=0{let rc=st.nStatus;return Err(format!("Could not finish restore-point request (code {rc})."))}
@@ -94,8 +95,8 @@ struct SystemProps{
 }
 impl SystemProps{
     fn new(key:&str)->Self{
-        let mut p=Self{tab:KEYS.iter().position(|&t|t==key).unwrap_or(0),rows:Vec::new(),env:false,system:false,vars:Vec::new(),page:0,name:TextField::default(),value:TextField::default(),rename:TextField::default(),expand:false,delete_confirm:None,restoring:false};
-        p.rename.set_text(&computer());p.refresh();p
+        let mut p=Self{tab:KEYS.iter().position(|&t|t==key).unwrap_or(if key=="environment" {2} else {0}),rows:Vec::new(),env:false,system:false,vars:Vec::new(),page:0,name:TextField::default(),value:TextField::default(),rename:TextField::default(),expand:false,delete_confirm:None,restoring:false};
+        p.rename.set_text(&computer());if key=="environment"{p.switch_env(true);}else{p.refresh();}p
     }
     fn refresh(&mut self){
         self.rows=match self.tab{
@@ -110,7 +111,7 @@ impl SystemProps{
     fn switch_env(&mut self,system:bool){self.env=true;self.system=system;self.page=0;self.name.set_text("");self.value.set_text("");self.expand=false;self.delete_confirm=None;self.refresh();}
     fn save(&mut self,cx:&mut Cx){
         let n=self.name.text.trim().to_owned();let v=self.value.text.clone();
-        match edit_var(self.system,&n,Some((&v,self.expand))){Ok(())=>{cx.toast("Saved. New processes inherit updated variables.",None);self.refresh();},Err(e)=>cx.toast(e,None)}
+        match edit_var(self.system,&n,Some((&v,self.expand))){Ok(())=>{cx.toast("Saved. Sign out or restart existing launchers if they retain the old environment.",None);self.refresh();},Err(e)=>cx.toast(e,None)}
         self.delete_confirm=None;
     }
     fn paint_env(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>,w:f32,h:f32){
@@ -135,7 +136,7 @@ impl SystemProps{
         button(c,f,TYPE,Rect::new(20.0,478.0,160.0,32.0),if self.expand{"REG_EXPAND_SZ"}else{"REG_SZ"},Kind::Quiet);
         button(c,f,DELETE,Rect::new(188.0,478.0,140.0,32.0),if self.delete_confirm.is_some(){"Confirm delete"}else{"Delete"},Kind::Quiet);
         button(c,f,SAVE,Rect::new(w-120.0,478.0,100.0,32.0),"Save",Kind::Accent);
-        c.text_fit("Edit only intended variables. Changes apply to newly started processes.",Rect::new(20.0,h-47.0,w-40.0,30.0),Font::new(12.0,400),look::T2,Align::Start);
+        c.text_fit("Changes may require a new sign-in; existing processes retain their environment.",Rect::new(20.0,h-47.0,w-40.0,30.0),Font::new(12.0,400),look::T2,Align::Start);
     }
 }
 impl App for SystemProps{
@@ -176,7 +177,7 @@ impl App for SystemProps{
             CLOSE=>cx.close_window(),
             COPY=>cx.set_clipboard_text(self.rows.iter().map(|(k,v)|format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n")),
             REFRESH=>self.refresh(),
-            ADMIN=>{if start_admin(KEYS[self.tab]){cx.close_window()}else{cx.toast("Administrator launch was cancelled or failed.",None)}}
+            ADMIN=>{if start_admin(if self.env {"environment"} else {KEYS[self.tab]}){cx.close_window()}else{cx.toast("Administrator launch was cancelled or failed.",None)}}
             BACK=>{self.env=false;self.refresh();}
             ENV=>self.switch_env(false),
             USER=>self.switch_env(false),SYSTEM=>self.switch_env(true),

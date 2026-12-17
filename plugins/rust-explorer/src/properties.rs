@@ -132,8 +132,8 @@ impl Props{
     }
     fn refresh(&mut self){
         self.meta=std::fs::symlink_metadata(&self.path).ok();
-        self.allocation=self.meta.as_ref().filter(|m|m.is_file()).and_then(|_|allocated(&self.path));
-        self.details=version(&self.path);self.security=security(&self.path);self.sharing=sharing(&self.path);
+        self.allocation=self.meta.as_ref().filter(|m|m.is_file()&&m.file_attributes()&0x400==0).and_then(|_|allocated(&self.path));
+        self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=security(&self.path);self.sharing=sharing(&self.path);
     }
     fn rows(&self)->Rows{
         let Some(m)=&self.meta else{return vec![row("Error","File or folder is unavailable.")]};
@@ -143,11 +143,11 @@ impl Props{
                 row("Type",if dir{"Folder".into()}else{self.path.extension().map_or("File".into(),|e|format!("{} file",e.to_string_lossy().to_uppercase()))}),
                 row("Location",self.path.parent().unwrap_or(&self.path).display().to_string()),
                 row("Size",if dir{self.scan.as_ref().map_or(if self.scanning{"Calculating…".into()}else{"Select Calculate size".into()},|s|bytes(s.bytes))}else{bytes(m.len())}),
-                row("Size on disk",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|format!("{}{}",bytes(s.allocated),if s.unknown>0{" (partial)"}else{""}))}else{self.allocation.map_or("Unavailable".into(),bytes)}),
+                row("Size on disk",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|format!("{}{}",bytes(s.allocated),if s.unknown>0||s.skipped>0{" (partial)"}else{""}))}else{self.allocation.map_or("Unavailable".into(),bytes)}),
                 row("Contains",self.scan.as_ref().map_or("—".into(),|s|format!("{} files, {} folders; {} skipped",s.files,s.dirs,s.skipped))),
                 row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time())),
                 row("Attributes",attrs(a)),row("Attribute flags",format!("0x{a:08X}"))],
-            1=>{let mut r=vec![row("Full path",self.path.display().to_string()),row("Name",label(&self.path)),row("Extension",self.path.extension().map_or("—".into(),|s|s.to_string_lossy().into_owned())),row("Logical bytes",m.len().to_string()),row("Attributes",attrs(a)),row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time()))];r.extend(self.details.clone());r},
+            1=>{let mut r=vec![row("Full path",self.path.display().to_string()),row("Name",label(&self.path)),row("Extension",self.path.extension().map_or("—".into(),|s|s.to_string_lossy().into_owned())),row("Logical bytes",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|s.bytes.to_string())}else{m.len().to_string()}),row("Attributes",attrs(a)),row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time()))];r.extend(self.details.clone());r},
             2=>self.security.clone(),
             3=>self.sharing.clone(),
             _=>vec![row("Previous versions","Snapshot and File History enumeration is not implemented."),row("Note","This does not mean there are no backups.")],
