@@ -168,15 +168,16 @@ thread_local! {
 /// number: no COM clipboard reads for every animated frame.
 pub fn cut_paths() -> Vec<PathBuf> {
     let seq = clipboard_sequence();
-    CUT_CACHE.with_borrow_mut(|cache| {
-        if let Some((s, paths)) = cache.as_ref().filter(|(s, _)| *s == seq) {
-            let _ = s;
-            return paths.clone();
-        }
-        let paths = clip_get().filter(|(_, cut)| *cut).map_or_else(Vec::new, |(p, _)| p);
-        *cache = Some((seq, paths.clone()));
-        paths
-    })
+    if let Some(paths) = CUT_CACHE.with_borrow(|cache| cache.as_ref().filter(|(s, _)| *s == seq).map(|(_, p)| p.clone())) {
+        return paths;
+    }
+    // Do not hold the cache borrow across OLE calls; they may pump messages.
+    let paths = if unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() } {
+        let Some((paths, cut)) = clip_get() else { return Vec::new(); };
+        if cut { paths } else { Vec::new() }
+    } else { Vec::new() };
+    if clipboard_sequence() == seq { CUT_CACHE.with_borrow_mut(|cache| *cache = Some((seq, paths.clone()))); }
+    paths
 }
 
 /// Clear only the exact clipboard generation whose move completed.

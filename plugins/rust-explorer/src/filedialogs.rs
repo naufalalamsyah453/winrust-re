@@ -174,7 +174,7 @@ impl FileDialog {
         let size = if let Some(s) = &self.scan { crate::size_text(s.bytes) } else if dir { if self.scanning { "Calculating…".into() } else { "Not calculated".into() } } else { crate::size_text(m.len()) };
         let contains = self.scan.as_ref().map_or_else(|| "—".to_string(), |s| format!("{} files, {} folders{}", s.files, s.dirs, if s.skipped > 0 { format!(" ({} skipped)", s.skipped) } else { String::new() }));
         let clock = { use crate::fm::backend::Backend; crate::fm::backend::Real.clock() };
-        let attrs = format!("{}{}", if m.permissions().readonly() { "Read-only" } else { "Writable" }, if m.file_attributes() & 2 != 0 { ", Hidden" } else { "" });
+        let attrs = format!("{}{}", if m.permissions().readonly() { "Read-only attribute" } else { "No read-only attribute" }, if m.file_attributes() & 2 != 0 { ", Hidden" } else { "" });
         let rows = [("Type", typ), ("Location", loc), ("Size", size), ("Contains", contains), ("Created", crate::fm::text::date(m.creation_time(), clock)), ("Modified", crate::fm::text::date(m.last_write_time(), clock)), ("Attributes", attrs)];
         c.fill(Rect::new(16.0, 108.0, w - 32.0, 218.0), 12.0, look::CARD);
         for (i, (key, val)) in rows.iter().enumerate() {
