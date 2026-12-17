@@ -1067,10 +1067,11 @@ impl SettingsPanel {
         vec![layout, widgets, windows, keys, system, help, buttons]
     }
 
-    /// What the search finds for `q` (lower case): the rows of every page whose label, second line, shortcut, options, group
+    /// What the search finds for `q` (case-insensitive): the rows of every page whose label, second line, shortcut, options, group
     /// or page name has it, under their page's name, then the pages that have no rows of switches.
     fn found(&self, q: &str) -> Vec<Grp> {
-        let has = |parts: &[&str]| parts.join(" ").to_lowercase().contains(q);
+        let q = q.to_lowercase();
+        let has = |parts: &[&str]| parts.join(" ").to_lowercase().contains(q.as_str());
         let mut out: Vec<Grp> = Vec::new();
         for c in self.cats() {
             let mut rows = Vec::new();
