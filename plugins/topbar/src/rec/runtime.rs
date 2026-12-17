@@ -188,15 +188,21 @@ unsafe fn run_inner(options: &RecOptions, size: (u32, u32), stop: &AtomicBool, l
 struct Clock<'a> { fps: i64, start: Instant, stop: &'a AtomicBool }
 unsafe fn pump(clock: &Clock, pixels: &mut [u8], grab: &mut dyn FnMut(&mut [u8]) -> Result<bool, String>, writer: &Writer, audio: &mut Audio, stats: &mut RecStats) -> (i64, Result<(), String>) {
     let Clock { fps, start, stop } = *clock;
+    pump_timed(fps, stop, || start.elapsed(), thread::sleep, pixels, grab, writer, audio, stats)
+}
+
+/// The same pump with an injectable monotonic clock and sleep, so encoder and CI scheduling
+/// latency do not alter the simulated timeline in the regression test.
+unsafe fn pump_timed(fps: i64, stop: &AtomicBool, elapsed: impl Fn() -> Duration, pause: impl Fn(Duration), pixels: &mut [u8], grab: &mut dyn FnMut(&mut [u8]) -> Result<bool, String>, writer: &Writer, audio: &mut Audio, stats: &mut RecStats) -> (i64, Result<(), String>) {
     let tick = |k: i64| k * HNS / fps; // the time of picture k
     let mut next: i64 = 0; // the tick the next picture is for
     let result = (|| -> Result<(), String> {
         loop {
             if stop.load(Ordering::Acquire) && stats.frames > 0 { return Ok(()); }
-            let now = (start.elapsed().as_nanos() * fps as u128 / 1_000_000_000) as i64;
+            let now = (elapsed().as_nanos() * fps as u128 / 1_000_000_000) as i64;
             if now < next {
                 let due = Duration::from_nanos((next as u128 * 1_000_000_000 / fps as u128) as u64);
-                thread::sleep(due.saturating_sub(start.elapsed()).min(Duration::from_millis(5)));
+                pause(due.saturating_sub(elapsed()).min(Duration::from_millis(5)));
                 continue;
             }
             // `now - next` ticks passed while the previous picture was being made: that picture is shown for them too
@@ -268,30 +274,33 @@ mod tests {
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
             let path = std::env::temp_dir().join(format!("winrust-rec-clock-{}.mp4", std::process::id()));
             let mut writer = Writer::new(&path, 320, 180, 30, false, 0, None).unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stopper = stop.clone();
-            let ender = thread::spawn(move || { thread::sleep(Duration::from_millis(1200)); stopper.store(true, Ordering::Release); });
+            let stop = AtomicBool::new(false);
+            let time = std::cell::Cell::new(Duration::ZERO);
+            let advance = |d: Duration| time.set(time.get() + d);
             let mut calls = 0u32;
             let mut grab = |p: &mut [u8]| -> Result<bool, String> {
                 calls += 1;
-                if calls == 10 { thread::sleep(Duration::from_millis(150)); } // a slow pass: 4 ticks pass meanwhile
+                if calls == 10 { advance(Duration::from_millis(150)); } // exactly three extra ticks beyond the next scheduled one
+                if calls == 32 { stop.store(true, Ordering::Release); }
+                // Unchanged captures keep the previous image, like the real capture source.
+                if calls.is_multiple_of(3) { return Ok(false); }
                 for (i, b) in p.iter_mut().enumerate() { *b = (i as u32 + calls * 7) as u8; }
-                Ok(!calls.is_multiple_of(3))
+                Ok(true)
             };
             let mut audio = Audio { mic: None, system: None, aligner: Aligner::default(), sys_aligner: Aligner::default(), origin: 0, failed: false, mix: false };
             let mut stats = RecStats::default();
             let mut pixels = vec![0u8; 320 * 180 * 4];
-            let (next, result) = pump(&Clock { fps: 30, start: Instant::now(), stop: &stop }, &mut pixels, &mut grab, &writer, &mut audio, &mut stats);
-            ender.join().unwrap();
+            let (next, result) = pump_timed(30, &stop, || time.get(), |d| advance(d.max(Duration::from_nanos(1))), &mut pixels, &mut grab, &writer, &mut audio, &mut stats);
             result.unwrap();
             writer.finish().unwrap();
             drop(writer);
             let hns = super::super::writer::media_duration(&path);
             let _ = std::fs::remove_file(&path);
             assert_eq!(stats.frames + stats.dropped, next as u64, "{stats:?}");
-            assert!((34..=38).contains(&next), "ticks {next}");
-            assert!(stats.dropped >= 3 && stats.dropped <= 6, "{stats:?}");
-            assert!(stats.repeated >= 8, "{stats:?}");
+            assert_eq!(next, 35, "ticks {next}");
+            assert_eq!(stats.frames, 32, "{stats:?}");
+            assert_eq!(stats.dropped, 3, "{stats:?}");
+            assert_eq!(stats.repeated, 10, "{stats:?}");
             let expected = next as u64 * 10_000_000 / 30;
             assert!(hns * 10 >= expected * 9 && hns * 10 <= expected * 11, "file {hns}, expected {expected}");
             MFShutdown().unwrap();
