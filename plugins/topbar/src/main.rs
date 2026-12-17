@@ -894,6 +894,20 @@ fn quit(code: u32) -> ! {
     std::process::exit(code as i32)
 }
 
+// Windows 10 can leave a restored foreground window visually absent while the
+// bar uses DirectComposition. A device A/B test on build 19045 reproduced
+// 3/3 failed restores with DComp and 4/4 visible restores with layered Topbar,
+// with identical app processes and both app renderer types represented.
+// Keep this policy local to the live bar, not the shared app renderer.
+// WINRUST_ULW=0 explicitly opts into DComp; any other set value forces ULW,
+// matching gfx::compose_windows(). Unknown builds choose the safer fallback.
+fn live_bar_uses_dcomp(build: Option<u32>, ulw: Option<&std::ffi::OsStr>) -> bool {
+    match ulw {
+        Some(value) => value == "0",
+        None => build.is_some_and(|b| b >= 22000),
+    }
+}
+
 fn run() {
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
@@ -1019,9 +1033,17 @@ fn run() {
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
-        // The windows are drawn by DirectComposition (no redirection bitmap, cut to what catches the mouse); without it (WINRUST_ULW=1,
-        // a machine that has none) they are layered windows painted with UpdateLayeredWindow, as before.
-        ui::gfx::compose_windows();
+        // Choose the live bar backend before creating any of its windows.
+        // CurrentBuildNumber is the actual OS build (Windows 11 starts at 22000).
+        // This is a read-only query; never set a process/user/system environment variable.
+        let build = i18n::reg::get_text(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let ulw = std::env::var_os("WINRUST_ULW");
+        if live_bar_uses_dcomp(build, ulw.as_deref()) {
+            ui::gfx::compose_windows();
+        } else {
+            ui::gfx::compose_off();
+        }
         // The main bar's window (the primary monitor) with its shadow window; the bars of the other monitors come with `bars::sync`
         let Some(main_bar) = bars::create_main() else { return };
         let hwnd = main_bar.hwnd;
@@ -1106,6 +1128,22 @@ fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_bar_uses_layered_on_windows_10_and_keeps_windows_11_default() {
+        use super::live_bar_uses_dcomp as d;
+        use std::ffi::OsStr;
+        assert!(!d(Some(19045), None));
+        assert!(!d(Some(19044), None));
+        assert!(!d(Some(17763), None));
+        assert!(!d(None, None));
+        assert!(d(Some(22000), None));
+        assert!(d(Some(26100), None));
+        assert!(d(Some(19045), Some(OsStr::new("0"))));
+        assert!(!d(Some(26100), Some(OsStr::new("1"))));
+        assert!(!d(Some(26100), Some(OsStr::new(""))));
+        assert!(!d(Some(19045), Some(OsStr::new("unexpected"))));
+    }
+
     #[test]
     fn the_delayed_restore_acts_only_on_the_same_window_still_minimized_after_two_seconds() {
         use super::{Look, RESTORE_WAIT_MS as T, restore_look as look};
