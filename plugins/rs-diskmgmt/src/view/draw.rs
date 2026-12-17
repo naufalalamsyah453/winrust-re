@@ -117,35 +117,7 @@ fn caption(v: &mut View, c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) {
     c.icon(APP, (tile.cx(), tile.cy()), 12.0, 2.6, Rgba::hex(0x0b2440), 0.0);
     c.text(texts::app(), Rect::new(40.0, r.y, 400.0, r.h), STRONG, T1, Align::Start);
     // the window's buttons: 28, 8 apart, 8 from the edge
-    let first = if !winrust_common::style::ROUND_CAPTION.get() {
-        winrust_ui::widgets::caption::win11_buttons(c, f, r, &winrust_ui::widgets::caption::THREE_BUTTONS)
-    } else {
-    let mut x = r.w - 8.0 - 3.0 * 28.0 - 2.0 * 8.0;
-    let first = x;
-    let max_d = if f.maximized() { "M8 8h8v8H8z" } else { "M6 6h12v12H6z" };
-    for (id, d) in [(WIN_MIN, "M6 12h12"), (WIN_MAX, max_d), (WIN_CLOSE, "M6 6l12 12M18 6L6 18")] {
-        let b = Rect::new(x, r.cy() - 14.0, 28.0, 28.0);
-        let hot = f.item(id, b);
-        f.hand();
-        f.tip(match id {
-            WIN_MIN => texts::minimize(),
-            WIN_MAX => texts::maximize(f.maximized()),
-            _ => texts::close(),
-        });
-        c.transformed(b.cx(), b.cy(), 1.0 - 0.08 * hot.press, 0.0, 0.0, |c| {
-            if id == WIN_CLOSE && hot.hover > 0.0 {
-                c.fill(b, 14.0, ink(0.07).mix(winrust_ui::widgets::look::DANGER, hot.hover));
-                c.icon(d, (b.cx(), b.cy()), 12.0, 2.2, T2.mix(Rgba::pure_white(1.0), hot.hover), 0.0);
-            } else {
-                c.fill(b, 14.0, ink(0.07 + 0.07 * hot.hover));
-                c.icon(d, (b.cx(), b.cy()), 12.0, 2.2, T2.mix(T1, hot.hover), 0.0);
-            }
-        });
-        focus(c, b, 14.0, hot.focus);
-        x += 36.0;
-    }
-        first
-    };
+    let first = winrust_ui::widgets::caption::window_buttons(c, f, r);
     // refresh (`.ib` of 28), turning while the disks are read
     let rb = Rect::new(first - 8.0 - 28.0, r.cy() - 14.0, 28.0, 28.0);
     let hot = f.focusable(ID_REFRESH, rb);

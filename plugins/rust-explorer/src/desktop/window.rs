@@ -644,7 +644,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                                 if i >= 0 { put(list, LVM_EDITLABELW, i as usize, 0); }
                             }
                             0x43 | 0x58 if ctrl && !without_bin(&paths).is_empty() => {
-                                match real_paths(&without_bin(&paths)) { Ok(p) => { let _ = sh::clip_set(h, &p, vk == 0x58); } Err(e) => warn(h, &e) }
+                                match real_paths(&without_bin(&paths)) { Ok(p) => { if let Err(e) = sh::clip_set(h, &p, vk == 0x58) { warn(h, &format!("Clipboard: {e}")); } } Err(e) => warn(h, &e) }
                                 return 0;
                             }
                             0x41 if ctrl => { // Ctrl+A: select all (state mask LVIS_SELECTED, item -1 = every row)

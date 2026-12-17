@@ -9,7 +9,7 @@ impl App for Settings {
     }
 
     fn min_size(&self) -> (f32, f32) {
-        (720.0, 460.0) // the sidebar has its own scrollbar on short windows
+        (640.0, 460.0) // the sidebar has its own scrollbar on short windows
     }
 
     fn caption_height(&self) -> f32 {

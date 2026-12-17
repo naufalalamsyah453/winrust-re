@@ -82,40 +82,7 @@ fn caption(v: &mut Viewer, c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) {
     c.icon(APP_GLYPH, (tile.cx(), tile.cy()), 12.0, 2.6, Rgba::new(0x15 as f32 / 255.0, 0x0f as f32 / 255.0, 0x3d as f32 / 255.0, 1.0), 0.0);
     c.text(&v.title_text(), Rect::new(40.0, r.y, 400.0, r.h), Font::new(13.0, 500), T1, Align::Start);
     // the window's buttons: 28, 8 apart, 8 from the edge
-    let first = if !winrust_common::style::ROUND_CAPTION.get() {
-        winrust_ui::widgets::caption::win11_buttons(c, f, r, &winrust_ui::widgets::caption::THREE_BUTTONS)
-    } else {
-    let mut x = r.w - 8.0 - 3.0 * 28.0 - 2.0 * 8.0;
-    let max_d = if f.maximized() { "M8 8h8v8H8z" } else { "M6 6h12v12H6z" };
-    let btns = [(WIN_MIN, "M6 12h12"), (WIN_MAX, max_d), (WIN_CLOSE, "M6 6l12 12M18 6L6 18")];
-    let first = x;
-    for (id, d) in btns {
-        let b = Rect::new(x, r.cy() - 14.0, 28.0, 28.0);
-        let hot = f.item(id, b);
-        f.hand();
-        f.tip(match id {
-            WIN_MIN => t!("Свернуть", "Minimize", ja: "最小化", pt: "Minimizar", zh: "最小化"),
-            WIN_MAX if f.maximized() => t!("Восстановить", "Restore", ja: "元に戻す", pt: "Restaurar", zh: "还原"),
-            WIN_MAX => t!("Развернуть", "Maximize", ja: "最大化", pt: "Maximizar", zh: "最大化"),
-            _ => t!("Закрыть", "Close", ja: "閉じる", pt: "Fechar", zh: "关闭"),
-        });
-        let k = 1.0 - 0.08 * hot.press;
-        c.transformed(b.cx(), b.cy(), k, 0.0, 0.0, |c| {
-            if id == WIN_CLOSE && hot.hover > 0.0 {
-                c.fill(b, 14.0, ink(0.07).mix(wl::DANGER, hot.hover));
-                c.icon(d, (b.cx(), b.cy()), 12.0, 2.2, T2.mix(Rgba::pure_white(1.0), hot.hover), 0.0);
-            } else {
-                c.fill(b, 14.0, ink(0.07 + 0.07 * hot.hover));
-                c.icon(d, (b.cx(), b.cy()), 12.0, 2.2, T2.mix(T1, hot.hover), 0.0);
-            }
-        });
-        if hot.focus {
-            c.ring(b.inset(-3.0), 17.0, 2.0, wl::focus_ring());
-        }
-        x += 36.0;
-    }
-        first
-    };
+    let first = winrust_ui::widgets::caption::window_buttons(c, f, r);
     if !v.admin {
         let font = SMALL;
         let label = admin_label();

@@ -37,7 +37,7 @@ pub(crate) use parts::battery_words;
 pub(crate) use wu::{ID_WU, ID_WUCHIP};
 
 const SIDE_W: f32 = 236.0;
-fn side_width(w: f32) -> f32 { if w < 900.0 { 176.0 } else { SIDE_W } }
+fn side_width(w: f32) -> f32 { if w < 720.0 { 152.0 } else if w < 900.0 { 176.0 } else { SIDE_W } }
 fn page_pad(w: f32) -> f32 { if w < 900.0 { 16.0 } else { 32.0 } }
 const HEAD_H: f32 = 56.0;
 const VIEW_W: f32 = 640.0;
