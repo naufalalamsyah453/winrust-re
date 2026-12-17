@@ -394,7 +394,22 @@ unsafe fn run_selected(h: HWND, admin: bool) {
     let (file, args) = run::split_cmd(&run::expand(&line), |p| std::path::Path::new(p).exists());
     AllowSetForegroundWindow(ASFW_ANY); // what starts may come to the front (#272)
     hide(h);
-    let (launch_file, launch_args) = winrust_common::launch::control_panel_command(&file, &args).unwrap_or_else(|| (file.clone(), args.clone()));
+    // System Properties is a real WinRust window, not control.exe or sysdm.cpl.
+    // Direct CreateProcess for the normal Run action also works without Explorer.
+    if let Some((exe, tab)) = winrust_common::launch::system_properties_command(&file, &args) {
+        if !admin {
+            match winrust_common::proc::spawn_as_user(&exe, &["--system-properties".into(), tab.into()]) {
+                Ok(_) => run::remember(&line),
+                Err(e) => note(&format!("Could not start WinRust System Properties: {e}"), MB_ICONERROR),
+            }
+            return;
+        }
+    }
+    let (launch_file, launch_args) = if let Some((exe, tab)) = winrust_common::launch::system_properties_command(&file, &args) {
+        (exe.to_string_lossy().into_owned(), format!("--system-properties {tab}"))
+    } else {
+        winrust_common::launch::control_panel_command(&file, &args).unwrap_or_else(|| (file.clone(), args.clone()))
+    };
     let (verb, file_w, args_w, dir_w) = (wide(if admin { "runas" } else { "open" }), wide(&launch_file), wide(&launch_args), wide(&std::env::var("USERPROFILE").unwrap_or_default()));
     let mut ei: SHELLEXECUTEINFOW = zeroed();
     ei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;

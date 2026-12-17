@@ -53,6 +53,7 @@ mod power;
 mod search;
 mod sys;
 mod sysx;
+mod system_properties;
 mod wall;
 mod wifi;
 mod wu;
@@ -948,6 +949,9 @@ pub fn finish_confirm(keep: bool) {
 fn main() {
     winrust_common::crash::install("rust-settings"); // a panic leaves its message in %LOCALAPPDATA%\WinRust\crash.log before the abort
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--system-properties") {
+        return system_properties::run(args.get(1).map_or("computer",String::as_str));
+    }
     if args.first().map(String::as_str) == Some("--assoc-policy") {
         std::process::exit(if os::association_policy_cli(&args[1..]) { 0 } else { 1 });
     }

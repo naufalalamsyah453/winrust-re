@@ -32,7 +32,7 @@ pub fn is_program(target: &str) -> bool {
     if t.is_empty() || is_uri(t) {
         return false;
     }
-    PROGRAM_EXTS.contains(&ext_of(t).as_str())
+    system_properties_tab(t, "").is_some() || PROGRAM_EXTS.contains(&ext_of(t).as_str())
 }
 
 /// A protocol URI or a shell address: the shell's, even when its host name ends in `.com` like an exe would.
@@ -51,6 +51,35 @@ fn is_uri(t: &str) -> bool {
 /// Starts a program with the desktop user's normal token, without a UAC prompt: true when something was started.
 /// `runas` starts executables only (it cannot pass them arguments), so the console and control-panel files go through the
 /// shell's own association, which is also where their elevation comes from.
+/// WinRust owns System Properties. Match the canonical bare command and system
+/// applet/shortcut names, not an arbitrary executable with that basename.
+pub fn system_properties_tab(file: &str, args: &str) -> Option<&'static str> {
+    let file = file.trim().trim_matches('"');
+    let (name, inline) = file.split_once(',').unwrap_or((file, ""));
+    let path = std::path::Path::new(name);
+    if path.components().count() != 1 {
+        let root = std::path::PathBuf::from(std::env::var_os("SystemRoot")?);
+        let parent = path.parent()?;
+        if ![root.join("System32"), root.join("SysWOW64")].iter().any(|p| p.as_os_str().eq_ignore_ascii_case(parent.as_os_str())) { return None; }
+    }
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    match name.as_str() {
+        "sysdm.cpl" => Some(match format!("{inline} {args}").split(|c: char| c==','||c.is_whitespace()).filter(|v|!v.is_empty()).last() {
+            Some("2") => "hardware", Some("3") => "advanced", Some("4") => "protection", Some("5") => "remote", _ => "computer",
+        }),
+        "systempropertiescomputername.exe" | "systempropertiescomputername" => Some("computer"),
+        "systempropertieshardware.exe" | "systempropertieshardware" => Some("hardware"),
+        "systempropertiesadvanced.exe" | "systempropertiesadvanced" | "systempropertiesperformance.exe" | "systempropertiesperformance" => Some("advanced"),
+        "systempropertiesprotection.exe" | "systempropertiesprotection" => Some("protection"),
+        "systempropertiesremote.exe" | "systempropertiesremote" => Some("remote"),
+        _ => None,
+    }
+}
+pub fn system_properties_command(file: &str, args: &str) -> Option<(std::path::PathBuf, &'static str)> {
+    let tab = system_properties_tab(file,args)?;
+    let exe = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"rust-settings\rust-settings.exe");
+    exe.is_file().then_some((exe,tab))
+}
 pub fn control_panel_command(file: &str, args: &str) -> Option<(String, String)> {
     use std::path::{Path, PathBuf};
     if !Path::new(file).extension()?.eq_ignore_ascii_case("cpl") || file.contains(['"', '\0']) { return None; }
@@ -71,6 +100,9 @@ pub fn program(target: &str) -> bool {
     let target = target.trim().trim_matches('"');
     if target.is_empty() {
         return false;
+    }
+    if let Some((exe,tab)) = system_properties_command(target, "") {
+        return crate::proc::spawn_as_user(&exe, &["--system-properties".into(), tab.into()]).is_ok();
     }
     if let Some((control, args)) = control_panel_command(target, "") {
         return if elevated() { as_session_user(&format!("\"{control}\" {args}")).is_some() }
@@ -212,5 +244,18 @@ mod tests {
         for p in ["shell:MyComputerFolder", "ms-settings:", "https://example.com", r"C:\Users", "app.lnk", "regedit"] {
             assert!(!is_program(p), "{p} is not a program");
         }
+    }
+}
+
+#[cfg(test)]
+mod system_properties_tests {
+    use super::*;
+    #[test] fn aliases_resolve_without_windows_cpl() {
+        assert_eq!(system_properties_tab("sysdm.cpl",""),Some("computer"));
+        assert_eq!(system_properties_tab("SYSDM.CPL,,3",""),Some("advanced"));
+        assert_eq!(system_properties_tab("sysdm.cpl",",,4"),Some("protection"));
+        assert_eq!(system_properties_tab("SystemPropertiesRemote.exe",""),Some("remote"));
+        assert_eq!(system_properties_tab(r"D:\untrusted\sysdm.cpl",""),None);
+        assert_eq!(system_properties_tab("appwiz.cpl",""),None);
     }
 }
