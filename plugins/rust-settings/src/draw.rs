@@ -420,8 +420,11 @@ impl Settings {
             c.ring(b.inset(-3.0), 11.0, 2.0, winrust_ui::widgets::look::focus_ring().fade(0.9));
         }
         let title = if self.q.text.trim().is_empty() { crate::page_title(self.page) } else { t!("Поиск", "Search").into() };
-        c.text_fit(&title, Rect::new(side + 62.0, 0.0, (w - side - 62.0 - 120.0).max(0.0), HEAD_H), Font::new(18.0, 600).tracking(-0.01), T1, Align::Start);
+        c.text_fit(&title, Rect::new(side + 62.0, 0.0, (w - side - 62.0 - if winrust_common::style::ROUND_CAPTION.get() { 120.0 } else { 130.0 }).max(0.0), HEAD_H), Font::new(18.0, 600).tracking(-0.01), T1, Align::Start);
         // the window's buttons, as `winBtns` of every mockup
+        if !winrust_common::style::ROUND_CAPTION.get() {
+            winrust_ui::widgets::caption::win11_buttons(c, f, Rect::new(0.0, 0.0, w, HEAD_H), &winrust_ui::widgets::caption::THREE_BUTTONS);
+        } else {
         let x0 = w - 12.0 - 94.0;
         for (i, (id, d)) in [(WIN_MIN, "M6 12h12"), (WIN_MAX, if f.maximized() { "M8.5 8.5h9v9h-9zM6 15V6h9" } else { "M6.5 6.5h11v11h-11z" }), (WIN_CLOSE, "M7 7l10 10M17 7L7 17")].into_iter().enumerate() {
             let r = Rect::new(x0 + i as f32 * 34.0, 15.0, 26.0, 26.0);
@@ -438,6 +441,7 @@ impl Settings {
                 };
                 c.icon(d, (r.cx(), r.cy() + dy), 12.0 * k, 2.4, fg, turn);
             });
+        }
         }
     }
 

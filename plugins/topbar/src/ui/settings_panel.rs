@@ -129,6 +129,7 @@ const AUTOHIDE: i32 = 690; // + the place in `style::AutoHide::ALL`
 const ISLAND: i32 = 693; // the Dynamic Island
 const ISLAND_FOLD: i32 = 694; // its "fold to a thin line"
 const START_HOME: i32 = 960;
+const CAPTION_STYLE: i32 = 1030;
 const SETTINGS_SCROLL: i32 = 980;
 const SHOT_COPY: i32 = 990;
 const REC_RES: i32 = 1000;
@@ -946,6 +947,10 @@ impl SettingsPanel {
                     ],
                 },
                 Grp {
+                    title: "Window controls",
+                    rows: vec![R::Seg { base: CAPTION_STYLE, label: "Window button style", opts: vec!["Windows 11", "Round"], cur: usize::from(style::ROUND_CAPTION.get()) }],
+                },
+                Grp {
                     title: t!("Анимации", "Animations", ja: "アニメーション", pt: "Animações", zh: "动画"),
                     rows: vec![R::Seg {
                         base: ANIM,
@@ -1566,6 +1571,7 @@ impl Content for SettingsPanel {
             REC_INTERNAL => {
                 let mut o = crate::snip::load_opts(); o.internal = !o.internal; crate::snip::save_opts(&o);
             }
+            i if (CAPTION_STYLE..CAPTION_STYLE + 2).contains(&i) => { style::ROUND_CAPTION.set(i == CAPTION_STYLE + 1); }
             i if (START_HOME..START_HOME + 2).contains(&i) => { super::start_panel::set_start_home_all(i == START_HOME + 1); }
             i if (START_LAYOUT..START_LAYOUT + 2).contains(&i) => {
                 super::start_panel::set_compact_start(i == START_LAYOUT + 1);

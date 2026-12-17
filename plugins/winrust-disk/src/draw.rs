@@ -121,6 +121,9 @@ impl Disk {
         c.fill(Rect::new(sep1, 16.0, 1.0, 24.0), 0.0, Rgba::white(0.08));
 
         // the window's buttons (26, 8 apart, 12 from the edge), a hairline, Rescan
+        let btns_x = if !winrust_common::style::ROUND_CAPTION.get() {
+            winrust_ui::widgets::caption::win11_buttons(c, f, Rect::new(0.0, 0.0, w, BAR_H), &winrust_ui::widgets::caption::THREE_BUTTONS)
+        } else {
         let btns_x = w - 12.0 - 94.0;
         for (i, (id, d)) in [(WIN_MIN, look::ICON_MIN), (WIN_MAX, if f.maximized() { look::ICON_RESTORE } else { look::ICON_MAX }), (WIN_CLOSE, look::ICON_CLOSE)].into_iter().enumerate() {
             let b = Rect::new(btns_x + i as f32 * 34.0, BAR_H / 2.0 - 13.0, 26.0, 26.0);
@@ -143,6 +146,8 @@ impl Disk {
             });
             ring_focus(c, b, 13.0, hot.focus);
         }
+            btns_x
+        };
         let sep2 = btns_x - 12.0 - 4.0 - 1.0;
         c.fill(Rect::new(sep2, 18.0, 1.0, 20.0), 0.0, Rgba::white(0.08));
         let rf = font(13.0, 500);

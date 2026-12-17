@@ -117,6 +117,9 @@ fn caption(v: &mut View, c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) {
     c.icon(APP, (tile.cx(), tile.cy()), 12.0, 2.6, Rgba::hex(0x0b2440), 0.0);
     c.text(texts::app(), Rect::new(40.0, r.y, 400.0, r.h), STRONG, T1, Align::Start);
     // the window's buttons: 28, 8 apart, 8 from the edge
+    let first = if !winrust_common::style::ROUND_CAPTION.get() {
+        winrust_ui::widgets::caption::win11_buttons(c, f, r, &winrust_ui::widgets::caption::THREE_BUTTONS)
+    } else {
     let mut x = r.w - 8.0 - 3.0 * 28.0 - 2.0 * 8.0;
     let first = x;
     let max_d = if f.maximized() { "M8 8h8v8H8z" } else { "M6 6h12v12H6z" };
@@ -141,6 +144,8 @@ fn caption(v: &mut View, c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) {
         focus(c, b, 14.0, hot.focus);
         x += 36.0;
     }
+        first
+    };
     // refresh (`.ib` of 28), turning while the disks are read
     let rb = Rect::new(first - 8.0 - 28.0, r.cy() - 14.0, 28.0, 28.0);
     let hot = f.focusable(ID_REFRESH, rb);

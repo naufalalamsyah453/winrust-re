@@ -38,7 +38,8 @@ impl TrayPanel {
     /// The box for the icons there are: rows of four, one row (for the line that says so) when there is none.
     fn measure(&self) -> (f32, f32) {
         let r = self.cells.len().div_ceil(COLS).max(1) as f32;
-        (2.0 * PAD + COLS as f32 * CELL + (COLS as f32 - 1.0) * GAP, 2.0 * PAD + r * CELL + (r - 1.0) * GAP)
+        let cols = if self.cells.is_empty() { COLS } else { self.cells.len().min(COLS) } as f32;
+        (2.0 * PAD + cols * CELL + (cols - 1.0) * GAP, 2.0 * PAD + r * CELL + (r - 1.0) * GAP)
     }
 
     fn cell_rect(i: usize) -> Rect {
@@ -164,8 +165,13 @@ mod tests {
         ICONS.set(4); // one was moved to the bar
         assert_eq!(p.resized(&mut g, 16), Some((188.0,56.0)), "the row it left empty goes");
         assert_eq!((p.hit(190.0 - 20.0, 28.0), p.hit(28.0, 72.0)), (Some(3), None));
+        for (n, width) in [(3, 144.0), (2, 100.0), (1, 56.0)] {
+            ICONS.set(n);
+            assert_eq!(p.resized(&mut g, 24), Some((width, 56.0)));
+            assert_eq!(p.hit(width - PAD - 1.0, 28.0), Some(n as i32 - 1));
+        }
         ICONS.set(0);
-        assert_eq!(p.resized(&mut g, 32), None, "the last one left: one row still, for the line that says so");
+        assert_eq!(p.resized(&mut g, 32), Some((188.0, 56.0)), "room for the empty message");
         assert_eq!(p.hit(28.0, 28.0), None);
         ICONS.set(9); // and back from the bar, with others
         assert_eq!(p.resized(&mut g, 48), Some((188.0,144.0)));

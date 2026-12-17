@@ -12,9 +12,19 @@ version="v$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml 
 test -s dist/plugin-launcher.exe
 # Refuse to publish a stale build if another main commit superseded it.
 test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
-# Numeric tags are immutable. Never overwrite a signed version with different bytes.
+# Numeric releases remain immutable except for this explicitly requested, one-time v0.8.12 replacement.
+# Only replace the exact prior release from its direct successor; future same-version pushes are refused.
+replace=0
 if gh release view "$version" >/dev/null 2>&1; then
-  test "$(gh api "repos/$GH_REPO/git/ref/tags/$version" --jq .object.sha)" = "$GITHUB_SHA" || { echo "Version already released; bump Cargo.toml and Cargo.lock."; exit 1; }
+  previous="$(gh api "repos/$GH_REPO/git/ref/tags/$version" --jq .object.sha)"
+  if [[ "$previous" != "$GITHUB_SHA" ]]; then
+    if [[ "$version" == v0.8.12 && "$previous" == fc0575ebc651e7c2bb39e4f0e70ef108e8f491a6 ]] &&
+       [[ "$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.parents[0].sha')" == "$previous" ]]; then
+      replace=1
+    else
+      echo "Version already released; bump Cargo.toml and Cargo.lock."; exit 1
+    fi
+  fi
 fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -40,6 +50,12 @@ rm -f "$tmp/key.der"
 # Publish the numeric release first: the signed manifest points at this immutable asset.
 if ! gh release view "$version" >/dev/null 2>&1; then
   gh release create "$version" "$tmp/WinRust.exe" "$tmp/manifest.txt" "$tmp/manifest.sig" --target "$GITHUB_SHA" --title "WinRust $version" --latest=false --notes "Tested fork build $version. Signed Ed25519 update manifest and SHA-256 verification."
+elif [[ "$replace" == 1 ]]; then
+  # Update the numeric target before the latest alias. Readers verify hashes/signatures and
+  # fail closed if they fetch mixed assets during this short, non-atomic replacement.
+  gh release upload "$version" "$tmp/WinRust.exe" "$tmp/manifest.txt" "$tmp/manifest.sig" --clobber
+  gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$version" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+  gh release edit "$version" --title "WinRust $version" --latest=false --notes "Tested replacement build $version ($GITHUB_SHA). Signed Ed25519 update manifest and SHA-256 verification."
 else
   mkdir "$tmp/existing"
   gh release download "$version" -p WinRust.exe -p manifest.txt -p manifest.sig -D "$tmp/existing"

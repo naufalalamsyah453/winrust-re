@@ -82,6 +82,9 @@ fn caption(v: &mut Viewer, c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) {
     c.icon(APP_GLYPH, (tile.cx(), tile.cy()), 12.0, 2.6, Rgba::new(0x15 as f32 / 255.0, 0x0f as f32 / 255.0, 0x3d as f32 / 255.0, 1.0), 0.0);
     c.text(&v.title_text(), Rect::new(40.0, r.y, 400.0, r.h), Font::new(13.0, 500), T1, Align::Start);
     // the window's buttons: 28, 8 apart, 8 from the edge
+    let first = if !winrust_common::style::ROUND_CAPTION.get() {
+        winrust_ui::widgets::caption::win11_buttons(c, f, r, &winrust_ui::widgets::caption::THREE_BUTTONS)
+    } else {
     let mut x = r.w - 8.0 - 3.0 * 28.0 - 2.0 * 8.0;
     let max_d = if f.maximized() { "M8 8h8v8H8z" } else { "M6 6h12v12H6z" };
     let btns = [(WIN_MIN, "M6 12h12"), (WIN_MAX, max_d), (WIN_CLOSE, "M6 6l12 12M18 6L6 18")];
@@ -111,6 +114,8 @@ fn caption(v: &mut Viewer, c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) {
         }
         x += 36.0;
     }
+        first
+    };
     if !v.admin {
         let font = SMALL;
         let label = admin_label();

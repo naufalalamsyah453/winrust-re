@@ -28,6 +28,43 @@ const MAX_D: &str = "M6.5 6.5h11v11h-11z";
 const RESTORE_D: &str = "M8.5 8.5h9v9h-9zM6 15V6h9";
 const CLOSE_D: &str = "M7 7l10 10M17 7L7 17";
 
+/// Windows 11-style controls: contiguous rectangular hit targets, transparent until hovered.
+/// Compact 40-DIP cells preserve space in narrow WinRust title bars.
+const WIN11_WIDTH: f32 = 40.0;
+const WIN11_HEIGHT: f32 = 32.0;
+pub const THREE_BUTTONS: [crate::frame::Id; 3] = [WIN_MIN, WIN_MAX, WIN_CLOSE];
+
+fn win11_rect(r: Rect, n: usize, i: usize) -> Rect {
+    Rect::new(r.x + r.w - (n - i) as f32 * WIN11_WIDTH, r.y, WIN11_WIDTH, r.h.min(WIN11_HEIGHT))
+}
+
+/// Draw the selected window controls using the host's normal non-client maximize hit testing.
+/// Returns the left edge so the caller can reserve space for its own toolbar.
+pub fn win11_buttons(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, ids: &[crate::frame::Id]) -> f32 {
+    for (i, &id) in ids.iter().enumerate() {
+        let b = win11_rect(r, ids.len(), i);
+        let (d, tip) = match id {
+            WIN_MIN => (MIN_D, "Minimize"),
+            WIN_MAX if f.maximized() => (RESTORE_D, "Restore"),
+            WIN_MAX => (MAX_D, "Maximize"),
+            _ => (CLOSE_D, "Close"),
+        };
+        let hot = f.item(id, b);
+        f.tip(tip);
+        let amount = (hot.hover + 0.25 * hot.press).min(1.0);
+        let (bg, ink) = if id == WIN_CLOSE {
+            (Rgba::css(196, 43, 28, amount), look::T1.mix(Rgba::pure_white(1.0), hot.hover))
+        } else {
+            (look::T1.alpha(0.08 * amount), look::T1)
+        };
+        c.fill(b, 0.0, bg);
+        c.icon(d, (b.cx(), b.cy()), 20.0, 1.2, ink, 0.0);
+        if hot.focus { c.ring(b.inset(2.0), 0.0, 1.5, look::focus_ring()); }
+    }
+    r.x + r.w - ids.len() as f32 * WIN11_WIDTH
+}
+
+
 /// Draws the caption into `r` (draw it after the body: its hairline lies on the body's first row) and returns the place for the
 /// app's tools, `tools_w` wide, right-aligned before the separator.
 pub fn caption(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, cap: &Caption<'_>) -> Rect {
@@ -35,7 +72,8 @@ pub fn caption(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, cap: &Caption<'_>
     c.fill(Rect::new(r.x, r.y + r.h, r.w, 1.0), 0.0, Rgba::white(0.06));
 
     // right to left: buttons (26, gap 8, 10 from the edge), the separator (1, margin 6, gap 10), the tools
-    let btns_x = r.x + r.w - 10.0 - 94.0;
+    let round = winrust_common::style::ROUND_CAPTION.get();
+    let btns_x = r.x + r.w - if round { 104.0 } else { THREE_BUTTONS.len() as f32 * WIN11_WIDTH };
     let sep_x = btns_x - 10.0 - 6.0 - 1.0;
     c.fill(Rect::new(sep_x, r.cy() - 10.0, 1.0, 20.0), 0.0, Rgba::white(0.08));
     let tools = Rect::new(sep_x - 6.0 - 10.0 - cap.tools_w, r.y, cap.tools_w, r.h);
@@ -54,6 +92,10 @@ pub fn caption(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, cap: &Caption<'_>
         c.text_fit(cap.sub, Rect::new(sx, r.y + 1.0, (x + room - sx).max(0.0), r.h), Font::new(12.0, 400).tabular(), look::T3, Align::Start);
     }
 
+    if !round {
+        win11_buttons(c, f, r, &THREE_BUTTONS);
+        return tools;
+    }
     let max_d = if cap.max { RESTORE_D } else { MAX_D };
     for (i, (id, d)) in [(WIN_MIN, MIN_D), (WIN_MAX, max_d), (WIN_CLOSE, CLOSE_D)].into_iter().enumerate() {
         let b = Rect::new(btns_x + i as f32 * 34.0, r.cy() - 13.0, 26.0, 26.0);
@@ -86,6 +128,7 @@ pub fn caption(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, cap: &Caption<'_>
 /// Only the three round window buttons (`winBtns`), for an app whose caption is its own (tabs in the bar): `r` is the caption strip, the
 /// buttons stand at its right end, 10 from the edge. Returns the x of the left edge of the first one.
 pub fn window_buttons(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) -> f32 {
+    if !winrust_common::style::ROUND_CAPTION.get() { return win11_buttons(c, f, r, &THREE_BUTTONS); }
     let btns_x = r.x + r.w - 10.0 - 94.0;
     let max_d = if f.maximized() { RESTORE_D } else { MAX_D };
     for (i, (id, d)) in [(WIN_MIN, MIN_D), (WIN_MAX, max_d), (WIN_CLOSE, CLOSE_D)].into_iter().enumerate() {
@@ -113,4 +156,24 @@ pub fn window_buttons(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) -> f32 {
         }
     }
     btns_x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn win11_caption_cells_are_contiguous_and_flush_right() {
+        for width in [380.0, 720.0, 1440.0] {
+            let r = Rect::new(0.0, 0.0, width, 48.0);
+            for n in [2, 3] {
+                let first = win11_rect(r, n, 0);
+                let last = win11_rect(r, n, n - 1);
+                assert_eq!(first.x, width - n as f32 * WIN11_WIDTH);
+                assert_eq!(last.x + last.w, width);
+                assert_eq!(last.y, 0.0);
+                assert_eq!(last.h, 32.0);
+                for i in 1..n { let a = win11_rect(r, n, i-1); let b = win11_rect(r, n, i); assert_eq!(a.x+a.w, b.x); }
+            }
+        }
+    }
 }

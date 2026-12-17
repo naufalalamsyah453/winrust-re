@@ -136,6 +136,9 @@ impl View {
             c.icon(D_HIST, (r.cx(), r.cy()), 15.0, 2.0, T2.mix(T1, hot.hover.max(on)), 0.0);
             ring(c, r, 14.0, hot);
         }
+        if !winrust_common::style::ROUND_CAPTION.get() {
+            winrust_ui::widgets::caption::win11_buttons(c, f, Rect::new(0.0, 0.0, w, HEAD), &[WIN_MIN, WIN_CLOSE]);
+        } else {
         for (id, x, d, tip) in [(WIN_MIN, w - 72.0, D_MIN, texts::minimize()), (WIN_CLOSE, w - 36.0, D_CLOSE, texts::close())] {
             let r = Rect::new(x, 8.0, 28.0, 28.0);
             let hot = f.item(id, r);
@@ -148,6 +151,7 @@ impl View {
                 c.icon(d, (r.cx(), r.cy()), 12.0, 2.2, T2.mix(ink, hot.hover), 0.0);
             });
             ring(c, r, 14.0, hot);
+        }
         }
     }
 

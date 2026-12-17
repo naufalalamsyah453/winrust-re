@@ -177,6 +177,9 @@ impl View {
         let t = Rect::new(12.0, 12.0, 20.0, 20.0);
         c.fill(t, 6.0, TEAL);
         c.icon(D_CHIP, (t.cx(), t.cy()), 12.0, 2.4, TEAL_INK, 0.0);
+        let bx = if !winrust_common::style::ROUND_CAPTION.get() {
+            winrust_ui::widgets::caption::win11_buttons(c, f, Rect::new(0.0, 0.0, w, HEAD), &winrust_ui::widgets::caption::THREE_BUTTONS)
+        } else {
         let bx = w - 8.0 - 3.0 * 28.0 - 2.0 * 8.0;
         let max = f.maximized();
         let btns = [(WIN_MIN, D_MIN, texts::minimize()), (WIN_MAX, if max { D_RESTORE } else { D_MAX }, if max { texts::restore() } else { texts::maximize() }), (WIN_CLOSE, D_CLOSE, texts::close())];
@@ -193,6 +196,8 @@ impl View {
             });
             ring(c, b, 14.0, hot);
         }
+            bx
+        };
         let mut right = bx - 8.0;
         if !self.admin {
             let font = Font::new(12.0, 400);

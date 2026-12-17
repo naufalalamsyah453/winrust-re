@@ -189,6 +189,8 @@ pub static ISLAND_NOTCH: Flag = Flag::new("island-notch.txt", false);
 pub static ISLAND_THIN: Flag = Flag::new("island-thin.txt", false);
 /// The menu of an app button has the red "End process" row (#475).
 pub static SHOW_KILL: Flag = Flag::new("show-kill.txt", true);
+/// The previous circular caption buttons; Windows 11-style buttons are the default.
+pub static ROUND_CAPTION: Flag = Flag::new("round-caption.txt", false);
 /// Visibility of optional bar buttons; absent files preserve the existing layout.
 pub static SHOW_GEAR: Flag = Flag::new("show-gear.txt", true);
 pub static SHOW_SEARCH: Flag = Flag::new("show-search.txt", true);
@@ -198,7 +200,7 @@ pub static SHOW_RESTART: Flag = Flag::new("show-restart.txt", true);
 pub static SHOW_SHUTDOWN: Flag = Flag::new("show-shutdown.txt", true);
 pub static BAR_BUTTONS: [&Flag; 6] = [&SHOW_GEAR, &SHOW_SEARCH, &SHOW_TASKVIEW, &SHOW_INPUT_LANGUAGE, &SHOW_RESTART, &SHOW_SHUTDOWN];
 /// Every switch above, for a reset and for the renderer's scratch folder.
-pub static FLAGS: [&Flag; 18] = [&ISLAND, &ISLAND_NOTCH, &ISLAND_THIN, &PRTSC_REGION, &ALTTAB_HOVER, &PREVIEW_ON_CLICK, &NEVER_COMBINE, &CPU_WIDGET, &RAM_WIDGET, &LOAD_GRAPH, &TRAY_OTHER_MONITORS, &SHOW_GEAR, &SHOW_SEARCH, &SHOW_TASKVIEW, &SHOW_INPUT_LANGUAGE, &SHOW_RESTART, &SHOW_SHUTDOWN, &SHOW_KILL];
+pub static FLAGS: [&Flag; 19] = [&ROUND_CAPTION, &ISLAND, &ISLAND_NOTCH, &ISLAND_THIN, &PRTSC_REGION, &ALTTAB_HOVER, &PREVIEW_ON_CLICK, &NEVER_COMBINE, &CPU_WIDGET, &RAM_WIDGET, &LOAD_GRAPH, &TRAY_OTHER_MONITORS, &SHOW_GEAR, &SHOW_SEARCH, &SHOW_TASKVIEW, &SHOW_INPUT_LANGUAGE, &SHOW_RESTART, &SHOW_SHUTDOWN, &SHOW_KILL];
 
 /// Which windows get an app button on a bar, when there are several (%ProgramData%\WinRustpps-on.txt: `all` / `here`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

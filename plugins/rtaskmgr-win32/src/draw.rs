@@ -317,6 +317,9 @@ impl Tm {
         let tfont = Font::new(20.0, 600).tracking(-0.01);
         let tw = c.measure(title, tfont).ceil();
         // the window's buttons: 26 round, 8 apart, 12 from the edge
+        let bx = if !winrust_common::style::ROUND_CAPTION.get() {
+            winrust_ui::widgets::caption::win11_buttons(c, f, Rect::new(x0, 0.0, mw, HEAD_H), &winrust_ui::widgets::caption::THREE_BUTTONS)
+        } else {
         let right = x0 + mw - 12.0;
         let bx = right - 94.0;
         for (i, (id, d)) in [(WIN_MIN, "M6 12h12"), (WIN_MAX, if f.maximized() { "M8.5 8.5h9v9h-9zM6 15V6h9" } else { "M6.5 6.5h11v11h-11z" }), (WIN_CLOSE, "M7 7l10 10M17 7L7 17")].into_iter().enumerate() {
@@ -338,6 +341,8 @@ impl Tm {
                 c.ring(b.inset(-3.0), 16.0, 2.0, focus_ring().fade(0.9));
             }
         }
+            bx
+        };
         // the buttons of the page, right to left
         let acts = self.head_actions();
         let compact = mw < 880.0;
