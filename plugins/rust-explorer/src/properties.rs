@@ -177,7 +177,7 @@ impl Props{
                 row("Size",if dir{self.scan.as_ref().map_or(if self.scanning{"Calculating…".into()}else{"Not calculated".into()},|s|format!("{}{}",bytes(s.bytes),if s.skipped>0{" (partial)"}else{""}))}else{bytes(m.len())}),
                 row("Size on disk",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|format!("{}{}",bytes(s.allocated),if s.unknown>0||s.skipped>0{" (partial)"}else{""}))}else{self.allocation.map_or("Unavailable".into(),bytes)}),
                 row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time())),
-                row("Attributes",if dir{"Folder read-only flag is not an access permission.".into()}else{attrs(a)})],
+                row("Attributes",if dir{"Folder read-only flag is not a permission".into()}else{attrs((a&!3)|self.flags)})],
             1=>{let mut r=vec![row("Full path",self.path.display().to_string()),row("Name",label(&self.path)),row("Extension",self.path.extension().map_or("—".into(),|s|s.to_string_lossy().into_owned())),row("Logical bytes",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|s.bytes.to_string())}else{m.len().to_string()}),row("Attributes",attrs(a)),row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time()))];r.extend(self.details.clone());r},
             2=>self.security.clone(),
             3=>self.sharing.clone(),
@@ -287,8 +287,8 @@ impl App for Props{
                 // Use the already-installed Rust Settings association editor,
                 // not the one-time Open With launcher.
                 if let Some(exe)=winrust_common::installed(r"rust-settings\rust-settings.exe"){
-                    if std::process::Command::new(exe).spawn().is_err(){cx.toast("Could not open Rust Settings.",None);}
-                    else{cx.toast("Change the association in Apps → Default apps, then Refresh.",None);}
+                    if std::process::Command::new(exe).arg("defaultapps").spawn().is_err(){cx.toast("Could not open Rust Settings.",None);}
+                    else{cx.toast("Select the file extension in Default apps, then Refresh.",None);}
                 }else{cx.toast("Rust Settings is not installed.",None);}
             }
             i if i>=TAB&&i<TAB+TABS.len() as Id=>{self.tab=(i-TAB)as usize;self.page=0;}

@@ -57,9 +57,19 @@ pub unsafe fn native_frame(w:HWND)->Option<RECT>{
     if let Some((_,r,_))=LAST_FRAME.get().filter(|(h,_,at)|*h==w as isize&&GetTickCount64().saturating_sub(*at)<2500){return Some(r)}
     if let Some(r)=CACHE.with_borrow(|c|c.iter().find(|p|p.target==w as isize).map(|p|p.picture.rect)){return Some(r)}
     if IsIconic(w)==0{let(l,t,r,b)=ui::live::frame_of(w as isize);if r>l&&b>t{return Some(RECT{left:l,top:t,right:r,bottom:b})}}
-    // GetWindowPlacement returns work-area coordinates for top-level
-    // ordinary windows, so prefer the known frame above.
-    None
+    // A minimized HWND may be offscreen. Placement's normal rectangle is
+    // the next best answer, translated from work-area to screen coordinates.
+    let mut p:WINDOWPLACEMENT=zeroed();p.length=size_of::<WINDOWPLACEMENT>()as u32;
+    if GetWindowPlacement(w,&mut p)==0{return None}
+    let mut mi:MONITORINFO=zeroed();mi.cbSize=size_of::<MONITORINFO>()as u32;
+    if GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),&mut mi)==0{return None}
+    if p.flags&WPF_RESTORETOMAXIMIZED!=0{return Some(mi.rcWork)}
+    let mut r=p.rcNormalPosition;
+    if GetWindowLongW(w,GWL_EXSTYLE)as u32&WS_EX_TOOLWINDOW==0{
+        let x=mi.rcWork.left-mi.rcMonitor.left;let y=mi.rcWork.top-mi.rcMonitor.top;
+        r.left+=x;r.right+=x;r.top+=y;r.bottom+=y;
+    }
+    (r.right>r.left&&r.bottom>r.top).then_some(r)
 }
 pub unsafe fn native_center(w:HWND)->Option<RECT>{
     let mon=native_frame(w).map_or_else(||MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),|r|MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST));
