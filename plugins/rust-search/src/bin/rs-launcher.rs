@@ -394,13 +394,14 @@ unsafe fn run_selected(h: HWND, admin: bool) {
     let (file, args) = run::split_cmd(&run::expand(&line), |p| std::path::Path::new(p).exists());
     AllowSetForegroundWindow(ASFW_ANY); // what starts may come to the front (#272)
     hide(h);
-    let (verb, file_w, args_w, dir_w) = (wide(if admin { "runas" } else { "open" }), wide(&file), wide(&args), wide(&std::env::var("USERPROFILE").unwrap_or_default()));
+    let (launch_file, launch_args) = winrust_common::launch::control_panel_command(&file, &args).unwrap_or_else(|| (file.clone(), args.clone()));
+    let (verb, file_w, args_w, dir_w) = (wide(if admin { "runas" } else { "open" }), wide(&launch_file), wide(&launch_args), wide(&std::env::var("USERPROFILE").unwrap_or_default()));
     let mut ei: SHELLEXECUTEINFOW = zeroed();
     ei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     ei.fMask = SEE_MASK_FLAG_NO_UI;
     ei.lpVerb = verb.as_ptr();
     ei.lpFile = file_w.as_ptr();
-    ei.lpParameters = if args.is_empty() { null() } else { args_w.as_ptr() };
+    ei.lpParameters = if launch_args.is_empty() { null() } else { args_w.as_ptr() };
     ei.lpDirectory = dir_w.as_ptr();
     ei.nShow = SW_SHOWNORMAL;
     if ShellExecuteExW(&mut ei) != 0 {

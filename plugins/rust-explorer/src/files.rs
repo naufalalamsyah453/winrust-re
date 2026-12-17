@@ -72,7 +72,7 @@ pub(crate) fn viewer_for(p: &std::path::Path) -> Option<&'static str> {
 
 pub(crate) fn properties(path: &Path) {
     // Filesystem properties must not rely on a running Explorer shell.
-    if path.is_absolute() && !crate::recycle::is_bin(path) && crate::zipx::split_zip(path).is_none() {
+    if path.is_absolute() && !crate::recycle::is_bin(path) && !crate::zipx::split_zip(path).is_some_and(|(_, inner)| !inner.is_empty()) {
         return open_dialog("--file-properties", path);
     }
     native_properties(path);

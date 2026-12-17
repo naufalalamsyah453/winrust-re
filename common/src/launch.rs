@@ -51,11 +51,30 @@ fn is_uri(t: &str) -> bool {
 /// Starts a program with the desktop user's normal token, without a UAC prompt: true when something was started.
 /// `runas` starts executables only (it cannot pass them arguments), so the console and control-panel files go through the
 /// shell's own association, which is also where their elevation comes from.
+pub fn control_panel_command(file: &str, args: &str) -> Option<(String, String)> {
+    use std::path::{Path, PathBuf};
+    if !Path::new(file).extension()?.eq_ignore_ascii_case("cpl") || file.contains(['"', '\0']) { return None; }
+    let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+    let system = root.join("System32");
+    let control = system.join("control.exe");
+    let p = PathBuf::from(file);
+    let applet = if p.is_absolute() && p.is_file() { p }
+        else if p.components().count() == 1 && system.join(&p).is_file() { system.join(&p) }
+        else if p.is_file() { std::env::current_dir().ok()?.join(p) }
+        else { return None; };
+    if !control.is_file() { return None; }
+    Some((control.to_string_lossy().into_owned(), format!("\"{}\" {}", applet.display(), args)))
+}
+
 pub fn program(target: &str) -> bool {
     use std::os::windows::process::CommandExt;
     let target = target.trim().trim_matches('"');
     if target.is_empty() {
         return false;
+    }
+    if let Some((control, args)) = control_panel_command(target, "") {
+        return if elevated() { as_session_user(&format!("\"{control}\" {args}")).is_some() }
+            else { Command::new(control).raw_arg(args).spawn().is_ok() };
     }
     let exe_like = matches!(ext_of(target).as_str(), "exe" | "com" | "scr");
     if elevated() {

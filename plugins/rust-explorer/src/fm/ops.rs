@@ -47,6 +47,7 @@ pub const I_PROPS: usize = 12;
 pub const I_SHOW_IN_FOLDER: usize = 13;
 pub const I_RUNAS: usize = 14;
 pub const I_OPEN_HERE: usize = 15;
+pub const I_CHOOSE_APP: usize = 16;
 
 /// The menu icons, as the mockup's `I` writes them.
 mod ic {
@@ -293,6 +294,9 @@ impl Fm {
             } else if matches!(self.rows[i].name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref(), Some("exe" | "bat" | "cmd" | "msi" | "lnk")) && !zip {
                 v.push(MenuItem::new(t!("Запуск от имени администратора", "Run as administrator", ja: "管理者として実行", pt: "Executar como administrador", zh: "以管理员身份运行")).icon(ic::OPEN).value(I_RUNAS));
             }
+            if !self.rows[i].dir && !zip {
+                v.push(MenuItem::new(t!("Выбрать приложение", "Choose another app", ja: "別のアプリを選択", pt: "Escolher outro aplicativo", zh: "选择其他应用")).icon(ic::OPEN).value(I_CHOOSE_APP));
+            }
             if searching {
                 v.push(MenuItem::new(t!("Показать в папке", "Show in folder", ja: "フォルダーで表示", pt: "Mostrar na pasta", zh: "在文件夹中显示")).icon(ic::OPEN).value(I_SHOW_IN_FOLDER));
             }
@@ -383,7 +387,12 @@ impl Fm {
             }
             I_DELETE => self.delete_or_purge(false, cx),
             I_BIN_RESTORE => self.bin_restore(false),
-            I_PROPS => self.props(),
+            I_CHOOSE_APP => {
+                if let [p] = paths.as_slice() { self.be.run(self.hwnd, Do::ChooseApp(p.clone())); }
+            }
+            I_PROPS => {
+                if let [p] = paths.as_slice() { self.be.run(self.hwnd, Do::Props(p.clone())); }
+            }
             _ => {}
         }
         cx.invalidate();
@@ -467,7 +476,7 @@ impl Fm {
                 self.be.run(self.hwnd, Do::Pin(self.dir.clone()));
                 self.places = self.be.places();
             }
-            F_PROPS => self.props(),
+            F_PROPS => { if !self.virtual_dir() { self.be.run(self.hwnd, Do::Props(self.dir.clone())); } }
             F_BIN_RESTORE_ALL => self.bin_restore(true),
             F_BIN_EMPTY => self.bin_empty_ask(cx),
             _ => {}
