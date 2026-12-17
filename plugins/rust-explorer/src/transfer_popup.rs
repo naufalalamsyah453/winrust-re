@@ -56,7 +56,7 @@ impl App for Transfer{
         }
     }
     fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
-        match id{HIDE=>cx.close_window(),CANCEL if !self.p.finalizing.load(Relaxed)=>{self.p.cancel.store(true,Relaxed);self.p.paused.store(false,Relaxed);},PAUSE if !self.p.finalizing.load(Relaxed)&&self.p.pausable.load(Relaxed)=>{self.p.paused.fetch_xor(true,Relaxed);},_=>{}}cx.invalidate();
+        match id{HIDE=>cx.close_window(),CANCEL if !self.p.finalizing.load(Relaxed)=>{self.p.request_cancel();},PAUSE if !self.p.finalizing.load(Relaxed)&&self.p.pausable.load(Relaxed)=>{self.p.toggle_pause();},_=>{}}cx.invalidate();
     }
     fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
     fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){if msg==TICK{if self.p.done.load(Relaxed){cx.close_window()}else{self.sample();cx.invalidate();}}}

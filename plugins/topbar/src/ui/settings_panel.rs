@@ -131,6 +131,7 @@ const ISLAND_FOLD: i32 = 694; // its "fold to a thin line"
 const START_HOME: i32 = 960;
 const CAPTION_STYLE: i32 = 1030;
 const WINDOW_MOTION: i32 = 1040;
+const TRANSFER_ENGINE: i32 = 1050;
 const SETTINGS_SCROLL: i32 = 980;
 const SHOT_COPY: i32 = 990;
 const REC_RES: i32 = 1000;
@@ -960,6 +961,7 @@ impl SettingsPanel {
                         cur: style::anim() as usize,
                     }, R::Seg { base: WINDOW_MOTION, label: "Minimize / restore animation", opts: vec!["Off", "Screen center", "Taskbar icon"], cur: style::window_motion() as usize }],
                 },
+                Grp { title: "File transfer", rows: vec![R::Seg {base:TRANSFER_ENGINE,label:"Copy engine (experimental)",opts:vec!["Stable","Adaptive"],cur:usize::from(style::ADAPTIVE_TRANSFER.get())}] },
             ],
         };
         // what the installer set up is shown as the machine has it (`id` 0); Alt+Space and PrtSc are the bar's own
@@ -1630,7 +1632,8 @@ impl Content for SettingsPanel {
                 self.relook(cx);
             }
             i if (ANIM..ANIM + 3).contains(&i) => style::set_anim(Anim::ALL[(i - ANIM) as usize]),
-            i if (WINDOW_MOTION..WINDOW_MOTION+3).contains(&i) => { style::set_window_motion(style::WindowMotion::ALL[(i-WINDOW_MOTION) as usize]); crate::window_motion::stop(); }
+            i if (WINDOW_MOTION..WINDOW_MOTION+3).contains(&i) => { style::set_window_motion(style::WindowMotion::ALL[(i-WINDOW_MOTION) as usize]); unsafe { crate::window_motion::stop(); } }
+            i if (TRANSFER_ENGINE..TRANSFER_ENGINE+2).contains(&i) => style::ADAPTIVE_TRANSFER.set(i==TRANSFER_ENGINE+1),
             ALT_SPACE => {
                 self.sys.search_key = !self.sys.search_key;
                 let on = self.sys.search_key;

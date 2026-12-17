@@ -19,6 +19,7 @@ pub struct Progress {
     pub bytes: AtomicU64,
     pub total_bytes: AtomicU64,
     pub(crate) cancel: AtomicBool,
+    control: Mutex<()>,
     pub(crate) paused: AtomicBool,
     pub(crate) pausable: AtomicBool,
     pub(crate) finalizing: AtomicBool,
@@ -32,12 +33,15 @@ pub struct Progress {
 
 impl Progress {
     fn new(what: String) -> Arc<Progress> {
-        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), paused: false.into(), pausable: false.into(), finalizing: false.into(), popup_open: false.into(), popup_hwnd: 0.into(), current: Mutex::new(String::new()), route: Mutex::new(String::new()), done: false.into(), started: Instant::now() })
+        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), control: Mutex::new(()), paused: false.into(), pausable: false.into(), finalizing: false.into(), popup_open: false.into(), popup_hwnd: 0.into(), current: Mutex::new(String::new()), route: Mutex::new(String::new()), done: false.into(), started: Instant::now() })
     }
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
     }
+    pub(crate) fn request_cancel(&self){let _guard=self.control.lock().unwrap();if !self.finalizing.load(Relaxed){self.cancel.store(true,Relaxed);self.paused.store(false,Relaxed);}}
+    pub(crate) fn toggle_pause(&self){let _guard=self.control.lock().unwrap();if self.pausable.load(Relaxed)&&!self.finalizing.load(Relaxed)&&!self.cancelled(){self.paused.fetch_xor(true,Relaxed);}}
+    fn begin_finalize(&self)->bool{let _guard=self.control.lock().unwrap();if self.cancelled(){return false}self.finalizing.store(true,Relaxed);self.paused.store(false,Relaxed);true}
     fn wait_copy(&self) -> bool {
         while self.paused.load(Relaxed) && !self.cancelled() { std::thread::sleep(std::time::Duration::from_millis(35)); }
         !self.cancelled()
@@ -74,7 +78,7 @@ pub fn busy() -> bool {
 /// or unpack removes its half-made archive or folder. Only a 7z unpack cannot be stopped (its library has no hook).
 pub fn cancel() {
     if let Some(p) = JOB.lock().unwrap().as_ref() {
-        if !p.finalizing.load(Relaxed) { p.cancel.store(true, Relaxed); p.paused.store(false,Relaxed); }
+        p.request_cancel();
     }
 }
 
@@ -297,10 +301,13 @@ pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, then_delete: bool) -> boo
 }
 
 fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Result<(), String> {
+    let adaptive=std::env::var("WINRUST_TRANSFER_ENGINE").map_or_else(|_|winrust_common::style::ADAPTIVE_TRANSFER.get(),|s|s.eq_ignore_ascii_case("adaptive"));
+    copy_with_mode(from,to,then_delete,p,adaptive)
+}
+fn copy_with_mode(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress, adaptive:bool) -> Result<(), String> {
     let mut entries = vec![];
     let mut links = vec![];
-    let adaptive=std::env::var("WINRUST_TRANSFER_ENGINE").is_ok_and(|s|s.eq_ignore_ascii_case("adaptive"));
-    let seek=from.iter().any(|p|seek_penalty(p))||seek_penalty(to);
+    let seek=from.iter().any(|p|drive_slot(p).is_none()||seek_penalty(p))||drive_slot(to).is_none()||seek_penalty(to);
     let mut roots=Vec::new();
     for src in from {
         let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?.to_string_lossy().into_owned();
@@ -320,6 +327,16 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
     if then_delete && !links.is_empty() {
         return Err(format!("A folder link ({}) cannot be moved to another drive. Nothing was moved.", links[0].display()));
     }
+    // Capture length and last-write time for every source before a cross-volume move.
+    // Reparse points are not silently converted to ordinary files during a move.
+    let original:Vec<_>=if then_delete {
+        use std::os::windows::fs::MetadataExt;
+        entries.iter().filter_map(|(src,rel,size)|size.map(|n|(src,rel,n))).map(|(src,rel,n)|{
+            let m=fs::symlink_metadata(src).map_err(|e|format!("{}: {e}",src.display()))?;
+            if m.file_attributes()&0x400!=0||m.len()!=n{return Err(format!("Source is a reparse point or changed during scan: {}",src.display()))}
+            Ok((src.clone(),rel.clone(),n,m.last_write_time()))
+        }).collect::<Result<Vec<_>,String>>()?
+    }else{Vec::new()};
     p.total_files.store(entries.iter().filter(|e| e.2.is_some()).count() as u64, Relaxed);
     p.total_bytes.store(entries.iter().filter_map(|e| e.2).sum(), Relaxed);
     for (_, rel, size) in &entries {
@@ -359,9 +376,14 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
         return Err(format!("{} file(s) were not copied:\n{}{more}{kept}", errors.len(), errors[..errors.len().min(5)].join("\n")));
     }
     if then_delete {
-        p.finalizing.store(true,Relaxed);
-        p.paused.store(false,Relaxed);
-        if p.cancelled(){return Err(t!("Отменено", "Cancelled", ja: "キャンセルされました", pt: "Cancelado", zh: "已取消").to_string());}
+        use std::os::windows::fs::MetadataExt;
+        for (src,rel,n,modified) in &original {
+            if !p.wait_copy(){return Err(t!("Отменено", "Cancelled", ja: "キャンセルされました", pt: "Cancelado", zh: "已取消").to_string());}
+            let unchanged=fs::symlink_metadata(src).is_ok_and(|m|m.is_file()&&m.file_attributes()&0x400==0&&m.len()==*n&&m.last_write_time()==*modified);
+            let copied=fs::symlink_metadata(to.join(rel)).is_ok_and(|m|m.is_file()&&m.file_attributes()&0x400==0&&m.len()==*n);
+            if !unchanged||!copied{return Err(format!("File changed or destination size mismatch: {}. Source files retained.",src.display()));}
+        }
+        if !p.begin_finalize(){return Err(t!("Отменено", "Cancelled", ja: "キャンセルされました", pt: "Cancelado", zh: "已取消").to_string());}
         let stayed = remove_moved(&entries);
         if !stayed.is_empty() {
             let more = if stayed.len() > 5 { format!("\n... and {} more", stayed.len() - 5) } else { String::new() };
@@ -898,5 +920,37 @@ mod tests {
         assert!(!seek_penalty(Path::new(r"Z:\Games")));
         clear_seek_cache();
         assert_eq!(SEEK_CACHE[25].load(Relaxed), 0);
+    }
+}
+#[cfg(test)]
+mod adaptive_benchmark {
+    use super::*;
+    // Opt-in disk benchmark: no heavy transfers during normal CI.
+    // RX_BENCH_SRC must name an existing directory; sources are read only.
+    #[test]
+    #[ignore = "real disk benchmark"]
+    fn compare_transfer_engines() {
+        let Some(src)=std::env::var_os("RX_BENCH_SRC").map(PathBuf::from)else{panic!("Set RX_BENCH_SRC to a representative source directory")};
+        assert!(src.is_dir());
+        let root=std::env::var_os("RX_BENCH_DEST").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir=root.join(format!("winrust-transfer-bench-{}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(dir.clone());
+        for (i,adaptive) in [false,true,true,false,false,true].into_iter().enumerate(){
+            let to=dir.join(i.to_string());fs::create_dir(&to).unwrap();
+            let p=Progress::new(String::new());let start=Instant::now();
+            copy_with_mode(std::slice::from_ref(&src),&to,false,&p,adaptive).unwrap();
+            let secs=start.elapsed().as_secs_f64();
+            println!("{}: {:.3}s, {} files, {} bytes, {:.1} MiB/s",if adaptive{"adaptive"}else{"stable"},secs,p.files.load(Relaxed),p.bytes.load(Relaxed),p.bytes.load(Relaxed)as f64/secs/(1<<20)as f64);
+            fs::remove_dir_all(to).unwrap();
+        }
+    }
+    #[test]
+    fn finalization_refuses_late_cancel_and_pause(){
+        let p=Progress::new(String::new());p.pausable.store(true,Relaxed);assert!(p.begin_finalize());
+        p.request_cancel();p.toggle_pause();assert!(!p.cancelled());assert!(!p.paused.load(Relaxed));
+        let q=Progress::new(String::new());q.request_cancel();assert!(!q.begin_finalize());
     }
 }

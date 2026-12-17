@@ -67,10 +67,10 @@ pub unsafe fn stop(){
 pub unsafe fn begin(w:HWND,anchor:Option<(i32,i32)>,restore:bool){
     stop();
     let mode=i18n::style::window_motion();let motion=i18n::style::anim();
-    if mode==WindowMotion::Off||motion==Anim::Off||!desks_slide::may_animate(){return}
+    if mode==WindowMotion::Off||motion==Anim::Off||!desks_slide::may_animate(){CACHE.with_borrow_mut(|c|c.clear());return}
     let mut pid=0;GetWindowThreadProcessId(w,&mut pid);if pid==0{return}
     let sample=if restore{
-        CACHE.with_borrow(|c|c.iter().find(|p|p.target==w as isize&&p.pid==pid).map(|p|(p.rect,p.bitmap.clone())))
+        CACHE.with_borrow_mut(|c|{let index=c.iter().position(|p|p.target==w as isize&&p.pid==pid)?;let p=c.remove(index)?;Some((p.rect,p.bitmap))})
     }else{
         let found=capture(w);
         if let Some((r,b))=&found{CACHE.with_borrow_mut(|c|{c.retain(|p|p.target!=w as isize);c.push_back(Preview{target:w as isize,pid,rect:*r,bitmap:b.clone()});while c.len()>4{c.pop_front();}});}
