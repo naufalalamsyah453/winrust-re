@@ -1,9 +1,9 @@
 //! WinRust filesystem Properties: no Explorer property sheet or shell UI.
 use std::{path::{Path, PathBuf}, os::windows::{fs::MetadataExt, io::AsRawHandle}};
 use winrust_common::{reg, wide_os};
-use winrust_ui::{core::App, frame::{Button,Cx,Frame,Id,Mods}, gfx::{Align,Canvas,Font,Rect}, widgets::{button::{button,Kind},look}, window::{Options,run as run_window,quit}};
+use winrust_ui::{core::App, frame::{Button,Cx,Frame,Id,Mods}, gfx::{Align,Canvas,Font,Rect}, widgets::{button::{button,Kind},field,field_model::{Ev,TextField},look}, window::{Options,run as run_window,quit}};
 type Rows = Vec<(String,String)>;
-const TABS: [&str;5] = ["General","Details","Security","Sharing","Previous versions"];
+const TABS: [&str;5] = ["General","Details","Security","Sharing","Versions"];
 const TAB: Id = 30;
 const CLOSE: Id = 10;
 const COPY: Id = 11;
@@ -14,11 +14,36 @@ const READONLY: Id = 15;
 const HIDDEN: Id = 16;
 const REFRESH: Id = 17;
 const SCAN: u32 = 0x8000 + 53;
-const PAGE: usize = 10;
+const PAGE: usize = 9;
+const NAME: Id = 20;
+const APPLY: Id = 21;
+const DEFAULT_APPS: Id = 22;
 fn row(k: &str, v: impl Into<String>) -> (String,String) {(k.into(),v.into())}
 fn bytes(n: u64) -> String {format!("{} ({} bytes)",crate::size_text(n),n)}
 fn label(p: &Path)->String {p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()}
 fn date(t:u64)->String {if t==0 {"Unavailable".into()} else {crate::date_text(t)}}
+fn extension(p:&Path)->String{p.extension().map_or(String::new(),|s|s.to_string_lossy().into_owned())}
+fn association(p:&Path)->(String,String){
+    let ext=extension(p);
+    if ext.is_empty(){return ("File".into(),"No association".into())}
+    let key=format!(r"HKCR\.{ext}");
+    let user=format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\UserChoice");
+    let prog=reg::get_text(&user,"ProgId").or_else(||reg::get_text(&key,"")).filter(|s|!s.is_empty());
+    let fallback=format!("{} file (.{})",ext.to_uppercase(),ext);
+    let Some(prog)=prog else{return (fallback,"No association".into())};
+    let root=format!(r"HKCR\{prog}");
+    let friendly=reg::get_text(&root,"").filter(|s|!s.is_empty()&&!s.starts_with('@')).unwrap_or(fallback);
+    let app=reg::get_text(&format!(r"{root}\Application"),"ApplicationName").filter(|s|!s.is_empty()&&!s.starts_with('@'))
+        .or_else(||reg::get_text(&format!(r"{root}\shell\open\command"),"").and_then(|s|{
+            let s=s.trim();
+            let name=if let Some(q)=s.strip_prefix('"'){q.split_once('"')?.0}else{s.get(..s.to_ascii_lowercase().find(".exe")?+4)?};
+            Path::new(name).file_name().map(|s|s.to_string_lossy().into_owned())
+        })).unwrap_or(prog);
+    (friendly,app)
+}
+fn valid_name(name:&str)->bool{
+    !name.is_empty()&&name!="."&&name!=".."&&!name.ends_with(['.',' '])&&!name.chars().any(|c|c.is_control()||matches!(c,'\\'|'/'|':'|'*'|'?'|'"'|'<'|'>'|'|'))
+}
 
 fn allocated(p:&Path)->Option<u64>{
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileStandardInfo,FILE_STANDARD_INFO};
@@ -124,14 +149,20 @@ fn sharing(p:&Path)->Rows{
     out
 }
 
-struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<Scan>,scanning:bool,details:Rows,security:Rows,sharing:Rows,allocation:Option<u64>}
+struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<Scan>,scanning:bool,details:Rows,security:Rows,sharing:Rows,allocation:Option<u64>,
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String}
+
 impl Props{
     fn new(path:PathBuf)->Self{
-        let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scanning:false,details:Vec::new(),security:Vec::new(),sharing:Vec::new(),allocation:None};
+        let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scanning:false,details:Vec::new(),security:Vec::new(),sharing:Vec::new(),allocation:None,
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new()};
         p.refresh();p
     }
     fn refresh(&mut self){
         self.meta=std::fs::symlink_metadata(&self.path).ok();
+        self.name.set_text(&label(&self.path));self.extension_confirm=None;
+        self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&3);self.flags=self.original_flags;
+        (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.allocation=self.meta.as_ref().filter(|m|m.is_file()&&m.file_attributes()&0x400==0).and_then(|_|allocated(&self.path));
         self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=security(&self.path);self.sharing=sharing(&self.path);
     }
@@ -140,81 +171,147 @@ impl Props{
         let a=m.file_attributes();let dir=m.is_dir();
         match self.tab{
             0=>vec![
-                row("Type",if dir{"Folder".into()}else{self.path.extension().map_or("File".into(),|e|format!("{} file",e.to_string_lossy().to_uppercase()))}),
+                row("Type",self.file_type.clone()),
+                row(if dir{"Contains"}else{"Opens with"},if dir{self.scan.as_ref().map_or(if self.scanning{"Counting…".into()}else{"Unavailable".into()},|s|format!("{} files, {} folders{}",s.files,s.dirs,if s.skipped>0{" (partial)"}else{""}))}else{self.opens_with.clone()}),
                 row("Location",self.path.parent().unwrap_or(&self.path).display().to_string()),
-                row("Size",if dir{self.scan.as_ref().map_or(if self.scanning{"Calculating…".into()}else{"Select Calculate size".into()},|s|bytes(s.bytes))}else{bytes(m.len())}),
+                row("Size",if dir{self.scan.as_ref().map_or(if self.scanning{"Calculating…".into()}else{"Not calculated".into()},|s|format!("{}{}",bytes(s.bytes),if s.skipped>0{" (partial)"}else{""}))}else{bytes(m.len())}),
                 row("Size on disk",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|format!("{}{}",bytes(s.allocated),if s.unknown>0||s.skipped>0{" (partial)"}else{""}))}else{self.allocation.map_or("Unavailable".into(),bytes)}),
-                row("Contains",self.scan.as_ref().map_or("—".into(),|s|format!("{} files, {} folders; {} skipped",s.files,s.dirs,s.skipped))),
                 row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time())),
-                row("Attributes",attrs(a)),row("Attribute flags",format!("0x{a:08X}"))],
+                row("Attributes",if dir{"Folder read-only flag is not an access permission.".into()}else{attrs(a)})],
             1=>{let mut r=vec![row("Full path",self.path.display().to_string()),row("Name",label(&self.path)),row("Extension",self.path.extension().map_or("—".into(),|s|s.to_string_lossy().into_owned())),row("Logical bytes",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|s.bytes.to_string())}else{m.len().to_string()}),row("Attributes",attrs(a)),row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time()))];r.extend(self.details.clone());r},
             2=>self.security.clone(),
             3=>self.sharing.clone(),
             _=>vec![row("Previous versions","Snapshot and File History enumeration is not implemented."),row("Note","This does not mean there are no backups.")],
         }
     }
-    fn toggle(&mut self,mask:u32,cx:&mut Cx){
-        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
-        let Some(m)=std::fs::symlink_metadata(&self.path).ok() else{return};
-        if m.file_attributes()&0x400!=0 {cx.toast("Attributes of reparse points are not edited.",None);return}
-        // SetFileAttributes supports this subset; do not change compression/encryption.
-        let mut a=(m.file_attributes()&0x3127)^mask;
-        if a==0{a=0x80}
-        if unsafe{SetFileAttributesW(wide_os(&self.path).as_ptr(),a)}==0{cx.toast(format!("Cannot change attributes: {}",std::io::Error::last_os_error()),None)}
-        else{self.refresh();cx.toast("Attributes updated.",None)}
+    fn folder(&self)->bool{self.meta.as_ref().is_some_and(|m|m.is_dir())}
+    fn editable(&self)->bool{self.path.file_name().is_some()&&self.meta.as_ref().is_some_and(|m|m.file_attributes()&0x400==0)}
+    fn dirty(&self)->bool{self.editable()&&(self.name.text!=label(&self.path)||self.flags!=self.original_flags)}
+    fn start_scan(&mut self){
+        self.generation=self.generation.wrapping_add(1);self.scan=None;self.scanning=false;
+        if self.hwnd==0||!self.meta.as_ref().is_some_and(|m|m.is_dir()&&m.file_attributes()&0x400==0){return}
+        self.scanning=true;let p=self.path.clone();let hwnd=self.hwnd;let generation=self.generation;
+        std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,SCAN,(generation,scan(p))));
     }
+    fn toggle(&mut self,mask:u32){
+        if self.editable()&&!(mask==1&&self.folder()){self.flags^=mask;}
+    }
+    fn apply(&mut self,cx:&mut Cx){
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW,SetFileAttributesW};
+        if !self.dirty(){return}
+        let name=self.name.text.clone();let old=label(&self.path);
+        let flags=self.flags;let original=self.original_flags;
+        if name!=old{
+            if !valid_name(&name){cx.toast("Invalid file or folder name.",None);return}
+            let Some(parent)=self.path.parent()else{return};
+            let dest=parent.join(&name);
+            if !self.folder()&&!extension(&self.path).eq_ignore_ascii_case(&extension(&dest))&&self.extension_confirm.as_ref()!=Some(&name){
+                self.extension_confirm=Some(name);cx.toast("File extension changed. Press Apply again to confirm.",None);return
+            }
+            // No MOVEFILE_REPLACE_EXISTING: never overwrite a different file.
+            if unsafe{MoveFileExW(wide_os(&self.path).as_ptr(),wide_os(&dest).as_ptr(),0)}==0{
+                cx.toast(format!("Rename failed: {}",std::io::Error::last_os_error()),None);return
+            }
+            self.path=dest;
+            self.refresh();self.start_scan();self.flags=flags;
+        }
+        if flags!=original{
+            let Some(m)=std::fs::symlink_metadata(&self.path).ok()else{cx.toast("File no longer available.",None);return};
+            if m.file_attributes()&0x400!=0{cx.toast("Reparse point attributes are not edited.",None);return}
+            // Preserve supported flags not controlled by this UI, especially
+            // system/archive, and preserve directory read-only semantics.
+            let mask=if m.is_dir(){2}else{3};
+            let mut a=(m.file_attributes()&0x3127&!mask)|(flags&mask);if a==0{a=0x80}
+            if unsafe{SetFileAttributesW(wide_os(&self.path).as_ptr(),a)}==0{
+                cx.toast(format!("Attributes not saved: {}",std::io::Error::last_os_error()),None);return
+            }
+        }
+        self.refresh();cx.toast("Properties saved.",None);
+    }
+
 }
 impl App for Props{
     fn title(&self)->String{format!("{} — Properties",label(&self.path))}
-    fn min_size(&self)->(f32,f32){(510.0,550.0)}
+    fn min_size(&self)->(f32,f32){(424.0,432.0)}
     fn popup(&self)->bool{true}
     fn caption_height(&self)->f32{0.0}
+    fn start(&mut self,hwnd:isize){self.hwnd=hwnd;self.start_scan();}
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
-        let head=Rect::new(0.0,0.0,w,46.0);c.fill(head,0.0,look::MENU_SOLID);
-        c.text_fit(&self.title(),Rect::new(20.0,0.0,w-40.0,46.0),look::BODY,look::T1,Align::Start);
-        c.text_fit(&label(&self.path),Rect::new(20.0,50.0,w-40.0,38.0),Font::new(22.0,600),look::T1,Align::Start);
-        let tw=(w-40.0)/TABS.len() as f32;
-        for(i,name)in TABS.iter().enumerate(){button(c,f,TAB+i as Id,Rect::new(20.0+i as f32*tw,92.0,tw-4.0,32.0),name,if self.tab==i{Kind::Accent}else{Kind::Quiet});}
+        c.text_fit("Properties",Rect::new(14.0,4.0,w-28.0,26.0),Font::new(13.0,600),look::T1,Align::Start);
+        let tabs:Vec<usize>=if self.folder(){vec![0,3,2,4]}else{vec![0,2,1,4]};
+        let tw=(w-24.0)/tabs.len()as f32;
+        for(i,&tab)in tabs.iter().enumerate(){button(c,f,TAB+tab as Id,Rect::new(12.0+i as f32*tw,32.0,tw-3.0,29.0),TABS[tab],if self.tab==tab{Kind::Accent}else{Kind::Quiet});}
+        if self.tab==0&&self.editable(){
+            c.text_fit("Name",Rect::new(16.0,69.0,62.0,30.0),look::BODY,look::T2,Align::Start);
+            field::field(c,f,NAME,Rect::new(82.0,68.0,w-98.0,32.0),&mut self.name,"File or folder name");
+        }else{c.text_fit(&label(&self.path),Rect::new(16.0,68.0,w-32.0,32.0),Font::new(15.0,600),look::T1,Align::Start);}
         let rows=self.rows();let pages=rows.len().div_ceil(PAGE).max(1);self.page=self.page.min(pages-1);
-        let card=Rect::new(16.0,136.0,w-32.0,320.0);c.fill(card,12.0,look::CARD);
+        let card=Rect::new(12.0,108.0,w-24.0,232.0);c.fill(card,8.0,look::CARD);
         for(i,(k,v))in rows.iter().skip(self.page*PAGE).take(PAGE).enumerate(){
-            let y=140.0+i as f32*31.0;let kw=(w*0.34).clamp(112.0,170.0);
-            c.text_fit(k,Rect::new(28.0,y,kw-12.0,30.0),look::BODY,look::T2,Align::Start);
-            c.text_fit(v,Rect::new(28.0+kw,y,w-56.0-kw,30.0),look::BODY,look::T1,Align::Start);
+            let y=111.0+i as f32*25.0;let kw=(w*0.29).clamp(96.0,134.0);
+            c.text_fit(k,Rect::new(20.0,y,kw-7.0,24.0),look::BODY,look::T2,Align::Start);
+            let reserve=if self.tab==0&&!self.folder()&&k=="Opens with"{70.0}else{0.0};
+            c.text_fit(v,Rect::new(20.0+kw,y,w-40.0-kw-reserve,24.0),look::BODY,look::T1,Align::Start);
+            if reserve>0.0{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
         }
-        if pages>1{button(c,f,PREV,Rect::new(20.0,464.0,80.0,30.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-100.0,464.0,80.0,30.0),"Next",Kind::Quiet);c.text_fit(&format!("{} / {}",self.page+1,pages),Rect::new(110.0,464.0,w-220.0,30.0),look::BODY,look::T2,Align::Center)}
-        if self.tab==0&&pages==1{
-            if let Some(m)=&self.meta{
-                let a=m.file_attributes();
-                if m.is_dir()&&!self.scanning&&a&0x400==0{button(c,f,CALC,Rect::new(20.0,464.0,132.0,30.0),"Calculate size",Kind::Quiet);}
-                if a&0x400==0 {
-                    button(c,f,READONLY,Rect::new(160.0,464.0,142.0,30.0),if a&1!=0{"Read-only: on"}else{"Read-only: off"},Kind::Quiet);
-                    button(c,f,HIDDEN,Rect::new(310.0,464.0,120.0,30.0),if a&2!=0{"Hidden: on"}else{"Hidden: off"},Kind::Quiet);
-                }
-            }
+        if self.tab==0&&self.editable(){
+            let y=346.0;let bw=(w-35.0)/2.0;
+            if !self.folder(){button(c,f,READONLY,Rect::new(12.0,y,bw,28.0),if self.flags&1!=0{"☑ Read-only"}else{"☐ Read-only"},Kind::Quiet);}
+            else{button(c,f,CALC,Rect::new(12.0,y,bw,28.0),if self.scanning{"Calculating…"}else{"Recalculate size"},Kind::Quiet);}
+            button(c,f,HIDDEN,Rect::new(17.0+bw,y,bw,28.0),if self.flags&2!=0{"☑ Hidden"}else{"☐ Hidden"},Kind::Quiet);
+        }else if pages>1{
+            button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
+            c.text_fit(&format!("{} / {} · Read-only",self.page+1,pages),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
+        }else if self.tab!=0{
+            c.text_fit(match self.tab{2=>"Permission entries · Read-only",3=>"Share information · Read-only",4=>"Previous versions not implemented",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
-        button(c,f,COPY,Rect::new(20.0,h-48.0,116.0,30.0),"Copy details",Kind::Quiet);
-        button(c,f,REFRESH,Rect::new(144.0,h-48.0,94.0,30.0),"Refresh",Kind::Quiet);
-        button(c,f,CLOSE,Rect::new(w-112.0,h-48.0,92.0,30.0),"Close",Kind::Accent);
+        let y=h-42.0;
+        button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
+        button(c,f,REFRESH,Rect::new(84.0,y,74.0,30.0),"Refresh",Kind::Quiet);
+        if self.dirty(){button(c,f,APPLY,Rect::new(w-180.0,y,78.0,30.0),"Apply",Kind::Accent);}
+        button(c,f,CLOSE,Rect::new(w-94.0,y,82.0,30.0),"Close",if self.dirty(){Kind::Quiet}else{Kind::Accent});
     }
     fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
         match id{
             CLOSE=>cx.close_window(),
             COPY=>cx.set_clipboard_text(self.rows().iter().map(|(k,v)|format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n")),
-            REFRESH=>{self.refresh();self.scan=None;},
+            REFRESH=>{self.refresh();self.start_scan();},
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT=>self.page=(self.page+1).min(self.rows().len().div_ceil(PAGE).max(1)-1),
-            READONLY=>self.toggle(1,cx),HIDDEN=>self.toggle(2,cx),
-            CALC if !self.scanning=>{self.scanning=true;let p=self.path.clone();let hwnd=cx.hwnd();std::thread::spawn(move||{crate::fm::live::post_boxed(hwnd,SCAN,scan(p));});}
+            READONLY=>self.toggle(1),HIDDEN=>self.toggle(2),
+            CALC if !self.scanning=>self.start_scan(),
+            APPLY=>self.apply(cx),
+            DEFAULT_APPS=>{
+                // Use the already-installed Rust Settings association editor,
+                // not the one-time Open With launcher.
+                if let Some(exe)=winrust_common::installed(r"rust-settings\rust-settings.exe"){
+                    if std::process::Command::new(exe).spawn().is_err(){cx.toast("Could not open Rust Settings.",None);}
+                    else{cx.toast("Change the association in Apps → Default apps, then Refresh.",None);}
+                }else{cx.toast("Rust Settings is not installed.",None);}
+            }
             i if i>=TAB&&i<TAB+TABS.len() as Id=>{self.tab=(i-TAB)as usize;self.page=0;}
             _=>{}
         }cx.invalidate();
     }
-    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
-    fn message(&mut self,msg:u32,wp:usize,_:isize,cx:&mut Cx){if msg==SCAN{self.scan=Some(unsafe{*Box::from_raw(wp as *mut Scan)});self.scanning=false;cx.invalidate();}}
+    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
+    fn key(&mut self,vk:u32,mods:Mods,cx:&mut Cx)->bool{
+        if vk==0x1b{cx.close_window();return true}
+        if self.tab==0&&cx.focus==Some(NAME){
+            let ev=field::key(&mut self.name,cx,vk,mods,winrust_ui::anim::now_ms());
+            if ev==Ev::Enter{self.apply(cx);}if ev==Ev::Edited{self.extension_confirm=None;}
+            cx.invalidate();return ev.used();
+        }false
+    }
+    fn text(&mut self,s:&str,cx:&mut Cx){if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
+    fn message(&mut self,msg:u32,wp:usize,_:isize,cx:&mut Cx){if msg==SCAN{let(generation,scan)=unsafe{*Box::from_raw(wp as *mut (u64,Scan))};if generation==self.generation{self.scan=Some(scan);self.scanning=false;cx.invalidate();}}}
 }
-pub fn run(path:PathBuf){let code=run_window(Box::new(Props::new(path)),Options{class:"WinRustProperties",size:(650.0,565.0),icon:1,place_file:None});quit(code as u32);}
+
+pub fn run(path:PathBuf){let code=run_window(Box::new(Props::new(path)),Options{class:"WinRustProperties",size:(452.0,432.0),icon:1,place_file:None});quit(code as u32);}
 #[cfg(test)]
 mod tests{use super::*;#[test]fn flags_are_not_guessed(){assert_eq!(attrs(3),"Read-only, Hidden");assert_eq!(principal("BA"),"Administrators");assert_eq!(principal("S-1-5-21-1"),"S-1-5-21-1");}}
+
+#[cfg(test)]
+#[test]
+fn property_rename_rejects_path_components(){for n in ["", ".", "..", "a/b", "a\\b", "a:", "a.", "a "]{assert!(!valid_name(n),"{n}");}assert!(valid_name("New name.txt"));}
