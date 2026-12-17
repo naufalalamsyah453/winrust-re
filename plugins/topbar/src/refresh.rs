@@ -345,6 +345,9 @@ pub(crate) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
         _ => top() || known(),       // created, shown, hidden, cloaked, uncloaked, minimized, restored
     };
     if relevant && ev == 0x0016 { snapshots::capture(w, bar); }
+    if matches!(ev, 0x0003 | 0x0017) && GetForegroundWindow() == w {
+        queue_present_refresh(w);
+    }
     if relevant && !WIN_DIRTY.replace(true) {
         SetTimer(bar, 8, 30, None);
     }

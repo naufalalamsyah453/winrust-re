@@ -241,6 +241,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_ERASEBKGND => return 1,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_TIMER if wp == RESTORE_TIMER => restore_tick(hwnd),
+        WM_TIMER if wp == PRESENT_TIMER => present_tick(hwnd),
         WM_TIMER if wp == 2 => {
             KillTimer(hwnd, 2);
             let h = bars::of(hwnd).map_or(NONE, |b| b.hot.get());
@@ -554,6 +555,8 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         m if m == winrust_common::fg::WM_FORCE => winrust_common::fg::take_foreground(hwnd), // `fg::force` asks a window of ours this way
         WM_DESTROY if hwnd != BAR.load(Relaxed) as HWND => bars::destroyed(hwnd), // another bar's window went
         WM_DESTROY => {
+            cancel_present_refresh();
+            cancel_pending_restore();
             desks_win::bar_ends(); // closed for good: the other desktops' windows come back; a restart keeps them for the next bar
             pacing::set(hwnd as isize, false);
             bars::destroy_extra(); // the other bars, with their strips

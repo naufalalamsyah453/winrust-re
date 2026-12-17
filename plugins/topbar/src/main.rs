@@ -532,8 +532,10 @@ pub(crate) unsafe fn bring(w: HWND) {
     if IsWindow(w) == 0 { return; }
     if restore_pending(w) && IsIconic(w) != 0 { return; }
     cancel_pending_restore();
+    cancel_present_refresh();
     if IsIconic(w) == 0 {
         if GetForegroundWindow() != w { force_fg(w); }
+        queue_present_refresh(w);
         bars::invalidate_all();
         return;
     }
@@ -572,6 +574,7 @@ pub(crate) unsafe fn cancel_pending_restore() {
 
 pub(crate) unsafe fn minimize_from_bar(w: HWND) {
     cancel_pending_restore();
+    cancel_present_refresh();
     if IsWindow(w) != 0 && IsIconic(w) == 0 { ShowWindow(w, SW_MINIMIZE); }
     bars::invalidate_all();
 }
@@ -582,10 +585,12 @@ enum RestoreFollowup { Wait, Stop, Focus }
 // Do not post another show command: it can undo a subsequent minimize.
 // Only focus a restored window while the original foreground is unchanged.
 fn restore_followup(elapsed: u64, same_window: bool, minimized: bool, target_active: bool, foreground_unchanged: bool) -> RestoreFollowup {
-    if !same_window || target_active || !foreground_unchanged || elapsed >= u64::from(RESTORE_WAIT_MS) {
+    if !same_window || elapsed >= u64::from(RESTORE_WAIT_MS) || (!target_active && !foreground_unchanged) {
         RestoreFollowup::Stop
     } else if minimized {
         RestoreFollowup::Wait
+    } else if target_active {
+        RestoreFollowup::Stop
     } else {
         RestoreFollowup::Focus
     }
@@ -608,7 +613,74 @@ pub(crate) unsafe fn restore_tick(bar: HWND) {
             }
         }
     }
+    if same && IsIconic(p.w) == 0 && GetForegroundWindow() == p.w {
+        queue_present_refresh(p.w);
+    }
     bars::invalidate_all();
+}
+
+/// A foreground handle is not proof of a presented frame. On the affected Rust
+/// app hosts, request a fresh application frame and a real bar composition pass
+/// after the window manager's asynchronous activation has settled. No focus,
+/// geometry, opacity or z-order manipulation is needed here.
+pub(crate) const PRESENT_TIMER: usize = 0x5254;
+const PRESENT_DELAY_MS: u32 = 70;
+const PRESENT_RETRY_MS: u32 = 150;
+
+#[derive(Clone, Copy)]
+struct PendingPresent { w: HWND, tid: u32, pid: u32, remaining: u8 }
+
+thread_local! {
+    static PENDING_PRESENT: Cell<Option<PendingPresent>> = const { Cell::new(None) };
+}
+
+fn should_present(same: bool, active: bool, visible: bool, minimized: bool, remaining: u8) -> bool {
+    same && active && visible && !minimized && remaining != 0
+}
+
+pub(crate) unsafe fn cancel_present_refresh() {
+    PENDING_PRESENT.set(None);
+    let bar = BAR.load(Relaxed) as HWND;
+    if !bar.is_null() { KillTimer(bar, PRESENT_TIMER); }
+}
+
+pub(crate) unsafe fn queue_present_refresh(w: HWND) {
+    if w.is_null() || GetForegroundWindow() != w || IsIconic(w) != 0 || IsWindowVisible(w) == 0 { return; }
+    // Only our app hosts implement the private refresh message. Never send it
+    // to arbitrary third-party windows where WM_APP may have another meaning.
+    if GetPropW(w, wide("WinRust.ClientFrame").as_ptr()).is_null() { return; }
+    let mut pid = 0;
+    let tid = GetWindowThreadProcessId(w, &mut pid);
+    if tid == 0 { return; }
+    if PENDING_PRESENT.get().is_some_and(|p| p.w == w && p.tid == tid && p.pid == pid) { return; }
+    cancel_present_refresh();
+    let bar = BAR.load(Relaxed) as HWND;
+    if !bar.is_null() && SetTimer(bar, PRESENT_TIMER, PRESENT_DELAY_MS, None) != 0 {
+        PENDING_PRESENT.set(Some(PendingPresent { w, tid, pid, remaining: 2 }));
+    }
+}
+
+pub(crate) unsafe fn present_tick(bar: HWND) {
+    KillTimer(bar, PRESENT_TIMER);
+    let Some(mut p) = PENDING_PRESENT.take() else { return };
+    let mut pid = 0;
+    let tid = GetWindowThreadProcessId(p.w, &mut pid);
+    let same = IsWindow(p.w) != 0 && tid == p.tid && pid == p.pid
+        && !GetPropW(p.w, wide("WinRust.ClientFrame").as_ptr()).is_null();
+    if !should_present(same, GetForegroundWindow() == p.w, IsWindowVisible(p.w) != 0, IsIconic(p.w) != 0, p.remaining) { return; }
+
+    // A WM_PAINT invalidation alone can wait indefinitely behind other messages.
+    // Draw the bar now, commit its visual tree and synchronize with the DWM.
+    // The app receives a separate asynchronous refresh on its own UI thread.
+    PostMessageW(p.w, winrust_ui::window::WM_PRESENT_REFRESH, 0, 0);
+    redraw(bar);
+    winrust_ui::gfx::commit();
+    let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+
+    p.remaining -= 1;
+    if p.remaining != 0 && SetTimer(bar, PRESENT_TIMER, PRESENT_RETRY_MS, None) != 0 {
+        PENDING_PRESENT.set(Some(p));
+    }
 }
 
 /// How long a window gets to come back from `SwitchToThisWindow` before `bring` asks again, and how often it is looked at.
@@ -994,10 +1066,23 @@ mod tests {
         assert_eq!(look(50, true, true, false, true), F::Wait);
         assert_eq!(look(100, true, false, false, true), F::Focus);
         assert_eq!(look(100, true, false, true, false), F::Stop);
+        assert_eq!(look(100, true, true, true, false), F::Wait);
         assert_eq!(look(2000, true, true, false, true), F::Stop);
         assert_eq!(look(50, false, false, false, true), F::Stop);
         assert_eq!(look(50, true, false, false, false), F::Stop);
         assert_eq!(look(50, true, true, false, false), F::Stop);
+    }
+
+    #[test]
+    fn present_refresh_is_bounded_and_only_for_the_current_visible_window() {
+        use super::should_present as p;
+        assert!(p(true, true, true, false, 2));
+        assert!(p(true, true, true, false, 1));
+        assert!(!p(true, true, true, false, 0));
+        assert!(!p(false, true, true, false, 2));
+        assert!(!p(true, false, true, false, 2));
+        assert!(!p(true, true, false, false, 2));
+        assert!(!p(true, true, true, true, 2));
     }
 
     #[test]

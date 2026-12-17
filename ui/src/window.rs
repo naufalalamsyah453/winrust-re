@@ -86,6 +86,8 @@ const T_WAKE: usize = 1;
 const T_DUE: usize = 2;
 // A deferred compositor refresh after the window manager finishes showing or activating us.
 const T_RESHOW: usize = 3;
+/// Posted by the WinRust taskbar after a foreground/restore transition.
+pub const WM_PRESENT_REFRESH: u32 = WM_APP + 121;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const HT_CLIENT: LRESULT = 1;
 
@@ -712,6 +714,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             h.core.ask_redraw();
             None
         });
+        return 0;
+    }
+    if msg == WM_PRESENT_REFRESH {
+        // This message never activates, shows or moves a window.
+        if unsafe { GetForegroundWindow() == hwnd } {
+            event(hwnd, |h| { h.reshow(); None });
+        }
         return 0;
     }
     if msg == gfx::WM_HARDWARE {
@@ -1397,9 +1406,9 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
     }
 }
 
-/// Candidate compatibility mode for the app host only; taskbar/panels keep their own renderer.
+/// Native redirection remains an opt-in compatibility mode for the app host only.
 fn app_uses_dcomp(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.eq_ignore_ascii_case("dcomp"))
+    !value.is_some_and(|v| v.eq_ignore_ascii_case("native"))
 }
 
 /// Opens the window, runs the message loop until it closes, and returns the exit code. COM and the DPI awareness are set up
@@ -1412,9 +1421,9 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
     }
     style::follow_system();
     gfx::fast_start();
-    // Native redirected windows keep a DWM redirection bitmap even when the DComp
-    // visual of an active/restored app would go missing. Direct2D still draws on the GPU.
-    // Opt back into DComp for A/B diagnosis; WINRUST_ULW remains a force-fallback override.
+    // Keep the accelerated DirectComposition renderer by default. The native
+    // redirection fallback is still available for A/B diagnosis (WINRUST_APP_RENDERER=native).
+    // WINRUST_ULW remains a force-fallback override.
     let choice = std::env::var("WINRUST_APP_RENDERER").ok();
     let composed = app_uses_dcomp(choice.as_deref()) && gfx::compose_windows();
     if !composed { gfx::compose_off(); }
@@ -1509,10 +1518,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_renderer_defaults_to_native_and_dcomp_is_explicit() {
-        assert!(!app_uses_dcomp(None));
+    fn app_renderer_defaults_to_dcomp_with_native_opt_out() {
+        assert!(app_uses_dcomp(None));
         assert!(!app_uses_dcomp(Some("native")));
-        assert!(!app_uses_dcomp(Some("unknown")));
+        assert!(!app_uses_dcomp(Some("NATIVE")));
+        assert!(app_uses_dcomp(Some("unknown")));
         assert!(app_uses_dcomp(Some("dcomp")));
         assert!(app_uses_dcomp(Some("DCOMP")));
     }
