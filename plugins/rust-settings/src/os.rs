@@ -578,8 +578,8 @@ impl Os for Live {
     fn assoc_apps(&self, a: &Assoc) -> (Vec<DefApp>, Option<usize>) {
         sysx::assoc_apps(a)
     }
-    fn assoc_pick(&self, a: &Assoc, _i: usize, owner: isize, done: Note) {
-        sysx::assoc_pick(a, owner, done);
+    fn assoc_pick(&self, a: &Assoc, i: usize, owner: isize, done: Note) {
+        sysx::assoc_pick(a, i, owner, done);
     }
     fn own_default(&self, k: DefKind) -> String {
         sysx::own_default(k)

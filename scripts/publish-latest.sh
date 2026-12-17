@@ -18,7 +18,7 @@ replace=0
 if gh release view "$version" >/dev/null 2>&1; then
   previous="$(gh api "repos/$GH_REPO/git/ref/tags/$version" --jq .object.sha)"
   if [[ "$previous" != "$GITHUB_SHA" ]]; then
-    if [[ "$version" == v0.8.12 && "$previous" == fc0575ebc651e7c2bb39e4f0e70ef108e8f491a6 ]] &&
+    if [[ "$version" == v0.8.12 && "$previous" == f2a6566c1704f1cc69a15a5068e99b1b95023bf9 ]] &&
        [[ "$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.parents[0].sha')" == "$previous" ]]; then
       replace=1
     else

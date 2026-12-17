@@ -685,7 +685,7 @@ pub struct Assoc {
     pub protocol: bool,
 }
 
-/// An app Windows has registered for an association: its name and its exe's file name (lower case).
+/// An app Windows has registered for an association: its name and its executable path or registered handler identity.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DefApp {
     pub name: String,
@@ -723,7 +723,7 @@ pub fn defaults_rows() -> Vec<Group> {
     let mut head = Group::new(t!("Открыть в", "Open with", ja: "開くアプリ", pt: "Abrir com", zh: "打开方式"))
         .note(t!("Выберите приложение для каждого вида файлов", "Pick an app for each kind of file"))
         .extra(Extra::Search(String::new()))
-        .foot(t!("Выбор делается в параметрах Windows: они откроются по нажатию (Windows не даёт приложениям менять это самим).", "The choice is made in Windows\u{2019} settings, which open on a click (Windows lets no app change it on its own)."));
+        .foot(t!("Выбор делается в параметрах Windows: они откроются по нажатию (Windows не даёт приложениям менять это самим).", "Select an app, then confirm it in Windows Default apps. This list refreshes from the system."));
     if q.trim().is_empty() {
         head.rows = DefKind::ALL
             .iter()

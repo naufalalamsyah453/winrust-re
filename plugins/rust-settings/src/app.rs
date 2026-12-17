@@ -458,7 +458,7 @@ impl Settings {
         // a default app is Windows' to set: its own Default apps page opens and the user chooses there
         if let Some(a) = crate::def_assoc(op) {
             os().assoc_pick(&a, i, self.hwnd, note());
-            self.say(t!("Откроются параметры Windows: подтвердите выбор там", "Windows\u{2019} settings open: confirm the choice there"), cx);
+            self.say(t!("Откроются параметры Windows: подтвердите выбор там", "Confirm the selected application in Windows Default apps"), cx);
             self.read_page();
             cx.invalidate();
             return;
