@@ -53,6 +53,7 @@ mod syn {
     pub const DELETE: u32 = 0x8004;
     pub const CUT: u32 = 0x8005;
     pub const COPY: u32 = 0x8006;
+    pub const CHOOSE_APP: u32 = 0x8007;
 }
 
 /// The timer that drains the worker's answers, and how often (the worker reads a filling submenu again as often, for [`READS`]
@@ -271,6 +272,17 @@ impl Backend for Session {
             let (mut src, _) = self.src();
             menu::Source::verb(&mut src, id)
         };
+        // These verbs must not depend on Explorer's shell window or its OpenWith flyout.
+        if let [p] = self.paths.as_slice() {
+            if verb.eq_ignore_ascii_case("properties") && p.is_absolute() && !crate::recycle::is_bin(p) {
+                crate::properties(p);
+                return false;
+            }
+            if verb.eq_ignore_ascii_case("openas") && p.is_file() {
+                crate::choose_app(p);
+                return false;
+            }
+        }
         if special(&verb, &self.paths, &mut set_wallpaper) {
             return false;
         }
@@ -514,6 +526,7 @@ fn own_items(paths: &[PathBuf]) -> Vec<ShellItem> {
         open.flags = fl::DEFAULT;
         v.push(open);
         if runnable(&paths[0]) { v.push(ShellItem::new(syn::RUNAS, "runas", "Run as administrator")); }
+        if paths[0].is_file() { v.push(ShellItem::new(syn::CHOOSE_APP, "openas", "Choose another app")); }
     }
     v.push(ShellItem::new(syn::CUT, "cut", "Cut"));
     v.push(ShellItem::new(syn::COPY, "copy", "Copy"));
@@ -831,6 +844,7 @@ fn own(w: &dyn Win, hw: *mut c_void, s: &Live, id: u32) {
         syn::OPEN => for p in &s.paths { w.open(hw, p.clone()) },
         syn::RUNAS => if let [p] = s.paths.as_slice() { crate::run_as(hw, p) },
         syn::PROPS => if let [p] = s.paths.as_slice() { crate::properties(p) },
+        syn::CHOOSE_APP => if let [p] = s.paths.as_slice() { crate::choose_app(p) },
         syn::DELETE => {
             // the shell's own confirmation and undo, as the Delete key has them
             let _ = crate::sh::fileop(hw, crate::sh::Op::Delete, &s.paths, &s.dir);

@@ -71,6 +71,27 @@ pub(crate) fn viewer_for(p: &std::path::Path) -> Option<&'static str> {
 }
 
 pub(crate) fn properties(path: &Path) {
+    // Filesystem properties must not rely on a running Explorer shell.
+    if path.is_absolute() && !crate::recycle::is_bin(path) && crate::zipx::split_zip(path).is_none() {
+        return open_dialog("--file-properties", path);
+    }
+    native_properties(path);
+}
+
+pub(crate) fn choose_app(path: &Path) {
+    if path.is_file() {
+        open_dialog("--choose-app", path);
+    }
+}
+
+fn open_dialog(mode: &str, path: &Path) {
+    if let Err(e) = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(mode).arg(path).spawn()) {
+        warn(std::ptr::null_mut(), &format!("Could not open WinRust dialog: {e}"));
+    }
+}
+
+/// Shell-only namespace items and explicitly requested advanced Windows properties.
+pub(crate) fn native_properties(path: &Path) {
     let (f, v) = (w(&path.to_string_lossy()), w("properties"));
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;

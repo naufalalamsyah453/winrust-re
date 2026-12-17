@@ -40,6 +40,7 @@ mod watch; // a folder watcher: the window and the desktop list the folder again
 mod fm; // the file manager window (winrust-ui): tabs, toolbar, sidebar, table, preview
 mod rows; // a folder's rows: listing, order, date groups, the texts of the columns
 mod files; // open, run as administrator, properties, new, paste; files out of a .zip
+mod filedialogs; // WinRust-owned Properties and Open with windows
 mod gate; // one start at a time for a file, and whether it is still starting
 mod search; // the rust-search services, or a walk of the folder
 mod sh; // the shell through COM: file operations, the clipboard, drag and drop
@@ -156,6 +157,12 @@ fn main() {
     // The renders, the benchmark and the self-tests come first of all: they run on a made-up machine (no folder of this one is read,
     // nothing is changed), and the window they make is never the desktop.
     let args: Vec<String> = env::args().skip(1).collect();
+    if let [mode, path] = args.as_slice() {
+        if matches!(mode.as_str(), "--file-properties" | "--choose-app") {
+            filedialogs::run(mode == "--choose-app", PathBuf::from(path));
+            return;
+        }
+    }
     if args.first().map(String::as_str) == Some("--settings") {
         // the desktop's helper for a Windows Settings page: it must not be the desktop process, which the lend ends
         return winrust_common::settings::open_and_wait(args.get(1).map_or("", String::as_str));
