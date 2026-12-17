@@ -70,6 +70,9 @@ pub const SHADOW_DY: f32 = 40.0;
 pub fn paint_shadow(c: &mut Canvas<'_>, w: f32, h: f32) {
     let r = Rect::new(SHADOW_PAD, SHADOW_PAD, w, h);
     c.shadow(r, RADIUS, SHADOW_DY, 100.0, Rgba::css(0, 0, 0, 0.55));
+    // A CSS outer shadow must not cover the application's interior even if the
+    // main composition visual is temporarily missing during a restore.
+    c.erase_rounded(r, RADIUS);
     c.ring(r.inset(-1.0), RADIUS + 1.0, 1.0, Rgba::css(0, 0, 0, 0.6));
 }
 
@@ -271,11 +274,13 @@ impl Host {
             if !self.surf.show(whwnd(self.hwnd)) {
                 self.lost = true;
             }
-            self.sync_shadow();
             gfx::commit();
             if !self.surf.is_current() {
                 self.lost = true;
             }
+            // Publish a shadow only after the main frame has been submitted.
+            self.sync_shadow();
+            gfx::commit();
         } else {
             let round = !self.core.maximized && !self.core.tiled;
             let rgn = Rgn { x: 0, y: 0, w, h, r: (RADIUS * s).round() as i32 };
@@ -319,7 +324,9 @@ impl Host {
             return;
         }
         // SAFETY: plain queries on our own windows.
-        let show = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 && IsZoomed(self.hwnd) == 0 } && self.stand != Stand::Full && !tiled(self.hwnd);
+        let show = self.presentation_ready()
+            && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 && IsZoomed(self.hwnd) == 0 }
+            && self.stand != Stand::Full && !tiled(self.hwnd);
         if !show {
             if self.shadow_shown {
                 // SAFETY: hiding our own window.
@@ -346,11 +353,24 @@ impl Host {
             let _ = self.gfx.paint(&mut self.shadow_surf, key.0, key.1, |c| paint_shadow(c, dw, dh));
             self.shadow_key = key;
         }
-        let _ = self.shadow_surf.present(whwnd(self.shadow), x - pad, y - pad, 255);
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | if self.shadow_shown { 0 } else { SWP_SHOWWINDOW };
-        // SAFETY: z-order of our own windows: right under the window it belongs to.
-        unsafe { SetWindowPos(self.shadow, self.hwnd, 0, 0, 0, 0, flags) };
-        self.shadow_shown = true;
+        if !self.shadow_surf.present(whwnd(self.shadow), x - pad, y - pad, 255) {
+            unsafe { ShowWindow(self.shadow, SW_HIDE); }
+            self.shadow_shown = false;
+            return;
+        }
+        // Avoid a redundant z-order mutation on every redraw; position it only
+        // if it is not already immediately below the main window.
+        unsafe {
+            if IsWindowVisible(self.shadow) == 0 || GetWindow(self.hwnd, GW_HWNDNEXT) != self.shadow {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+                if SetWindowPos(self.shadow, self.hwnd, 0, 0, 0, 0, flags) == 0 {
+                    ShowWindow(self.shadow, SW_HIDE);
+                    self.shadow_shown = false;
+                    return;
+                }
+            }
+            self.shadow_shown = IsWindowVisible(self.shadow) != 0;
+        }
     }
 
     /// Windows' dark mode for what it draws (the system menu); follows the mode of the app.

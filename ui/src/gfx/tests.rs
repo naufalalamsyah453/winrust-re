@@ -67,6 +67,20 @@ fn round_corners_cut_the_four_corners_and_nothing_else() {
 }
 
 #[test]
+fn application_shadow_never_dims_the_window_interior() {
+    let mut g = gfx();
+    let mut s = Surface::new();
+    let (w, h) = crate::window::shadow_extent(640.0, 440.0);
+    let (w, h) = (w as i32, h as i32);
+    g.paint(&mut s, w, h, |c| crate::window::paint_shadow(c, 640.0, 440.0)).expect("shadow frame");
+    let a = |x: usize, y: usize| s.pixels()[y * w as usize + x] >> 24;
+    let p = crate::window::SHADOW_PAD as usize;
+    assert_eq!(a(p + 320, p + 220), 0, "the center must be completely transparent");
+    assert_eq!(a(p + 80, p + 80), 0, "the body must be transparent");
+    assert!(a(p + 320, p + 450) > 0, "the exterior shadow remains visible");
+}
+
+#[test]
 fn a_new_scale_draws_the_next_frame_at_the_new_size() {
     let mut g = gfx();
     let mut s = Surface::new();

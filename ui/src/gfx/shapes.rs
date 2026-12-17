@@ -204,6 +204,19 @@ impl Canvas<'_> {
         }
     }
 
+    /// Erases the inside of a rounded rectangle, preserving the surrounding pixels.
+    /// Unlike an ordinary transparent fill, COPY replaces the destination alpha.
+    pub(crate) fn erase_rounded(&mut self, r: Rect, radius: f32) {
+        if r.w <= 0.0 || r.h <= 0.0 { return; }
+        let ctx = self.dev().cur.clone();
+        let b = self.brush(Rgba::TRANSPARENT);
+        unsafe {
+            ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }, &b);
+            ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        }
+    }
+
     /// Makes what lies outside the rounded rectangle `r` (inside the box `r`) transparent, antialiased: the round corners of a
     /// window drawn square. `r` is where the corners are; nothing outside the box is touched.
     pub fn round_corners(&mut self, r: Rect, radius: f32) {
