@@ -4,6 +4,7 @@ use winrust_common::{reg, wide_os};
 use winrust_ui::{core::App, frame::{Button,Cx,Frame,Id,Mods}, gfx::{Align,Canvas,Font,Rect}, widgets::{button::{button,Kind},field,field_model::{Ev,TextField},look}, window::{Options,run as run_window,quit}};
 type Rows = Vec<(String,String)>;
 mod acl;
+mod shares;
 const TABS: [&str;5] = ["General","Details","Security","Sharing","Versions"];
 const TAB: Id = 30;
 const CLOSE: Id = 10;
@@ -32,6 +33,12 @@ const ACL_EDIT:Id=100;
 const ACL_RIGHT:Id=120;
 const ACL_SAVE:Id=130;
 const ACL_CANCEL:Id=131;
+const SHARE_CREATE:Id=140;
+const SHARE_REMOVE:Id=150;
+const SHARE_NAME:Id=160;
+const SHARE_CONFIRM:Id=161;
+const SHARE_CANCEL:Id=162;
+const SHARE_MESSAGE:u32=0x8000+54;
 fn attribute_change(current:u32,original:u32,desired:u32,dir:bool)->u32{
     let mask=(original^desired)&(if dir{EDITABLE_FLAGS&!1}else{EDITABLE_FLAGS});
     let a=(current&0x3127&!mask)|(desired&mask);
@@ -120,27 +127,6 @@ fn version(p:&Path)->Rows{
 fn principal(s:&str)->String{
     match s {"BA"=>"Administrators","BU"=>"Users","SY"=>"SYSTEM","WD"=>"Everyone","AU"=>"Authenticated users","CO"=>"Creator owner","OW"=>"Owner rights","BG"=>"Guests",_=>s}.to_owned()
 }
-fn sharing(p:&Path)->Rows{
-    if !p.is_dir(){return vec![row("Sharing","Files inherit access through their containing share.")]}
-    let root=r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Shares";
-    let mut out=Vec::new();
-    let target=p.to_string_lossy();
-    for (name,ty,b) in reg::values(root){
-        if ty!=7{continue}
-        let words:Vec<u16>=b.chunks_exact(2).map(|c|u16::from_le_bytes([c[0],c[1]])).collect();
-        let v=String::from_utf16_lossy(&words);
-        for path in v.split('\0').filter_map(|x|x.strip_prefix("Path=")){
-            if path.trim_end_matches('\\').eq_ignore_ascii_case(target.trim_end_matches('\\')){
-                out.push(row("Persistent SMB share",format!(r"\\{}\{}",std::env::var("COMPUTERNAME").unwrap_or_default(),name)));
-            }
-        }
-    }
-    if out.is_empty(){out.push(row("Persistent SMB shares","No matching explicit share found in the local registry."))}
-    out.push(row("Scope","Does not enumerate administrative, temporary or parent shares."));
-    out
-}
-
-
 use windows_sys::Win32::Foundation::{FILETIME,SYSTEMTIME};
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 struct TimeStamp{volume:u32,index:u64,created:u64,modified:u64,accessed:u64}
@@ -210,13 +196,16 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
     Ok(())
 }
 
-struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<Scan>,scanning:bool,details:Rows,security:Result<acl::Snapshot,String>,sharing:Rows,allocation:Option<u64>,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>}
+enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
+enum ShareEdit{Create(TextField),Remove(shares::Share)}
+enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
+struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<Scan>,scanning:bool,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,allocation:Option<u64>,
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool}
 
 impl Props{
     fn new(path:PathBuf)->Self{
-        let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scanning:false,details:Vec::new(),security:Err("Permissions not read".into()),sharing:Vec::new(),allocation:None,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None};
+        let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scanning:false,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,allocation:None,
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,share_edit:None,share_generation:0,share_working:false};
         p.refresh();p
     }
     fn refresh(&mut self){
@@ -225,7 +214,7 @@ impl Props{
         self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&EDITABLE_FLAGS);self.flags=self.original_flags;
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.allocation=self.meta.as_ref().filter(|m|m.is_file()&&m.file_attributes()&0x400==0).and_then(|_|allocated(&self.path));
-        self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=acl::inspect(&self.path);self.sharing=sharing(&self.path);
+        self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=acl::inspect(&self.path);self.share_generation=self.share_generation.wrapping_add(1);self.sharing=ShareState::Idle;self.share_edit=None;
     }
     fn rows(&self)->Rows{
         let Some(m)=&self.meta else{return vec![row("Error","File or folder is unavailable.")]};
@@ -241,7 +230,12 @@ impl Props{
                 row("Attributes",attrs((a&!EDITABLE_FLAGS)|self.flags))],
             1=>{let mut r=vec![row("Full path",self.path.display().to_string()),row("Name",label(&self.path)),row("Extension",self.path.extension().map_or("—".into(),|s|s.to_string_lossy().into_owned())),row("Logical bytes",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|s.bytes.to_string())}else{m.len().to_string()}),row("Attributes",attrs(a)),row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time()))];r.extend(self.details.clone());r},
             2=>match &self.security{Ok(snapshot)=>snapshot.rows(),Err(e)=>vec![row("Permissions",e.clone())]},
-            3=>self.sharing.clone(),
+            3=>match &self.sharing{
+                ShareState::Idle=>vec![row("Sharing","Select Refresh to query active SMB shares.")],
+                ShareState::Loading=>vec![row("Sharing","Checking local SMB shares…")],
+                ShareState::Ready(info)=>info.rows(),
+                ShareState::Error(err)=>vec![row("Sharing","Live SMB information is unavailable."),row("Reason",err.clone())],
+            },
             _=>vec![row("Previous versions","Snapshot and File History enumeration is not implemented."),row("Note","This does not mean there are no backups.")],
         }
     }
@@ -253,6 +247,44 @@ impl Props{
         if self.hwnd==0||!self.meta.as_ref().is_some_and(|m|m.is_dir()&&m.file_attributes()&0x400==0){return}
         self.scanning=true;let p=self.path.clone();let hwnd=self.hwnd;let generation=self.generation;
         std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,SCAN,(generation,scan(p))));
+    }
+    fn start_shares(&mut self){
+        if self.hwnd==0||self.tab!=3||!self.folder()||self.share_working{return}
+        self.share_generation=self.share_generation.wrapping_add(1);
+        self.sharing=ShareState::Loading;let p=self.path.clone();let hwnd=self.hwnd;let generation=self.share_generation;
+        std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,SHARE_MESSAGE,(generation,ShareMessage::Inspected(shares::inspect(&p)))));
+    }
+    fn share_row(&self,row:usize)->Option<usize>{
+        if self.tab!=3||self.share_working||self.dirty(){return None}
+        let ShareState::Ready(info)=&self.sharing else{return None};
+        info.removable_row(row)
+    }
+    fn new_share(&mut self,cx:&mut Cx){
+        if self.tab!=3||self.dirty()||self.share_working||!matches!(&self.sharing,ShareState::Ready(_)){return}
+        let mut name=TextField::new();name.set_text(&shares::suggestion(&label(&self.path)));
+        self.share_edit=Some(ShareEdit::Create(name));cx.invalidate();
+    }
+    fn remove_share(&mut self,row:usize,cx:&mut Cx){
+        let Some(i)=self.share_row(row)else{return};
+        let ShareState::Ready(info)=&self.sharing else{return};
+        self.share_edit=Some(ShareEdit::Remove(info.shares[i].clone()));cx.invalidate();
+    }
+    fn confirm_share(&mut self,cx:&mut Cx){
+        if self.share_working||self.dirty(){return}
+        if let Some(ShareEdit::Create(field))=&self.share_edit{
+            if !shares::valid_name(&field.text){cx.toast("Use 1–64 letters, digits, underscore or hyphen.",None);return}
+        }
+        let ShareState::Ready(info)=&self.sharing else{return};
+        let info=info.clone();let Some(edit)=self.share_edit.take()else{return};
+        // Move only plain data to the worker; no UI or handle borrowed across threads.
+        let action=match edit{ShareEdit::Create(field)=>Ok(field.text),ShareEdit::Remove(share)=>Err(share)};
+        self.share_working=true;self.share_generation=self.share_generation.wrapping_add(1);
+        let generation=self.share_generation;let hwnd=self.hwnd;let path=self.path.clone();
+        std::thread::spawn(move||{
+            let result=match action{Ok(name)=>shares::create(&path,&info,&name),Err(share)=>shares::remove(&path,&info,&share)};
+            let latest=shares::inspect(&path);
+            crate::fm::live::post_boxed(hwnd,SHARE_MESSAGE,(generation,ShareMessage::Done(result,latest)));
+        });cx.invalidate();
     }
     fn toggle(&mut self,mask:u32){
         if self.editable()&&!(mask==1&&self.folder()){self.flags^=mask;}
@@ -337,7 +369,7 @@ impl Props{
                 cx.toast(format!("Attributes not saved: {}",std::io::Error::last_os_error()),None);return
             }
         }
-        self.refresh();cx.toast("Properties saved.",None);
+        self.refresh();self.start_shares();cx.toast("Properties saved.",None);
     }
 
 }
@@ -350,6 +382,40 @@ impl App for Props{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        if self.share_working{
+            c.text_fit("Updating SMB share…",Rect::new(16.0,14.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit("Waiting for Windows to complete and verify the request.",Rect::new(16.0,65.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,96.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
+            return
+        }
+        if let Some(edit)=&mut self.share_edit{
+            let ShareState::Ready(info)=&self.sharing else{return};
+            let create=matches!(&*edit,ShareEdit::Create(_));
+            c.text_fit(if create{"Create SMB share"}else{"Remove SMB share"},Rect::new(16.0,12.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit("Folder",Rect::new(16.0,56.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(&info.target.path,Rect::new(16.0,80.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            match edit{
+                ShareEdit::Create(field)=>{
+                    c.text_fit("Share name",Rect::new(16.0,116.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+                    field::field(c,f,SHARE_NAME,Rect::new(16.0,143.0,w-32.0,34.0),field,"Share name");
+                    c.text_fit(&shares::unc(&field.text),Rect::new(16.0,183.0,w-32.0,25.0),look::BODY,look::T1,Align::Start);
+                    c.text_fit("Read and execute · current Windows account only",Rect::new(16.0,215.0,w-32.0,25.0),look::BODY,look::T1,Align::Start);
+                    c.text_fit(&info.sid,Rect::new(16.0,243.0,w-32.0,25.0),look::BODY,look::T2,Align::Start);
+                    c.text_fit("NTFS permissions still apply.",Rect::new(16.0,278.0,w-32.0,25.0),look::BODY,look::T2,Align::Start);
+                    c.text_fit("No firewall or Windows service changes.",Rect::new(16.0,306.0,w-32.0,25.0),look::BODY,look::T2,Align::Start);
+                }
+                ShareEdit::Remove(share)=>{
+                    c.text_fit(&shares::unc(&share.name),Rect::new(16.0,130.0,w-32.0,34.0),Font::new(17.0,600),look::T1,Align::Start);
+                    c.text_fit("Remove network access via this share.",Rect::new(16.0,178.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+                    c.text_fit("The folder and its files will not be deleted.",Rect::new(16.0,211.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
+                    c.text_fit("Active connections are rechecked before removal.",Rect::new(16.0,244.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
+                    c.text_fit("A connection could still arrive during removal.",Rect::new(16.0,277.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
+                }
+            }
+            button(c,f,SHARE_CANCEL,Rect::new(w-224.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            button(c,f,SHARE_CONFIRM,Rect::new(w-120.0,h-46.0,104.0,30.0),if create{"Create share"}else{"Remove share"},Kind::Accent);
+            return
+        }
         if let Some(edit)=&self.acl_edit{
             c.text_fit("Edit explicit Allow permissions",Rect::new(16.0,10.0,w-32.0,32.0),Font::new(18.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,48.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
@@ -396,11 +462,13 @@ impl App for Props{
             let change_app=self.tab==0&&!self.folder()&&k=="Opens with";
             let edit_time=if self.tab==0&&self.editable(){TimeField::from_label(k)}else{None};
             let edit_acl=self.acl_row(self.page*PAGE+i).is_some();
-            let reserve=if change_app||edit_time.is_some()||edit_acl{70.0}else{0.0};
+            let remove_share=self.share_row(self.page*PAGE+i).is_some();
+            let reserve=if change_app||edit_time.is_some()||edit_acl||remove_share{70.0}else{0.0};
             c.text_fit(v,Rect::new(20.0+kw,y,w-40.0-kw-reserve,24.0),look::BODY,look::T1,Align::Start);
             if change_app{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if let Some(kind)=edit_time{button(c,f,kind.id(),Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
             if edit_acl{button(c,f,ACL_EDIT+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
+            if remove_share{button(c,f,SHARE_REMOVE+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Remove…",Kind::Quiet);}
         }
         if self.tab==0&&self.editable(){
             let y=346.0;let bw=(w-30.0)/4.0;
@@ -411,17 +479,24 @@ impl App for Props{
             button(c,f,SYSTEM,Rect::new(18.0+3.0*bw,y,bw,28.0),if self.flags&4!=0{"☑ System"}else{"☐ System"},Kind::Quiet);
         }else if pages>1{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
-            c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
+            c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Share information · Read-only",4=>"Previous versions not implemented",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Exact local folder shares · not parent shares",4=>"Previous versions not implemented",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
         button(c,f,REFRESH,Rect::new(84.0,y,74.0,30.0),"Refresh",Kind::Quiet);
+        if self.tab==3&&!self.dirty()&&matches!(&self.sharing,ShareState::Ready(_)){button(c,f,SHARE_CREATE,Rect::new(164.0,y,106.0,30.0),"New share…",Kind::Accent);}
         if self.dirty(){button(c,f,APPLY,Rect::new(w-180.0,y,78.0,30.0),"Apply",Kind::Accent);}
         button(c,f,CLOSE,Rect::new(w-94.0,y,82.0,30.0),"Close",if self.dirty(){Kind::Quiet}else{Kind::Accent});
     }
     fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
+        if self.share_working{return}
+        if self.share_edit.is_some(){
+            if b!=Button::Left{return}
+            match id{SHARE_CONFIRM=>self.confirm_share(cx),SHARE_CANCEL=>{self.share_edit=None;cx.invalidate();},_=>{}}
+            return
+        }
         if self.acl_edit.is_some(){
             if b!=Button::Left{return}
             match id{
@@ -436,13 +511,15 @@ impl App for Props{
         }
         if self.time_edit.is_some(){match id{SAVE_TIME=>self.save_timestamp(cx),CANCEL_TIME=>{self.time_edit=None;cx.invalidate();},_=>{}}return}
         match id{
+            SHARE_CREATE if b==Button::Left=>self.new_share(cx),
+            i if b==Button::Left&&(SHARE_REMOVE..SHARE_REMOVE+PAGE as Id).contains(&i)=>self.remove_share(self.page*PAGE+(i-SHARE_REMOVE)as usize,cx),
             i if b==Button::Left&&(ACL_EDIT..ACL_EDIT+PAGE as Id).contains(&i)=>self.open_acl(self.page*PAGE+(i-ACL_EDIT)as usize,cx),
             EDIT_MODIFIED=>self.edit_timestamp(TimeField::Modified,cx),
             EDIT_CREATED=>self.edit_timestamp(TimeField::Created,cx),
             EDIT_ACCESSED=>self.edit_timestamp(TimeField::Accessed,cx),
             CLOSE=>cx.close_window(),
             COPY=>cx.set_clipboard_text(self.rows().iter().map(|(k,v)|format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n")),
-            REFRESH=>{self.refresh();self.start_scan();},
+            REFRESH=>{self.refresh();self.start_scan();self.start_shares();},
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT=>self.page=(self.page+1).min(self.rows().len().div_ceil(PAGE).max(1)-1),
             READONLY=>self.toggle(1),HIDDEN=>self.toggle(2),ARCHIVE=>self.toggle(32),SYSTEM=>self.toggle(4),
@@ -456,12 +533,20 @@ impl App for Props{
                     else{cx.toast("Select the file extension in Default apps, then Refresh.",None);}
                 }else{cx.toast("Rust Settings is not installed.",None);}
             }
-            i if i>=TAB&&i<TAB+TABS.len() as Id=>{self.tab=(i-TAB)as usize;self.page=0;}
+            i if i>=TAB&&i<TAB+TABS.len() as Id=>{self.tab=(i-TAB)as usize;self.page=0;if self.tab==3&&matches!(&self.sharing,ShareState::Idle){self.start_shares();}}
             _=>{}
         }cx.invalidate();
     }
-    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if id==TIME_FIELD{edit.field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}else if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
+    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if self.share_working{return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field)=edit{if id==SHARE_NAME{field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}return}if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if id==TIME_FIELD{edit.field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}else if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
     fn key(&mut self,vk:u32,mods:Mods,cx:&mut Cx)->bool{
+        if self.share_working{return true}
+        if self.share_edit.is_some(){
+            if vk==0x1b{self.share_edit=None;cx.invalidate();return true}
+            if cx.focus==Some(SHARE_NAME){if let Some(ShareEdit::Create(field))=&mut self.share_edit{
+                let ev=field::key(field,cx,vk,mods,winrust_ui::anim::now_ms());cx.invalidate();return ev.used()
+            }}
+            return false
+        }
         if self.acl_edit.is_some(){if vk==0x1b{self.acl_edit=None;cx.invalidate();return true}return false}
         if self.time_edit.is_some(){
             if vk==0x1b{self.time_edit=None;cx.invalidate();return true}
@@ -478,8 +563,24 @@ impl App for Props{
             cx.invalidate();return ev.used();
         }false
     }
-    fn text(&mut self,s:&str,cx:&mut Cx){if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
-    fn message(&mut self,msg:u32,wp:usize,_:isize,cx:&mut Cx){if msg==SCAN{let(generation,scan)=unsafe{*Box::from_raw(wp as *mut (u64,Scan))};if generation==self.generation{self.scan=Some(scan);self.scanning=false;cx.invalidate();}}}
+    fn text(&mut self,s:&str,cx:&mut Cx){if self.share_working{return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field)=edit{if cx.focus==Some(SHARE_NAME){field::text(field,s,winrust_ui::anim::now_ms());cx.invalidate();}}return}if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
+    fn message(&mut self,msg:u32,wp:usize,_:isize,cx:&mut Cx){
+        if msg==SCAN{let(generation,scan)=unsafe{*Box::from_raw(wp as *mut (u64,Scan))};if generation==self.generation{self.scan=Some(scan);self.scanning=false;cx.invalidate();}}
+        else if msg==SHARE_MESSAGE{
+            let(generation,message)=unsafe{*Box::from_raw(wp as *mut (u64,ShareMessage))};
+            if generation!=self.share_generation{return}
+            let latest=match message{
+                ShareMessage::Inspected(result)=>result,
+                ShareMessage::Done(result,latest)=>{
+                    self.share_working=false;self.page=0;
+                    match result{Ok(note)=>cx.toast(note,None),Err(err)=>cx.toast(err,None)}
+                    latest
+                }
+            };
+            self.sharing=match latest{Ok(info)=>ShareState::Ready(info),Err(error)=>ShareState::Error(error)};
+            cx.invalidate();
+        }
+    }
 }
 
 pub fn run(path:PathBuf){let code=run_window(Box::new(Props::new(path)),Options{class:"WinRustProperties",size:(452.0,432.0),icon:1,place_file:None});quit(code as u32);}

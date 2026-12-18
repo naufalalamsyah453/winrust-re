@@ -149,7 +149,27 @@ replace the signed latest release until all required acceptance gates pass.
   reported, not blindly rolled back. Null/empty DACLs, inherited/deny/
   conditional or object ACEs, owner changes, new/removed entries, directory
   ACLs, inheritance changes and remote paths are not editable in this
-  increment. Snapshot enumeration and share management are still pending.
+  increment. Sharing now queries active local SMB shares (level 502) on a
+  background worker rather than inferring live state from registry entries.
+  It exposes only exact same-folder matches on fixed local NTFS, checks
+  folder identity and current token SID, reports unavailable Server service,
+  denied access or incomplete enumeration, and does not infer absence from
+  failed reads. The first management increment creates an explicitly
+  confirmed ordinary named share with a non-null DACL granting read/execute
+  only to the current process's Windows account SID (NTFS ACLs still apply);
+  existing shares cannot be overwritten. Only an idle, exact-path share
+  marked WinRust-managed with the same restrictive descriptor and account
+  may be removed after explicit confirmation; refuse active connections and
+  re-check the name, folder, descriptor and connection count immediately
+  before removal. Local directory handles are checked and held during
+  mutations; NetShareDel has no atomic compare/delete or connection veto so
+  a competing connection or share change can still race the check. Both
+  mutations verify the result; uncertain results are reported, not blindly
+  rolled back. No firewall, service, NTFS or privilege/elevation changes.
+  Other shares, parent/DFS/remote/cluster shares, roots, long-path folders,
+  arbitrary account selection and arbitrary share ACL editing remain out
+  of scope for this increment. Real authenticated share create/remove
+  tests are still required. Snapshot/File History enumeration is pending.
 - [ ] MTP/PTP browsing and transfer (requires physical phone).
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;
@@ -239,7 +259,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Recovery Manager | From More in the parent or recovery folder, inspect previous/incoming and retained-original slots, search hints, copy plan/hint text, recover a file to an explicit unused path. Verify original and recovered bytes, refusal of an existing output, changed/replaced source and slot folder, links, missing/partial plan, virtual folders and a failed copy. Confirm/cancel exact reviewed paths; restore one original on same volume and verify identity and named streams. Cleanup requires a distinct equal comparison copy outside recovery; test equal-length mismatch, locked source, missing copy, named streams on either file, and retained sibling/plan. No recursive or automated purge, metadata not compared. |
 | Large folder merge | Use scratch trees around 1,024, 10,000 and 42,807 files including many subfolders, large files, duplicate leaf names, matching folders, and mixed conflicts. Record scan/staging/verification/finalization times and peak memory, search for paths, test filtered Keep/Replace and page navigation, and verify byte/item counts and recovery maps. Test changed siblings and ancestors, late arrivals, cancellation during staging, rollback and cap/path-budget refusal. No publishing until physical-volume and real desktop checks pass. |
 | Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count and clear-queue. Modify a waiting source or replace its destination directory: it must be skipped. Confirm cut/delete are not silently queued. |
-| Properties | Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. On a disposable ordinary NTFS file, edit one explicit Allow ACE data right, verify the exact SID, other ACE bytes, owner/group and content stay unchanged; deny stale and unsupported writes. Verify denied WRITE_DAC and cancel on the real desktop. |
+| Properties | Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. On a disposable ordinary NTFS file, edit one explicit Allow ACE data right, verify the exact SID, other ACE bytes, owner/group and content stay unchanged; deny stale and unsupported writes. Verify denied WRITE_DAC and cancel on the real desktop. Query SMB with Server available/unavailable and with denied management rights; on a disposable folder create a unique current-account read-only share, confirm read works and remote writes are denied, duplicate name is refused, another account cannot use it, then remove after all connections close. Confirm file contents and NTFS ACL unchanged; do not run network mutations in CI. |
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
 | USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
 | Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. |
