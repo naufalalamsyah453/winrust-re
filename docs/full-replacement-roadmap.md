@@ -21,9 +21,15 @@ replace the signed latest release until all required acceptance gates pass.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
   versions and sharing with capability/permission checks.
 - [ ] MTP/PTP browsing and transfer (requires physical phone).
-- [ ] Network discovery/SMB.
-- [ ] Safe removal of removable disks; do not force removal or disable devices
-  (requires physical USB device and veto/in-use tests).
+- [ ] Network discovery/SMB: first increment replaces drive mapping with a
+  WinRust dialog for explicit SMB shares using current Windows credentials;
+  alternate credentials use the opt-in system wizard. Discovery, unmapping UI
+  and real authenticated SMB testing remain outstanding.
+- [ ] Safe removal: first increment uses Configuration Manager with an exact
+  removable-disk match, refuses the Windows disk, multi-letter devices and
+  active transfers, displays PnP rejection; never force removal or disable
+  devices. Fixed USB disks and multi-volume selection are still missing.
+  Requires real USB device and veto/in-use tests.
 - [ ] Open/save/select-folder dialog integrations for supported applications;
   third-party apps may retain their own dialog.
 

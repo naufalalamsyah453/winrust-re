@@ -517,11 +517,9 @@ impl App for Fm {
                     if b == Button::Middle { self.tab_open(p, cx) } else { self.go(p, cx) }
                 }
             }
-            i if (ID_EJECT..ID_EJECT + 40).contains(&i) => {
-                if let Some(d) = self.places.drives.get((i - ID_EJECT) as usize).map(|d| d.root.clone()) {
+            i if (ID_EJECT..ID_EJECT + 40).contains(&i) && b==Button::Left => {
+                if let Some(d) = self.places.drives.get((i - ID_EJECT) as usize).filter(|d|d.removable).map(|d| d.root.clone()) {
                     self.be.run(self.hwnd, Do::Eject(d));
-                    // ejecting itself comes in the next part of the redesign; until then the notification area's "Safely remove" does it
-                    cx.toast(winrust_common::t!("Извлечение скоро появится: пока используйте значок в области уведомлений", "Eject is coming soon: use the tray icon for now", ja: "取り出しは近日対応: 今は通知領域のアイコンを使ってください", pt: "Ejetar em breve: use o ícone da bandeja por enquanto", zh: "弹出功能即将推出：请先使用托盘图标"), None);
                 }
             }
             ID_JOB_CANCEL if b == Button::Left && self.job.is_some() => self.be.run(self.hwnd, Do::JobCancel),

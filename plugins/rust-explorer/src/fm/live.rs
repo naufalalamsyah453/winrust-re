@@ -304,10 +304,7 @@ pub fn run(owner: isize, d: Do) {
             });
         }
         Do::MapDrive => {
-            std::thread::spawn(move || {
-                crate::files::map_drive_dialog(hw(owner));
-                post(owner, MSG_PLACES);
-            });
+            std::thread::spawn(move || crate::network_map::show(owner));
         }
         Do::Clip { paths, cut } => defer(move || {
             match crate::sh::clip_set(hw(owner), &paths, cut) {
@@ -385,7 +382,33 @@ pub fn run(owner: isize, d: Do) {
         Do::Thumb { path, icon, size } => {
             let _ = thumbs_tx(owner).send(ThumbReq { era: crate::GEN.load(std::sync::atomic::Ordering::Relaxed), path, icon, size });
         }
-        Do::Eject(_) => {}
+        Do::Eject(root) => {
+            use std::sync::atomic::{AtomicBool,Ordering::Relaxed};
+            static EJECTING:AtomicBool=AtomicBool::new(false);
+            if EJECTING.swap(true,Relaxed) {
+                post_boxed(owner,MSG_SAY,"A safe-removal request is already running.".to_owned());
+            } else if crate::jobs::busy(){
+                EJECTING.store(false,Relaxed);
+                post_boxed(owner,MSG_SAY,"Wait for the file operation to finish before removing a device.".to_owned());
+            } else {
+                let worker=std::thread::Builder::new().name("safe-removal".into()).spawn(move||{
+                    let result=crate::eject::safely_remove(&root);
+                    EJECTING.store(false,Relaxed);
+                    match result{
+                        Ok(())=>{
+                            crate::jobs::clear_seek_cache();
+                            post(owner,MSG_PLACES);
+                            post_boxed(owner,MSG_SAY,format!("{} is ready for safe removal.",root.display()));
+                        }
+                        Err(err)=>{post_boxed(owner,MSG_SAY,err);}
+                    }
+                });
+                if worker.is_err(){
+                    EJECTING.store(false,Relaxed);
+                    post_boxed(owner,MSG_SAY,"Could not start safe removal.".to_owned());
+                }
+            }
+        }
         Do::JobCancel => crate::jobs::cancel(),
         Do::JobShow => crate::jobs::show_progress(),
         Do::Navigated(dir) => {
