@@ -520,7 +520,7 @@ fn move_resolved(from: &[PathBuf], to: &Path, keep_both: bool, p: &Progress) -> 
 
 /// A handle-derived identity, not a guessed pathname or timestamp alone.
 /// Refuse reparse points, protected attributes and multi-link names.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ReplaceStamp {
     volume: u32,
     index: u64,
@@ -592,10 +592,21 @@ struct ReplaceEntry {
     target:PathBuf,
     source_stamp:ReplaceStamp,
     target_stamp:Option<ReplaceStamp>,
+    // For a rename, recovery must address the original directory object,
+    // not a directory that later appeared at the same name.
+    source_parent:Option<QueueDir>,
 }
 impl ReplaceEntry {
+    fn source_parent_unchanged(&self)->bool{
+        self.source_parent.as_ref().is_none_or(|expected|
+            self.source.parent().and_then(queue_dir).as_ref()==Some(expected))
+    }
+    fn source_unchanged(&self)->bool{
+        self.source_parent_unchanged()
+            && replace_stamp(&self.source).as_ref()==Some(&self.source_stamp)
+    }
     fn unchanged(&self)->bool{
-        replace_stamp(&self.source).as_ref()==Some(&self.source_stamp)
+        self.source_unchanged()
             && match &self.target_stamp {
                 Some(stamp)=>replace_stamp(&self.target).as_ref()==Some(stamp),
                 None=>destination_free(&self.target),
@@ -606,12 +617,14 @@ struct ReplacePlan {
     entries:Vec<ReplaceEntry>,
     destination:PathBuf,
     parent:QueueDir,
+    moving:bool,
 }
 impl ReplacePlan {
     fn new(from:&[PathBuf],to:&Path,moving:bool)->Option<Self>{
         // A bounded batch of ordinary fixed-drive files only: no folder merge,
-        // duplicate names, hardlinks, reparse points, cut or protected items.
-        if moving||from.is_empty()||from.len()>REPLACE_BATCH_LIMIT{return None}
+        // duplicate names, hardlinks, reparse points or protected items.
+        // Cut replacement is a same-volume rename only, never copy/delete.
+        if from.is_empty()||from.len()>REPLACE_BATCH_LIMIT{return None}
         let parent=queue_dir(to)?;
         let mut names=std::collections::HashSet::new();
         let mut sources=std::collections::HashSet::new();
@@ -619,16 +632,22 @@ impl ReplacePlan {
         for source in from {
             if !fixed_path(source)||!fixed_path(&fs::canonicalize(source).ok()?){return None}
             let name=source.file_name()?;
-            if !names.insert(name.to_string_lossy().to_lowercase()){return None}
+            if name.to_string_lossy().contains(':')||!names.insert(name.to_string_lossy().to_lowercase()){return None}
             let source_stamp=replace_stamp(source)?;
             if !sources.insert((source_stamp.volume,source_stamp.index)){return None}
+            let source_parent=if moving {
+                let dir=queue_dir(source.parent()?)?;
+                if dir.volume!=parent.volume||source_stamp.volume!=parent.volume{return None}
+                Some(dir)
+            }else{None};
             let target=to.join(name);
             let target_stamp=if destination_free(&target){None}else{Some(replace_stamp(&target)?)};
-            entries.push(ReplaceEntry{source:source.clone(),target,source_stamp,target_stamp});
+            if target_stamp.as_ref().is_some_and(|t|t.volume!=parent.volume){return None}
+            entries.push(ReplaceEntry{source:source.clone(),target,source_stamp,target_stamp,source_parent});
         }
         if !entries.iter().any(|e|e.target_stamp.is_some()){return None}
         if entries.iter().any(|e|e.target_stamp.as_ref().is_some_and(|t|sources.contains(&(t.volume,t.index)))){return None}
-        Some(Self{entries,destination:to.to_owned(),parent})
+        Some(Self{entries,destination:to.to_owned(),parent,moving})
     }
     fn conflicts(&self)->usize{self.entries.iter().filter(|e|e.target_stamp.is_some()).count()}
     fn parent_unchanged(&self)->bool{queue_dir(&self.destination).as_ref()==Some(&self.parent)}
@@ -697,7 +716,9 @@ fn stage_replacement(plan:&ReplacePlan,p:&Progress)->Result<StagedBatch,String>{
     let previous_id=queue_dir(&previous_dir).ok_or_else(||stage_error("Backup folder identity unavailable"))?;
     let mut batch=StagedBatch{recovery:recovery.clone(),incoming_dir,previous_dir,recovery_id,incoming_id,previous_id,entries:Vec::new()};
     p.total_files.store(plan.entries.len() as u64,Relaxed);
-    p.total_bytes.store(plan.entries.iter().fold(0u64,|n,e|n.saturating_add(e.source_stamp.size)),Relaxed);
+    // Same-volume moves are metadata operations: item progress only.
+    // Do not claim that the file's full size was physically transferred.
+    p.total_bytes.store(if plan.moving {0}else{plan.entries.iter().fold(0u64,|n,e|n.saturating_add(e.source_stamp.size))},Relaxed);
     for entry in &plan.entries{
         if !p.wait_copy()||!batch.directories_unchanged(plan)||!entry.unchanged(){
             return Err(stage_error("Replacement cancelled or an item changed"))
@@ -706,19 +727,45 @@ fn stage_replacement(plan:&ReplacePlan,p:&Progress)->Result<StagedBatch,String>{
         let incoming=batch.incoming_dir.join(name);
         let previous=batch.previous_dir.join(name);
         *p.current.lock().unwrap()=entry.source.display().to_string();
-        copy_file(&entry.source,&incoming,entry.source_stamp.size,p)
-            .map_err(|e|stage_error(&format!("Staging {} failed: {e}",entry.source.display())))?;
-        let stamp=replace_stamp(&incoming).filter(|s|s.size==entry.source_stamp.size)
-            .ok_or_else(||stage_error("Staged file could not be verified"))?;
+        let stamp=if plan.moving {
+            // Preparation does not move the source or replace a destination.
+            // Its original handle identity must still match at finalization.
+            entry.source_stamp.clone()
+        }else{
+            copy_file(&entry.source,&incoming,entry.source_stamp.size,p)
+                .map_err(|e|stage_error(&format!("Staging {} failed: {e}",entry.source.display())))?;
+            replace_stamp(&incoming).filter(|s|s.size==entry.source_stamp.size)
+                .ok_or_else(||stage_error("Staged file could not be verified"))?
+        };
         batch.entries.push(StagedEntry{incoming,previous,stamp,saved_old:false,installed:false});
     }
+    // Persist a human-readable recovery map before any rename, even if
+    // the process is interrupted. This is a plan, not a crash-proof journal.
+    if !batch.directories_unchanged(plan)||!plan.unchanged(){
+        return Err(stage_error("An item or recovery folder changed during preparation"))
+    }
+    use std::io::Write;
+    let note=batch.recovery.join("Recovery plan.txt");
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&note)
+        .map_err(|e|stage_error(&format!("Cannot create recovery plan: {e}")))?;
+    let write_plan=(||->std::io::Result<()> {
+        writeln!(f,"WinRust {} replacement. Planned locations, NOT a record of completed changes.",if plan.moving{"move"}else{"copy"})?;
+        writeln!(f,"Inspect actual files and never overwrite a competing arrival when recovering.\n")?;
+        for (entry,staged) in plan.entries.iter().zip(&batch.entries){
+            writeln!(f,"Source: {}\nDestination: {}\nPrevious destination: {}\nStaged incoming: {}\n",entry.source.display(),entry.target.display(),
+                if entry.target_stamp.is_some(){staged.previous.display().to_string()}else{"(none at confirmation)".into()},
+                if plan.moving{"(direct rename; no staged copy)".into()}else{staged.incoming.display().to_string()})?;
+        }
+        f.sync_all()
+    })();
+    write_plan.map_err(|e|stage_error(&format!("Cannot flush recovery plan: {e}")))?;
     Ok(batch)
 }
 fn install_staged(plan:&ReplacePlan,batch:&mut StagedBatch,i:usize)->Result<(),String>{
     if !batch.directories_unchanged(plan){return Err("Destination or recovery folder changed".into())}
     let entry=&plan.entries[i];
     let staged=&mut batch.entries[i];
-    if !entry.unchanged()||replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp){
+    if !entry.unchanged()||(!plan.moving&&replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp)){
         return Err(format!("File changed before installation: {}",entry.target.display()))
     }
     if let Some(expected)=&entry.target_stamp{
@@ -731,7 +778,22 @@ fn install_staged(plan:&ReplacePlan,batch:&mut StagedBatch,i:usize)->Result<(),S
             return Err(format!("Original changed during backup: {}",entry.target.display()))
         }
     }
-    rename_without_replace(&staged.incoming,&entry.target)
+    if !batch.directories_unchanged(plan){return Err("Destination or recovery folder changed during backup".into())}
+    let staged=&mut batch.entries[i];
+    // A cut moves the source object itself, preserving its identity and
+    // streams. No REPLACE_EXISTING, COPY_ALLOWED, or source deletion.
+    let incoming=if plan.moving {
+        if !entry.source_unchanged(){
+            return Err(format!("Source changed before move: {}",entry.source.display()))
+        }
+        &entry.source
+    }else{
+        if replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp){
+            return Err(format!("Staged copy changed: {}",staged.incoming.display()))
+        }
+        &staged.incoming
+    };
+    rename_without_replace(incoming,&entry.target)
         .map_err(|e|format!("Could not install {}: {e}",entry.target.display()))?;
     staged.installed=true;
     if replace_stamp(&entry.target).as_ref()!=Some(&staged.stamp){
@@ -750,15 +812,18 @@ fn rollback_staged(plan:&ReplacePlan,batch:&mut StagedBatch)->usize{
         let entry=&plan.entries[i];
         let staged=&mut batch.entries[i];
         if staged.installed{
-            if replace_stamp(&entry.target).as_ref()!=Some(&staged.stamp)
-                || rename_without_replace(&entry.target,&staged.incoming).is_err(){
+            let restore=if plan.moving{&entry.source}else{&staged.incoming};
+            if !entry.source_parent_unchanged()
+                || replace_stamp(&entry.target).as_ref()!=Some(&staged.stamp)
+                || !destination_free(restore)
+                || rename_without_replace(&entry.target,restore).is_err(){
                 unresolved+=1;continue
             }
             // If the name changed in the validation/rename gap, restore the
             // actual file to its name if free, and leave the older backup for
             // manual review. Never silently discard the competing object.
-            if replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp){
-                let _=rename_without_replace(&staged.incoming,&entry.target);
+            if !entry.source_parent_unchanged()||replace_stamp(restore).as_ref()!=Some(&staged.stamp){
+                if entry.source_parent_unchanged(){let _=rename_without_replace(restore,&entry.target);}
                 unresolved+=1;continue
             }
             staged.installed=false;
@@ -769,18 +834,20 @@ fn rollback_staged(plan:&ReplacePlan,batch:&mut StagedBatch)->usize{
                 unresolved+=1;continue
             }
             staged.saved_old=false;
+            if replace_stamp(&entry.target).as_ref()!=entry.target_stamp.as_ref(){unresolved+=1;}
         }
     }
     unresolved
 }
-fn replace_copy(plan:&ReplacePlan,p:&Progress)->Result<PathBuf,String>{
+fn replace_files(plan:&ReplacePlan,p:&Progress)->Result<PathBuf,String>{
     let mut batch=stage_replacement(plan,p)?;
-    if !plan.unchanged()||!batch.directories_unchanged(plan)||!p.begin_finalize(){
-        return Err(format!("Replacement cancelled or files changed. Original destination untouched; staged copies: {}",batch.incoming_dir.display()))
+    if !p.wait_copy()||!plan.unchanged()||!batch.directories_unchanged(plan)||!p.begin_finalize(){
+        return Err(format!("Replacement cancelled or files changed. Original files untouched by WinRust; recovery plan: {}",batch.recovery.display()))
     }
-    // All files have been staged before cancellation is disabled. On a
-    // failure, attempt reverse-order recovery without overwriting anything.
+    // All copies or the whole rename plan are prepared before cancellation
+    // is disabled. No cancellation can interrupt the critical rename sequence.
     for i in 0..plan.entries.len(){
+        *p.current.lock().unwrap()=plan.entries[i].source.display().to_string();
         if let Err(e)=install_staged(plan,&mut batch,i){
             let unresolved=rollback_staged(plan,&mut batch);
             p.files.store(0,Relaxed);
@@ -789,6 +856,11 @@ fn replace_copy(plan:&ReplacePlan,p:&Progress)->Result<PathBuf,String>{
                 batch.recovery.display()))
         }
         p.files.fetch_add(1,Relaxed);
+    }
+    // A competing process may recreate a source name after its move.
+    // Do not report a fully completed cut (and clear its clipboard) then.
+    if plan.moving && plan.entries.iter().any(|e|!e.source_parent_unchanged()||!destination_free(&e.source)){
+        return Err(format!("Move installed, but a source location changed or was recreated. Verify the files; recovery plan: {}",batch.recovery.display()))
     }
     Ok(batch.previous_dir)
 }
@@ -821,9 +893,9 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
             let action=crate::transfer_popup::ask_conflict(p.clone(),conflict_count,from.len(),to.clone(),replacement.is_some());
             if action==ConflictChoice::ReplaceBackup {
                 let plan=replacement.ok_or("Native replacement is unavailable for this selection.")?;
-                p.pausable.store(true,Relaxed);
-                let backup=replace_copy(&plan,p)?;
-                crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("Copy completed. Previous files: {}",backup.display()));
+                p.pausable.store(!plan.moving,Relaxed);
+                let backup=replace_files(&plan,p)?;
+                crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("{} completed. Previous files: {}",if plan.moving{"Move"}else{"Copy"},backup.display()));
                 return Ok(())
             }
             if p.cancelled() || action==ConflictChoice::Cancel {return Err("File operation cancelled; no items changed.".into())}
@@ -1213,7 +1285,7 @@ mod tests {
         let src=d.join("x.txt");let dst=d.join("out/x.txt");
         fs::write(&src,b"new").unwrap();fs::write(&dst,b"old").unwrap();
         let plan=ReplacePlan::new(std::slice::from_ref(&src),&d.join("out"),false).unwrap();
-        let backup=replace_copy(&plan,&Progress::new("Copy".into())).unwrap();
+        let backup=replace_files(&plan,&Progress::new("Copy".into())).unwrap();
         assert_eq!(fs::read(&src).unwrap(),b"new");
         assert_eq!(fs::read(&dst).unwrap(),b"new");
         assert_eq!(fs::read(backup.join("x.txt")).unwrap(),b"old");
@@ -1221,20 +1293,124 @@ mod tests {
     }
 
     #[test]
-    fn replace_rejects_same_file_cut_late_change_and_cancel() {
+    fn replace_rejects_same_file_late_change_and_cancel() {
         let d=tmp("replace-guards");fs::create_dir(d.join("out")).unwrap();
         let src=d.join("x.txt");let dst=d.join("out/x.txt");
         fs::write(&src,b"new").unwrap();fs::write(&dst,b"old").unwrap();
         assert!(ReplacePlan::new(std::slice::from_ref(&src),&d,false).is_none());
-        assert!(ReplacePlan::new(std::slice::from_ref(&src),&d.join("out"),true).is_none());
+        assert!(ReplacePlan::new(std::slice::from_ref(&src),&d,true).is_none());
         let plan=ReplacePlan::new(std::slice::from_ref(&src),&d.join("out"),false).unwrap();
         let p=Progress::new("Copy".into());p.request_cancel();
-        assert!(replace_copy(&plan,&p).is_err());assert_eq!(fs::read(&dst).unwrap(),b"old");
+        assert!(replace_files(&plan,&p).is_err());assert_eq!(fs::read(&dst).unwrap(),b"old");
         fs::write(&dst,b"changed content").unwrap();
-        assert!(replace_copy(&plan,&Progress::new("Copy".into())).is_err());
+        assert!(replace_files(&plan,&Progress::new("Copy".into())).is_err());
         assert_eq!(fs::read(&dst).unwrap(),b"changed content");
         assert_eq!(fs::read(&src).unwrap(),b"new");
         let _=fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cut_replace_moves_original_objects_and_preserves_previous_files(){
+        let d=tmp("cut-replace");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt"),d.join("b.txt")];
+        fs::write(&from[0],b"new a").unwrap();fs::write(&from[1],b"new b").unwrap();
+        fs::write(out.join("a.txt"),b"old a").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        assert_eq!(plan.conflicts(),1);
+        assert!(plan.moving);
+        let p=Progress::new("Move".into());
+        let previous=replace_files(&plan,&p).unwrap();
+        assert!(from.iter().all(|path|destination_free(path)));
+        for entry in &plan.entries{
+            assert_eq!(replace_stamp(&entry.target).as_ref(),Some(&entry.source_stamp));
+        }
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"new a");
+        assert_eq!(fs::read(out.join("b.txt")).unwrap(),b"new b");
+        assert_eq!(fs::read(previous.join("a.txt")).unwrap(),b"old a");
+        assert!(!previous.join("b.txt").exists());
+        let note=fs::read_to_string(previous.parent().unwrap().join("Recovery plan.txt")).unwrap();
+        assert!(note.contains("Planned locations")&&note.contains("direct rename"));
+        assert_eq!(p.total_bytes.load(Relaxed),0);
+        assert_eq!(p.bytes.load(Relaxed),0);
+        assert_eq!(p.fraction(),Some(1.0));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cut_replace_cancel_or_source_folder_change_preserves_files(){
+        let d=tmp("cut-replace-cancel");
+        let origin=d.join("origin");let out=d.join("out");
+        fs::create_dir(&origin).unwrap();fs::create_dir(&out).unwrap();
+        let from=[origin.join("a.txt")];
+        fs::write(&from[0],b"source").unwrap();fs::write(out.join("a.txt"),b"old").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        let p=Progress::new("Move".into());p.request_cancel();
+        assert!(replace_files(&plan,&p).is_err());
+        assert_eq!(fs::read(&from[0]).unwrap(),b"source");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old");
+        fs::rename(&origin,d.join("original-folder")).unwrap();fs::create_dir(&origin).unwrap();
+        fs::write(&from[0],b"replacement source").unwrap();
+        assert!(replace_files(&plan,&Progress::new("Move".into())).is_err());
+        assert_eq!(fs::read(&from[0]).unwrap(),b"replacement source");
+        assert_eq!(fs::read(d.join("original-folder/a.txt")).unwrap(),b"source");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cut_replace_rolls_back_without_touching_late_destination(){
+        let d=tmp("cut-replace-rollback");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt"),d.join("b.txt")];
+        fs::write(&from[0],b"source a").unwrap();fs::write(&from[1],b"source b").unwrap();
+        fs::write(out.join("a.txt"),b"old a").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        let mut batch=stage_replacement(&plan,&Progress::new("Move".into())).unwrap();
+        assert_eq!(fs::read(&from[0]).unwrap(),b"source a");
+        install_staged(&plan,&mut batch,0).unwrap();
+        fs::write(out.join("b.txt"),b"late").unwrap();
+        assert!(install_staged(&plan,&mut batch,1).is_err());
+        assert_eq!(rollback_staged(&plan,&mut batch),0);
+        assert_eq!(fs::read(&from[0]).unwrap(),b"source a");
+        assert_eq!(fs::read(&from[1]).unwrap(),b"source b");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old a");
+        assert_eq!(fs::read(out.join("b.txt")).unwrap(),b"late");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cut_replace_rollback_never_overwrites_recreated_source(){
+        let d=tmp("cut-replace-recreated");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt")];
+        fs::write(&from[0],b"source").unwrap();fs::write(out.join("a.txt"),b"old").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        let mut batch=stage_replacement(&plan,&Progress::new("Move".into())).unwrap();
+        install_staged(&plan,&mut batch,0).unwrap();
+        fs::write(&from[0],b"competing source").unwrap();
+        assert_eq!(rollback_staged(&plan,&mut batch),1);
+        assert_eq!(fs::read(&from[0]).unwrap(),b"competing source");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"source");
+        assert_eq!(fs::read(batch.previous_dir.join("a.txt")).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cut_replace_source_lock_restores_previous_destination(){
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let d=tmp("cut-replace-lock");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt")];
+        fs::write(&from[0],b"source").unwrap();fs::write(out.join("a.txt"),b"old").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        let lock=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&from[0]).unwrap();
+        assert!(replace_files(&plan,&Progress::new("Move".into())).is_err());
+        assert_eq!(fs::read(&from[0]).unwrap(),b"source");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old");
+        drop(lock);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -1249,7 +1425,7 @@ mod tests {
         let plan=ReplacePlan::new(&from,&out,false).unwrap();
         assert_eq!(plan.conflicts(),2);
         let progress=Progress::new("Copy".into());
-        let previous=replace_copy(&plan,&progress).unwrap();
+        let previous=replace_files(&plan,&progress).unwrap();
         assert_eq!(progress.files.load(Relaxed),3);
         assert_eq!(fs::read(previous.join(names[0])).unwrap(),b"old one");
         assert_eq!(fs::read(previous.join(names[1])).unwrap(),b"old two");
@@ -1269,7 +1445,7 @@ mod tests {
         for path in &from{fs::write(path,b"new").unwrap();}
         fs::write(out.join("a.txt"),b"old").unwrap();
         let plan=ReplacePlan::new(&from,&out,false).unwrap();
-        let previous=replace_copy(&plan,&Progress::new("Copy".into())).unwrap();
+        let previous=replace_files(&plan,&Progress::new("Copy".into())).unwrap();
         assert_eq!(previous.parent().unwrap(),out.join("WinRust replacement backup (3)"));
         assert_eq!(fs::read(out.join("WinRust replacement backup")).unwrap(),b"new");
         assert_eq!(fs::read(out.join("WinRust replacement backup (2)")).unwrap(),b"new");

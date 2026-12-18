@@ -697,18 +697,11 @@ impl View {
     }
 
     fn elevate(&mut self, cx: &mut Cx) {
-        if self.admin || self.picker.is_some() || self.dlg.is_some() { return; }
+        if self.admin || cx.hwnd == 0 || self.picker.is_some() || self.dlg.is_some() { return; }
         if let Some(f) = &mut self.find { f.waiting = false; }
-        self.dlg = Some(Dlg::Elevation);
-        cx.focus(dialog::ID_CANCEL);
-        cx.invalidate();
-    }
-
-    fn request_elevation(&mut self, cx: &mut Cx) {
-        if self.admin || cx.hwnd == 0 { return; }
         self.save_settings();
-        // This requests the real Windows consent/credential flow. The
-        // WinRust dialog never grants privileges or collects credentials.
+        // The explicit Run as administrator action invokes only Windows'
+        // native consent/credential request, not a WinRust preflight.
         match shell::restart_elevated(cx.hwnd) {
             Ok(()) => cx.close_window(),
             Err(e) if e.raw_os_error() == Some(1223) => toast(cx, texts::elevation_cancelled()),

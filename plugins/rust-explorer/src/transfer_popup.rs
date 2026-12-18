@@ -162,7 +162,7 @@ impl App for ConflictPrompt {
         if self.replace {
             button(c,f,REPLACE_BACKUP,Rect::new(20.0,h-88.0,bw,32.0),"Replace (keep backups)",Kind::Quiet);
             button(c,f,REVIEW_SYSTEM,Rect::new(30.0+bw,h-88.0,bw,32.0),"Windows review…",Kind::Quiet);
-            c.text_fit("Originals saved in a recovery folder.",Rect::new(20.0,h-46.0,bw,32.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Previous destinations kept in recovery.",Rect::new(20.0,h-46.0,bw,32.0),look::BODY,look::T2,Align::Start);
         }else{
             button(c,f,REVIEW_SYSTEM,Rect::new(20.0,h-46.0,bw,32.0),"Review replacement…",Kind::Quiet);
         }

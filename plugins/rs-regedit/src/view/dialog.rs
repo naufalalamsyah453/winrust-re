@@ -65,7 +65,6 @@ pub enum Dlg {
     Import { sum: Summary, file: PathBuf, ops: Vec<Op> },
     ImportBad { file: PathBuf, line: usize },
     ExportOverwrite { key: String, file: PathBuf, target: winrust_common::guarded_save::SaveTarget },
-    Elevation,
     Perms(Vec<Ace>),
     Backups,
 }
@@ -242,10 +241,6 @@ impl View {
             Dlg::ExportOverwrite { key, file, .. } => (
                 480.0,
                 vec![B::Title(texts::export_replace_title().into()), B::Text(texts::export_replace_note().into()), B::Chip(file.to_string_lossy().into_owned()), B::Note(key.clone()), cancel_ok(texts::export_replace_ok(), Kind::Danger)],
-            ),
-            Dlg::Elevation => (
-                440.0,
-                vec![B::Title(texts::admin().into()), B::Text(texts::elevation_note().into()), cancel_ok(texts::elevation_continue(), Kind::Primary)],
             ),
             Dlg::Perms(list) => (
                 480.0,
@@ -612,11 +607,6 @@ impl View {
                 self.write_export(key, file, *target, cx);
                 Ok(())
             }
-            Dlg::Elevation => {
-                self.close_dlg(cx);
-                self.request_elevation(cx);
-                return;
-            }
             Dlg::Protected | Dlg::ImportBad { .. } | Dlg::Perms(_) | Dlg::Backups => Ok(()),
         };
         if self.dlg.is_none() {
@@ -710,9 +700,9 @@ impl View {
             }
             return true;
         }
-        // New overwrite and elevation questions require an explicitly focused
-        // button; a lost focus must not turn Enter into consent.
-        if vk == 0x0D && focus.is_none() && !matches!(self.dlg, Some(Dlg::ExportOverwrite { .. } | Dlg::Elevation)) {
+        // An overwrite question requires an explicitly focused button;
+        // a lost focus must not turn Enter into replacement.
+        if vk == 0x0D && focus.is_none() && !matches!(self.dlg, Some(Dlg::ExportOverwrite { .. })) {
             self.dlg_ok(cx);
             return true;
         }
