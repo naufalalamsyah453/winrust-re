@@ -17,8 +17,7 @@ unsafe fn win_num(n: usize) {
     let i = wins.iter().position(|&w| w == GetForegroundWindow());
     let w = i.map_or(wins[0], |i| wins[(i + 1) % wins.len()]);
     if wins.len() == 1 && i.is_some() && IsIconic(w) == 0 {
-        window_motion::begin(w,None,false);
-        minimize_from_bar(w);
+        if !window_motion::begin(w,None,false) { minimize_from_bar(w); }
     } else if IsIconic(w)==0 || !window_motion::begin(w,None,true) {
         bring(w);
     }
@@ -117,8 +116,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     let anchor=icon_rect.map(|(l,t,r,b)|((l+r)/2,(t+b)/2));
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
                         window_motion::remember_anchor(fg,icon_rect);
-                        window_motion::begin(fg,anchor,false);
-                        minimize_from_bar(fg);
+                        if !window_motion::begin(fg,anchor,false) { minimize_from_bar(fg); }
                     } else {
                         // The preview expands while the real window is still minimized.
                         // Only the completion callback invokes the existing restore path.

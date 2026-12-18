@@ -31,15 +31,26 @@ struct Motion {
     _target:IDCompositionTarget,_picture:Picture,_native:NativeTransition,
 }
 struct Handoff{motion:Motion,started:u64}
-// Only suppress native motion on this HWND, and put its previous policy back.
+// DWMWA_TRANSITIONS_FORCEDISABLED is documented for Set, not Get.
+// Some builds accept Set but reject Get with E_INVALIDARG. Reading the
+// previous policy is best effort; default to enabling transitions afterward.
+fn previous_transition_policy(hr:i32,value:i32)->i32{
+    if hr>=0{value}else{0}
+}
 struct NativeTransition{w:HWND,previous:i32,pid:u32,tid:u32}
 impl NativeTransition{
     unsafe fn suppress(w:HWND,pid:u32,tid:u32)->Option<Self>{
         let mut previous=0i32;
         let attr=DWMWA_TRANSITIONS_FORCEDISABLED as u32;
-        if DwmGetWindowAttribute(w,attr,(&mut previous as *mut i32).cast(),4)<0{return None}
+        let read=DwmGetWindowAttribute(w,attr,(&mut previous as *mut i32).cast(),4);
+        let previous=previous_transition_policy(read,previous);
+        if read<0{note(&format!("native transition policy query unsupported: HRESULT {read:#010x}; trying setter"));}
         let disabled=1i32;
-        if DwmSetWindowAttribute(w,attr,(&disabled as *const i32).cast(),4)<0{return None}
+        let result=DwmSetWindowAttribute(w,attr,(&disabled as *const i32).cast(),4);
+        if result<0{
+            note(&format!("native transition suppression failed: HRESULT {result:#010x}"));
+            return None
+        }
         Some(Self{w,previous,pid,tid})
     }
 }
@@ -237,15 +248,27 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
     root.AddVisual(&visual,false,None::<&IDCompositionVisual>).ok()?;
     target.SetRoot(&root).ok()?;dc.Commit().ok()?;
     let bar=BAR.load(Relaxed) as HWND;if bar.is_null(){return None}
-    // If native motion cannot be suppressed, don't show a second animation.
+    // Prepare curves before changing the real window. If native motion
+    // cannot be suppressed, don't present a second animation.
+    let ax=curve(dc,start.x,end.x,ms,restore)?;let ay=curve(dc,start.y,end.y,ms,restore)?;
+    let a_scale=curve(dc,start.scale,end.scale,ms,restore)?;
     let native=NativeTransition::suppress(w,pid,tid)?;
     // Show the initial pose once; later frames are compositor-generated.
     // A secondary bar can be in a different z-order band; explicitly stay above the app.
     if SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{return None}
     // Present the fully opaque initial frame before the real window changes.
     let _=DwmFlush();
-    let ax=curve(dc,start.x,end.x,ms,restore)?;let ay=curve(dc,start.y,end.y,ms,restore)?;
-    let a_scale=curve(dc,start.scale,end.scale,ms,restore)?;
+    // Minimize while the opaque full-size cover is stationary. Starting
+    // resize before SW_MINIMIZE has completed exposes the real HWND behind
+    // the shrinking cover for a frame (ghosting).
+    if !restore{
+        minimize_from_bar(w);
+        if IsIconic(w)==0{
+            note("GPU transition aborted: real window did not minimize");
+            return None
+        }
+        let _=DwmFlush();
+    }
     root.SetOffsetX(&ax).ok()?;root.SetOffsetY(&ay).ok()?;
     scale.SetScaleX(&a_scale).ok()?;scale.SetScaleY(&a_scale).ok()?;
     dc.Commit().ok()?;
@@ -259,7 +282,11 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
 pub unsafe fn begin(w:HWND,anchor:Option<(i32,i32)>,restore:bool)->bool{
     stop();let mode=i18n::style::window_motion();let motion=i18n::style::anim();
     note(&format!("request mode={mode:?} interface={motion:?} restore={restore} anchor={anchor:?}"));
-    if mode==WindowMotion::Off||motion==Anim::Off||!desks_slide::may_animate(){note("custom motion disabled by setting or system accessibility/power policy");CACHE.with_borrow_mut(|c|c.clear());return false}
+    let disabled=if mode==WindowMotion::Off{Some("window motion Off")}else if motion==Anim::Off{Some("interface animation Off")}else if !desks_slide::may_animate(){Some("Windows accessibility/power policy")}else{None};
+    if let Some(reason)=disabled{
+        note(&format!("custom motion disabled: {reason}"));
+        CACHE.with_borrow_mut(|c|c.clear());return false
+    }
     let mut pid=0;let tid=GetWindowThreadProcessId(w,&mut pid);if pid==0||tid==0{return false}
     let picture=if restore{
         CACHE.with_borrow_mut(|c|{let i=c.iter().position(|p|p.target==w as isize&&p.pid==pid&&p.tid==tid)?;Some(c.remove(i)?.picture)})
@@ -279,6 +306,7 @@ pub unsafe fn begin(w:HWND,anchor:Option<(i32,i32)>,restore:bool)->bool{
     let center=((mi.rcWork.left+mi.rcWork.right)/2,(mi.rcWork.top+mi.rcWork.bottom)/2);
     let icon=mode==WindowMotion::Icon;let at=if icon{anchor.unwrap_or(center)}else{center};
     let ms=if motion==Anim::Reduced{85}else if icon{ICON_MS}else{FULL_MS};
+    if picture.is_none(){note(if restore{"native fallback: no cached window snapshot"}else{"native fallback: window capture failed"});}
     let ok=picture.is_some_and(|p|show(p,at,icon,restore,w,pid,tid,ms).is_some());
     note(&format!("GPU transition accepted={ok} origin={at:?} duration={ms}ms"));
     // No second thumbnail/opacity animation when capture is unavailable.
@@ -320,6 +348,11 @@ pub unsafe fn handoff_tick(bar:HWND){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn unsupported_policy_read_uses_default_instead_of_canceling_motion(){
+        assert_eq!(previous_transition_policy(0,1),1);
+        assert_eq!(previous_transition_policy(0,0),0);
+        assert_eq!(previous_transition_policy(0x80070057u32 as i32,1),0);
+    }
     #[test]fn aspect_and_anchor_are_exact(){
         for (w,h) in [(1600,900),(400,1000),(1000,1000)]{
             let rect=RECT{left:-1900,top:70,right:-1900+w,bottom:70+h};
