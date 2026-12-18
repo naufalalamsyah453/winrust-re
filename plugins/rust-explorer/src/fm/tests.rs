@@ -1886,7 +1886,7 @@ fn items_of_the_bin_dropped_on_a_folder_are_put_back_there_as_a_move_and_nowhere
     assert_eq!(t.fm.drag_effect(&data, false), DropFx::Move);
     assert_eq!(t.fm.drag_effect(&data, true), DropFx::Move, "no copy out of the bin");
     assert_eq!(t.fm.drop_effect(&data, false), DropFx::Handled);
-    assert_eq!(t.fm.drop_effect(&[r"C:\x.txt".to_string()], false), DropFx::Move, "files of the disk are answered as ever");
+    assert_eq!(t.fm.drop_effect(&[r"C:\x.txt".to_string()], false), DropFx::Handled, "asynchronous disk move must not authorize source deletion");
     t.fm.drop(data.clone(), 20.0, 210.0, &mut cx);
     let calls = t.calls();
     assert_eq!(calls, [format!("BinTake {{ ids: {:?}, to: {:?} }}", infos.iter().map(PathBuf::from).collect::<Vec<_>>(), r"C:\Users\Alex\Documents")], "the `$I` files are named: that is what the bin knows items by");

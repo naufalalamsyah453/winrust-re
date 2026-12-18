@@ -45,7 +45,7 @@ pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<
     unsafe {
         let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
         fo.SetOwnerWindow(HWND(h))?;
-        fo.SetOperationFlags(purge_flags(op).unwrap_or(if matches!(op, Op::Delete) { FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FILEOPERATION_FLAGS(0x00080000 | 0x00100000) } else { FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR }))?;
+        fo.SetOperationFlags(purge_flags(op).unwrap_or(if matches!(op, Op::Delete) { FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FILEOPERATION_FLAGS(0x00080000 | 0x00100000) } else { transfer_flags() }))?;
         let item = |p: &PathBuf| SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(p).as_ptr()), None);
         let dest = if matches!(op, Op::Delete | Op::Purge { .. }) { None } else { Some(item(to)?) };
         for p in from {
@@ -209,21 +209,140 @@ pub fn clip_get() -> Option<(Vec<PathBuf>, bool)> {
     }
 }
 
-/// Pastes shell items that have no file paths into `to`: files copied in Explorer from inside a .zip or from a phone put only the
-/// shell's item list on the clipboard, no file names (#160). They are copied by the shell straight from the clipboard's data object;
-/// a "cut" of them pastes as a copy, as in Explorer. Ok(false) = no shell items there (plain text, nothing): nothing is done.
-pub fn paste_items(h: *mut c_void, to: &PathBuf) -> Result<bool> {
+// System-assisted transfers keep the existing permission and conflict
+// decisions, but the only transfer progress UI is WinRust's own popup.
+use std::sync::{Arc, Mutex, atomic::Ordering::Relaxed};
+use crate::jobs::Progress;
+
+#[implement(IFileOperationProgressSink)]
+struct TransferSink {
+    progress: Arc<Progress>,
+    failure: Arc<Mutex<Option<HRESULT>>>,
+}
+impl TransferSink {
+    fn check(&self) -> Result<()> {
+        if self.progress.cancelled() { Err(E_ABORT.into()) } else { Ok(()) }
+    }
+    fn pre(&self, item: Ref<'_, IShellItem>) -> Result<()> {
+        self.check()?;
+        if let Ok(item) = item.ok() {
+            unsafe {
+                if let Ok(name) = item.GetDisplayName(SIGDN_NORMALDISPLAY) {
+                    let value = name.to_string().ok();
+                    CoTaskMemFree(Some(name.0 as *const c_void));
+                    if let (Some(value),Ok(mut current))=(value,self.progress.current.try_lock()) { *current=value; }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn record_failure(&self, hr: HRESULT) {
+        if hr.is_err() {
+            let mut failure = self.failure.lock().unwrap();
+            if failure.is_none() { *failure = Some(hr); }
+        }
+    }
+    fn post(&self, hr: HRESULT) -> Result<()> {
+        self.record_failure(hr);
+        if hr == S_OK { self.progress.files.fetch_add(1, Relaxed); }
+        self.check()
+    }
+}
+
+impl IFileOperationProgressSink_Impl for TransferSink_Impl {
+    fn StartOperations(&self) -> Result<()> { self.check() }
+    fn FinishOperations(&self, hrresult: HRESULT) -> Result<()> { self.record_failure(hrresult); Ok(()) }
+    fn PreRenameItem(&self, _: u32, item: Ref<'_, IShellItem>, _: &PCWSTR) -> Result<()> { self.pre(item) }
+    fn PostRenameItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR, hr: HRESULT, _: Ref<'_, IShellItem>) -> Result<()> { self.post(hr) }
+    fn PreMoveItem(&self, _: u32, item: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR) -> Result<()> { self.pre(item) }
+    fn PostMoveItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR, hr: HRESULT, _: Ref<'_, IShellItem>) -> Result<()> { self.post(hr) }
+    fn PreCopyItem(&self, _: u32, item: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR) -> Result<()> { self.pre(item) }
+    fn PostCopyItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR, hr: HRESULT, _: Ref<'_, IShellItem>) -> Result<()> { self.post(hr) }
+    fn PreDeleteItem(&self, _: u32, item: Ref<'_, IShellItem>) -> Result<()> { self.pre(item) }
+    fn PostDeleteItem(&self, _: u32, _: Ref<'_, IShellItem>, hr: HRESULT, _: Ref<'_, IShellItem>) -> Result<()> { self.post(hr) }
+    fn PreNewItem(&self, _: u32, item: Ref<'_, IShellItem>, _: &PCWSTR) -> Result<()> { self.pre(item) }
+    fn PostNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, hr: HRESULT, _: Ref<'_, IShellItem>) -> Result<()> { self.post(hr) }
+    fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
+        self.progress.system_progress(total, done);
+        self.check()
+    }
+    fn ResetTimer(&self) -> Result<()> { self.check() }
+    fn PauseTimer(&self) -> Result<()> { Ok(()) }
+    fn ResumeTimer(&self) -> Result<()> { self.check() }
+}
+
+/// Initialize this worker's OLE apartment, without passing COM objects across threads.
+struct OleApartment;
+impl OleApartment {
+    fn new() -> Result<Self> { unsafe { OleInitialize(None)?; } Ok(Self) }
+}
+impl Drop for OleApartment {
+    fn drop(&mut self) { unsafe { OleUninitialize(); } }
+}
+
+/// Only the progress dialog is suppressed. Elevation, conflicts, and errors
+/// still use the system's explicit decisions; never set NOCONFIRMATION here.
+fn transfer_flags() -> FILEOPERATION_FLAGS { FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOF_SILENT }
+
+fn transfer_operation(owner: isize) -> Result<IFileOperation> {
     unsafe {
-        let o = OleGetClipboard()?;
-        let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Shell IDList Array")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-        if o.QueryGetData(&fmt) != S_OK { return Ok(false); }
         let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-        fo.SetOwnerWindow(HWND(h))?;
-        fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?; // a taken name is asked about, like Explorer (#433)
+        fo.SetOwnerWindow(HWND(owner as *mut c_void))?;
+        fo.SetOperationFlags(transfer_flags())?;
+        Ok(fo)
+    }
+}
+
+fn perform_with_progress(fo: &IFileOperation, progress: Arc<Progress>) -> Result<()> {
+    if progress.cancelled() { return Err(E_ABORT.into()); }
+    let failure = Arc::new(Mutex::new(None));
+    let sink: IFileOperationProgressSink = TransferSink { progress: progress.clone(), failure: failure.clone() }.into();
+    unsafe {
+        let cookie = fo.Advise(&sink)?;
+        let performed = fo.PerformOperations();
+        // Even S_OK may hide a partial operation or a cancelled confirmation.
+        let aborted = fo.GetAnyOperationsAborted();
+        let _ = fo.Unadvise(cookie);
+        performed?;
+        if aborted?.as_bool() || progress.cancelled() { return Err(E_ABORT.into()); }
+        let failed = *failure.lock().unwrap();
+        if let Some(hr) = failed { hr.ok()?; }
+    }
+    Ok(())
+}
+
+pub(crate) fn transfer_with_progress(owner: isize, from: &[PathBuf], to: &PathBuf, moving: bool, progress: Arc<Progress>) -> Result<()> {
+    if progress.cancelled() { return Err(E_ABORT.into()); }
+    let _apartment = OleApartment::new()?;
+    let fo = transfer_operation(owner)?;
+    unsafe {
+        let item = |p: &PathBuf| SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(p).as_ptr()), None);
+        let dest = item(to)?;
+        for src in from {
+            if progress.cancelled() { return Err(E_ABORT.into()); }
+            let it = item(src)?;
+            if moving { fo.MoveItem(&it, &dest, PCWSTR::null(), None)?; }
+            else { fo.CopyItem(&it, &dest, PCWSTR::null(), None)?; }
+        }
+    }
+    perform_with_progress(&fo, progress)
+}
+
+/// Clipboard data with virtual items (phones, archives) must stay in its
+/// own STA, and a changed clipboard is never pasted by the delayed worker.
+pub(crate) fn paste_items_with_progress(owner: isize, to: &PathBuf, seq: u32, progress: Arc<Progress>) -> Result<()> {
+    if progress.cancelled() { return Err(E_ABORT.into()); }
+    let _apartment = OleApartment::new()?;
+    unsafe {
+        if clipboard_sequence() != seq { return Err(E_ABORT.into()); }
+        let o = OleGetClipboard()?;
+        if clipboard_sequence() != seq { return Err(E_ABORT.into()); }
+        let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Shell IDList Array")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        if o.QueryGetData(&fmt) != S_OK { return Ok(()); }
+        let fo = transfer_operation(owner)?;
         let dest: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(to).as_ptr()), None)?;
         fo.CopyItems(&o, &dest)?;
-        fo.PerformOperations()?;
-        Ok(true)
+        perform_with_progress(&fo, progress)
     }
 }
 
@@ -522,5 +641,16 @@ mod tests {
         assert!(data.is_ok(), "{:?}", data.err());
         let menu: Result<IContextMenu> = ui(HWND::default(), &bin);
         assert!(menu.is_ok(), "{:?}", menu.err());
+    }
+}
+
+#[cfg(test)]
+mod transfer_progress_flags_tests {
+    use super::*;
+    #[test]
+    fn only_progress_is_suppressed_not_permissions_or_conflict_confirmation() {
+        let flags=transfer_flags().0;
+        assert_ne!(flags & FOF_SILENT.0,0);
+        assert_eq!(flags & (FOF_NOCONFIRMATION.0|FOF_NOERRORUI.0),0);
     }
 }

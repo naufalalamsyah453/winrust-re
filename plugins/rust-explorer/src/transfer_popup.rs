@@ -47,22 +47,27 @@ impl App for Transfer{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;let p=&self.p;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         let total=p.total_bytes.load(Relaxed);let b=p.bytes.load(Relaxed);let files=p.files.load(Relaxed);let tf=p.total_files.load(Relaxed);
-        let frac=if total>0{Some((b as f64/total as f64).clamp(0.0,1.0))}else if tf>0{Some((files as f64/tf as f64).clamp(0.0,1.0))}else{None};
+        let frac=p.fraction();let system=p.system_assisted.load(Relaxed);
         let title=if p.finalizing.load(Relaxed){"Finishing move…"}else if p.cancel.load(Relaxed){"Cancelling…"}else if p.paused.load(Relaxed){"Paused"}else{p.what.as_str()};
         c.text_fit(title,Rect::new(20.0,14.0,w-40.0,38.0),Font::new(24.0,600),look::T1,Align::Start);
         c.text_fit(&p.route.lock().unwrap(),Rect::new(20.0,53.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
-        let percent=frac.map_or("Preparing…".into(),|n|format!("{:.0}%",n*100.0));
+        let percent=frac.map_or(if system {"Working…".into()}else{"Preparing…".into()},|n|format!("{:.0}%",n*100.0));
         c.text_fit(&percent,Rect::new(20.0,80.0,w/2.0,36.0),Font::new(28.0,600),look::accent(),Align::Start);
-        let rate=if total==0 {format!("{:.1} items/s",self.speed)} else {format!("{}/s",crate::size_text(self.speed as u64))};
+        let rate=if system {"System-assisted".into()}else if total==0 {format!("{:.1} items/s",self.speed)} else {format!("{}/s",crate::size_text(self.speed as u64))};
         c.text_fit(&rate,Rect::new(w/2.0,80.0,w/2.0-20.0,36.0),look::BODY,look::T1,Align::End);
         let track=Rect::new(20.0,125.0,w-40.0,8.0);c.fill(track,4.0,look::T1.alpha(0.12));
         if let Some(n)=frac{c.fill(Rect::new(track.x,track.y,track.w*n as f32,8.0),4.0,look::accent());}
         let graph=Rect::new(20.0,146.0,w-40.0,60.0);c.fill(graph,8.0,look::CARD);
-        let max=self.history.iter().copied().fold(1.0,f64::max);let bw=graph.w/45.0;
-        for(i,v)in self.history.iter().enumerate(){let bh=(graph.h*(*v/max) as f32).max(1.0);c.fill(Rect::new(graph.x+i as f32*bw,graph.y+graph.h-bh,(bw-2.0).max(1.0),bh),1.0,look::accent().alpha(0.65));}
+        if system {
+            // The shell reports weighted work, not bytes. Never display fake MB/s.
+            c.text_fit("Transfer speed unavailable for this operation",graph.inset(12.0),look::BODY,look::T2,Align::Center);
+        } else {
+            let max=self.history.iter().copied().fold(1.0,f64::max);let bw=graph.w/45.0;
+            for(i,v)in self.history.iter().enumerate(){let bh=(graph.h*(*v/max) as f32).max(1.0);c.fill(Rect::new(graph.x+i as f32*bw,graph.y+graph.h-bh,(bw-2.0).max(1.0),bh),1.0,look::accent().alpha(0.65));}
+        }
         let remaining=if total==0 {tf.saturating_sub(files)} else {total.saturating_sub(b)};
-        let eta=if remaining>0&&self.speed>0.0&&!p.paused.load(Relaxed){format!("~{} s remaining",(remaining as f64/self.speed).ceil() as u64)}else{"Estimating time…".into()};
-        let counts=if total==0 {format!("{} / {} items",files,tf)} else {format!("{} / {} files · {} / {}",files,tf,crate::size_text(b),crate::size_text(total))};
+        let eta=if system {"Estimated progress · cancellation at next system callback".into()}else if remaining>0&&self.speed>0.0&&!p.paused.load(Relaxed){format!("~{} s remaining",(remaining as f64/self.speed).ceil() as u64)}else{"Estimating time…".into()};
+        let counts=if system {format!("{} items reported complete",files)}else if total==0 {format!("{} / {} items",files,tf)} else {format!("{} / {} files · {} / {}",files,tf,crate::size_text(b),crate::size_text(total))};
         c.text_fit(&counts,Rect::new(20.0,214.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
         c.text_fit(&eta,Rect::new(20.0,240.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&p.current.lock().unwrap(),Rect::new(20.0,266.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);

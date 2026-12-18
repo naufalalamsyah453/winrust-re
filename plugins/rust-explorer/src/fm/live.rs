@@ -349,8 +349,9 @@ pub fn run(owner: isize, d: Do) {
             }
         }),
         Do::DropOn { paths, to, copy } => defer(move || {
-            let _ = crate::sh::fileop(hw(owner), if copy { crate::sh::Op::Copy } else { crate::sh::Op::Move }, &paths, &to);
-            post(owner, MSG_RELOAD);
+            if !crate::jobs::transfer(owner, paths, to, !copy, None) {
+                crate::transfer_popup::job_error("Another file operation is running. Try again.".into());
+            }
         }),
         Do::Zip { dir, paths } => {
             let base = if paths.len() == 1 { paths[0].file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { dir.file_name().map_or("Archive".into(), |n| n.to_string_lossy().into_owned()) };

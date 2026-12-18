@@ -501,7 +501,7 @@ pub fn drag_end(h: HWND, list: HWND) -> bool {
             if recycle::is_bin(&t) {
                 crate::transfer_popup::ask_delete(h as isize, paths, false);
             } else {
-                let _ = sh::fileop(h as _, sh::Op::Move, &paths, &t);
+                if !crate::jobs::transfer(h as isize, paths, t, true, None) { crate::transfer_popup::job_error("Another file operation is running. Try again.".into()); }
             }
             let _ = dir;
             unsafe { PostMessageW(h, WM_APP, 0, 0) }; // reload: the moved icons are gone from here

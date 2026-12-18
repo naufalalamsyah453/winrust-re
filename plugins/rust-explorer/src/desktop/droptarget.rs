@@ -3,7 +3,7 @@
 use std::{ffi::c_void, path::PathBuf};
 use windows::{core::*, Win32::{Foundation::*, System::{Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject}, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::{Shell::{CLSID_DragDropHelper, IDropTargetHelper}, WindowsAndMessaging::*}}};
 
-use crate::sh::{Op, fileop, hdrop_paths};
+use crate::sh::hdrop_paths;
 
 #[implement(IDropTarget)]
 struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, lit: std::cell::Cell<isize>, from_bin: std::cell::Cell<bool>, helper: Option<IDropTargetHelper> }
@@ -176,11 +176,13 @@ impl IDropTarget_Impl for DropT_Impl {
             self.dropped(&o, pt, DROPEFFECT_NONE);
             return Ok(());
         }
-        let effect = if copy { DROPEFFECT_COPY } else { DROPEFFECT_MOVE };
-        unsafe { *e = effect };
-        self.dropped(&o, pt, effect);
-        let _ = fileop(self.main as *mut c_void, if copy { Op::Copy } else { Op::Move }, &paths, &to);
-        unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), WM_APP, WPARAM(0), LPARAM(0)); }
+        // The worker owns the actual move. An async drop must never tell
+        // the source to delete files while the destination is still copying.
+        let started=crate::jobs::transfer(self.main, paths, to, !copy, None);
+        let effect=if started && copy { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        unsafe { *e=effect; }
+        self.dropped(&o,pt,effect);
+        if !started { crate::transfer_popup::job_error("Another file operation is running. Try again.".into()); }
         Ok(())
     }
 }

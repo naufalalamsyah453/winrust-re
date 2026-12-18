@@ -725,10 +725,10 @@ impl App for Fm {
                 cx.invalidate();
             }
             m if m == crate::WM_JOB => {
-                // SAFETY: `wp` is the `Box<Option<String>>` the job's worker posted, taken back exactly once.
-                let err = unsafe { *Box::from_raw(wp as *mut Option<String>) };
+                // SAFETY: `wp` is the `Box<jobs::JobDone>` the job's worker posted, taken back exactly once.
+                let done = unsafe { *Box::from_raw(wp as *mut crate::jobs::JobDone) };
                 self.job = None;
-                crate::cut_finished(err.is_none());
+                let err = crate::finish_job(done);
                 self.reload(cx);
                 if let Some(e) = err {
                     cx.toast(e, None);
@@ -851,8 +851,12 @@ impl App for Fm {
     }
 
     fn drop_effect(&self, paths: &[String], ctrl: bool) -> DropFx {
-        // the restore is done later by a worker: the source is told nothing was moved, and takes nothing away
-        if from_bin(paths) { DropFx::Handled } else { self.drag_effect(paths, ctrl) }
+        // All filesystem drops are handled asynchronously. Never authorize an OLE
+        // drag source to delete originals before our job actually moves them.
+        if from_bin(paths) { DropFx::Handled } else {
+            let effect=self.drag_effect(paths,ctrl);
+            if effect==DropFx::Move { DropFx::Handled } else { effect }
+        }
     }
 
     fn drop(&mut self, paths: Vec<String>, x: f32, y: f32, cx: &mut Cx) {

@@ -23,6 +23,9 @@ pub struct Progress {
     pub(crate) paused: AtomicBool,
     pub(crate) pausable: AtomicBool,
     pub(crate) finalizing: AtomicBool,
+    // Shell work units are estimates, NOT bytes or item counts.
+    pub(crate) system_assisted: AtomicBool,
+    shell_work: AtomicU64,
     pub(crate) popup_open: AtomicBool,
     pub(crate) popup_hwnd: AtomicIsize,
     pub(crate) current: Mutex<String>,
@@ -33,10 +36,24 @@ pub struct Progress {
 
 impl Progress {
     fn new(what: String) -> Arc<Progress> {
-        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), control: Mutex::new(()), paused: false.into(), pausable: false.into(), finalizing: false.into(), popup_open: false.into(), popup_hwnd: 0.into(), current: Mutex::new(String::new()), route: Mutex::new(String::new()), done: false.into(), started: Instant::now() })
+        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), control: Mutex::new(()), paused: false.into(), pausable: false.into(), finalizing: false.into(), system_assisted: false.into(), shell_work: 0.into(), popup_open: false.into(), popup_hwnd: 0.into(), current: Mutex::new(String::new()), route: Mutex::new(String::new()), done: false.into(), started: Instant::now() })
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn fraction(&self) -> Option<f64> {
+        if self.system_assisted.load(Relaxed) {
+            let work = self.shell_work.load(Relaxed);
+            let total = work >> 32;
+            return (total > 0).then(|| (work as u32 as f64 / total as f64).clamp(0.0, 1.0));
+        }
+        let (b,tb,f,tf) = (self.bytes.load(Relaxed), self.total_bytes.load(Relaxed), self.files.load(Relaxed), self.total_files.load(Relaxed));
+        if tb > 0 { Some((b as f64 / tb as f64).clamp(0.0,1.0)) }
+        else if tf > 0 { Some((f as f64 / tf as f64).clamp(0.0,1.0)) }
+        else { None }
+    }
+    pub(crate) fn system_progress(&self, total: u32, done: u32) {
+        self.shell_work.store((u64::from(total) << 32) | u64::from(done.min(total)), Relaxed);
+    }
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
     }
     pub(crate) fn request_cancel(&self){let _guard=self.control.lock().unwrap();if !self.finalizing.load(Relaxed){self.cancel.store(true,Relaxed);self.paused.store(false,Relaxed);}}
@@ -54,14 +71,14 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The label of the job that runs and how far it is, 0 to 1 (None while its size is not known yet): what the window's status line draws.
 pub fn progress() -> Option<(String, Option<f32>)> {
     let p = JOB.lock().unwrap().clone()?;
-    let (b, tb, f, tf) = (p.bytes.load(Relaxed), p.total_bytes.load(Relaxed), p.files.load(Relaxed), p.total_files.load(Relaxed));
-    let frac = if tb > 0 { Some((b as f64 / tb as f64).clamp(0.0, 1.0) as f32) } else if tf > 0 { Some((f as f64 / tf as f64).clamp(0.0, 1.0) as f32) } else { None };
+    let (b,tb)=(p.bytes.load(Relaxed),p.total_bytes.load(Relaxed));
+    let frac=p.fraction().map(|f|f as f32);
     // "Copying Temp  ·  46%  ·  112 MB/s": the design's label, with how far and how fast
     let mut label = p.what.clone();
     if let Some(x) = frac {
         label += &format!("  \u{00B7}  {}%", (x * 100.0).round());
     }
-    if tb > 0 {
+    if tb > 0 && !p.system_assisted.load(Relaxed) {
         let secs = p.started.elapsed().as_secs_f64().max(0.1);
         label += &format!("  \u{00B7}  {}", tf!("{}/с", "{}/s", ja: "{}/秒", pt: "{}/s", zh: "{}/秒", super::size_text((b as f64 / secs) as u64)));
     }
@@ -85,8 +102,19 @@ pub fn cancel() {
     }
 }
 
-/// Runs `f` on a worker thread; its error (or None) is posted to `h` as WM_JOB (wp = Box<Option<String>>).
-fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<(), String> + Send + 'static) -> bool {
+/// Each completion owns its exact clipboard transaction, not a shared global
+/// pending cut which could be consumed by a different job's late message.
+pub(crate) struct JobDone {
+    pub(crate) error: Option<String>,
+    pub(crate) cut: Option<(Vec<PathBuf>, u32)>,
+}
+
+fn spawn(h: isize, what: String, f: impl FnOnce(&Arc<Progress>) -> Result<(), String> + Send + 'static) -> bool {
+    spawn_with_cut(h, what, None, f)
+}
+
+/// Runs the operation on a worker; the completion is posted to h as WM_JOB.
+fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: impl FnOnce(&Arc<Progress>) -> Result<(), String> + Send + 'static) -> bool {
     if RUNNING.swap(true, Relaxed) {
         return false;
     }
@@ -115,8 +143,12 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<(), String>
         if popup!=0 { winrust_ui::window::post(popup,crate::transfer_popup::TICK,0,0); }
         RUNNING.store(false, Relaxed);
         let _ = ticker.join();
-        let msg = Box::new(r.err());
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as _, super::WM_JOB, Box::into_raw(msg) as usize, 0) };
+        let msg = Box::into_raw(Box::new(JobDone { error: r.err(), cut }));
+        unsafe {
+            if windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as _, super::WM_JOB, msg as usize, 0) == 0 {
+                drop(Box::from_raw(msg));
+            }
+        }
     });
     true
 }
@@ -258,7 +290,13 @@ pub fn can_fast_copy(from: &[PathBuf], to: &Path) -> bool {
 
 /// Some source's name is already taken in `to` (its own folder included). Only "not found" means free, as in `free_name`.
 pub fn clashes(from: &[PathBuf], to: &Path) -> bool {
-    from.iter().any(|p| p.file_name().is_some_and(|n| !fs::symlink_metadata(to.join(n)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)))
+    let mut names=std::collections::HashSet::new();
+    from.iter().any(|p| p.file_name().is_some_and(|n| {
+        // A multi-folder selection may contain two identically named roots.
+        // Leave those decisions to the Shell rather than silently merging them.
+        !names.insert(n.to_string_lossy().to_lowercase())
+            || !fs::symlink_metadata(to.join(n)).is_err_and(|e| e.kind()==std::io::ErrorKind::NotFound)
+    }))
 }
 
 /// The destination accepts new files without elevation (otherwise the shell copy asks for it).
@@ -355,14 +393,42 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
     if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
-/// Copies `from` into `to` (names that exist there get " (2)"); `then_delete` = a move across drives: the sources go away
-/// only when every file arrived.
-pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, then_delete: bool) -> bool {
-    let what = if then_delete { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制") }.to_string();
-    spawn(h, what, move |p| {
-        p.pausable.store(true,Relaxed);
+/// All filesystem moves and copies use the same job/popup. Native fast copy
+/// is used on writable, conflict-free paths. Same-volume renames, protected
+/// destinations and conflicts use the shell service WITHOUT its progress UI.
+pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq: Option<u32>) -> bool {
+    if from.is_empty() { return false; }
+    let what = if moving { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制") }.to_string();
+    let cut = cut_seq.filter(|_| moving).map(|seq| (from.clone(),seq));
+    spawn_with_cut(h, what, cut, move |p| {
         *p.route.lock().unwrap()=format!("{} → {}",from.first().and_then(|p|p.parent()).map_or(String::new(),|p|p.display().to_string()),to.display());
-        copy_now(&from, &to, then_delete, p)
+        if p.cancelled() { return Err("Cancelled".into()); }
+        let fast = can_fast_copy(&from, &to)
+            && !(moving && from.iter().all(|src| same_volume(src, &to)))
+            && !clashes(&from, &to) && writable(&to);
+        if fast {
+            p.pausable.store(true,Relaxed);
+            copy_now(&from, &to, moving, p)
+        } else {
+            p.system_assisted.store(true,Relaxed);
+            crate::sh::transfer_with_progress(h, &from, &to, moving, p.clone()).map_err(|e| e.to_string())?;
+            // A shell move can skip a conflict; do not clear cut unless all
+            // exact source paths actually disappeared. Never delete them here.
+            if moving && from.iter().any(|src| !fs::symlink_metadata(src).is_err_and(|e| e.kind()==std::io::ErrorKind::NotFound)) {
+                return Err("Move incomplete: one or more source items remain.".into());
+            }
+            Ok(())
+        }
+    })
+}
+
+/// Shell namespace clipboard items (phone, compressed folders) also get our
+/// progress popup. Capture the sequence so a newer clipboard isn't pasted.
+pub fn transfer_virtual(h: isize, to: PathBuf, seq: u32) -> bool {
+    spawn(h, "Copying".into(), move |p| {
+        p.system_assisted.store(true,Relaxed);
+        *p.route.lock().unwrap()=format!("Clipboard → {}",to.display());
+        crate::sh::paste_items_with_progress(h,&to,seq,p.clone()).map_err(|e|e.to_string())
     })
 }
 
@@ -1040,5 +1106,54 @@ mod delete_tests {
         assert!(!root.join("folder").exists());
         assert_eq!(fs::read(root.join("keep.txt")).unwrap(),b"keep");
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shell_transfer_tests {
+    use super::*;
+    #[test]
+    fn shell_points_are_fraction_not_fake_bytes() {
+        let p=Progress::new("Moving".into());
+        p.system_assisted.store(true,Relaxed);
+        assert_eq!(p.fraction(),None);
+        p.system_progress(20,8);
+        assert_eq!(p.fraction(),Some(0.4));
+        assert_eq!(p.bytes.load(Relaxed),0);
+        assert_eq!(p.total_bytes.load(Relaxed),0);
+        p.system_progress(20,30);
+        assert_eq!(p.fraction(),Some(1.0));
+        p.system_progress(0,20);
+        assert_eq!(p.fraction(),None);
+    }
+
+    #[test]
+    fn system_assisted_copy_move_and_cancel_use_the_same_progress_object() {
+        let root=std::env::temp_dir().join(format!("winrust-shell-transfer-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
+        let _cleanup=Cleanup(root.clone());
+        let src=root.join("src");
+        let dst=root.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let source=src.join("sample.txt");
+        fs::write(&source,b"winrust").unwrap();
+        let p=Progress::new("Copying".into());p.system_assisted.store(true,Relaxed);
+        crate::sh::transfer_with_progress(0,std::slice::from_ref(&source),&dst,false,p).unwrap();
+        assert_eq!(fs::read(dst.join("sample.txt")).unwrap(),b"winrust");
+        assert!(source.exists());
+        let second=src.join("moved.txt");
+        fs::write(&second,b"move").unwrap();
+        let p=Progress::new("Moving".into());p.system_assisted.store(true,Relaxed);
+        crate::sh::transfer_with_progress(0,std::slice::from_ref(&second),&dst,true,p).unwrap();
+        assert_eq!(fs::read(dst.join("moved.txt")).unwrap(),b"move");
+        assert!(!second.exists());
+        let cancelled=src.join("cancelled.txt");
+        fs::write(&cancelled,b"keep").unwrap();
+        let p=Progress::new("Moving".into());p.request_cancel();
+        assert!(crate::sh::transfer_with_progress(0,std::slice::from_ref(&cancelled),&dst,true,p).is_err());
+        assert!(cancelled.exists());
+        assert!(!dst.join("cancelled.txt").exists());
     }
 }

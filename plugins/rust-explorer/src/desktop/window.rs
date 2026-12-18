@@ -696,8 +696,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 0
             }
             WM_JOB => {
-                let err = *Box::from_raw(wp as *mut Option<String>);
-                cut_finished(err.is_none());
+                let err = crate::finish_job(*Box::from_raw(wp as *mut crate::jobs::JobDone));
                 reload(h);
                 if let Some(e) = err { crate::transfer_popup::job_error(e); }
                 0

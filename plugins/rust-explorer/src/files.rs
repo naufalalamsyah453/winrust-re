@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<Option<String>> (the error, if any)
+pub(crate) const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<jobs::JobDone>
 
 /// Our own tools installed by the launcher (photoview, videoview, winrust-disk; the terminal is `winrust_common::terminal`): the exe in Program Files, None when not installed.
 pub(crate) fn tool(name: &str) -> Option<PathBuf> {
@@ -114,38 +114,25 @@ pub(crate) fn new_entry_named(dir: &Path, base: &str, folder: bool) -> Option<St
     path.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
-/// Pastes what is on the system clipboard (files copied or cut here or in any other file manager, or items with no file path that
-/// Explorer copied out of a .zip or a phone).
-/// Copies and moves to another drive run in our own copier (jobs.rs: parallel on SSDs, unbuffered for big files); moves on the
-/// same drive (a rename), shell items, and folders that need elevation go through the shell.
+/// All transfer paths share the Rust job and progress popup, including
+/// protected folders that need the shell's permission/conflict handling.
 pub(crate) fn paste(h: HWND, dir: &PathBuf) {
-    if zipx::split_zip(dir).is_some() { return; } // an archive is read-only here
-    let seq = sh::clipboard_sequence();
-    let Some((paths, cut)) = sh::clip_get() else {
-        // no file paths: shell items (copied in Explorer from a .zip or a phone) are copied by the shell, anything else is ignored
-        if let Err(e) = sh::paste_items(h, dir) {
-            if sh::can_paste() { warn(h, &format!("Paste failed: {e}")); }
-        }
+    if zipx::split_zip(dir).is_some() { return; }
+    if jobs::busy() {
+        transfer_popup::job_error("Another file operation is running. Try again.".into());
         return;
-    };
-    // a name already in `dir` goes to the shell, which asks what to do with it (replace, skip, decide for each); our copier would only rename (#433)
-    let fast = jobs::can_fast_copy(&paths, dir) && !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && !jobs::clashes(&paths, dir) && jobs::writable(dir);
-    if fast && !jobs::busy() {
-        // the clipboard is emptied when the move has arrived (cut_finished, from WM_JOB), not before: a failed or cancelled move keeps its cut
-        if cut { *PENDING_CUT.lock().unwrap() = Some((paths.clone(), seq)); }
-        if !jobs::copy(h as isize, paths, dir.clone(), cut) { *PENDING_CUT.lock().unwrap() = None; }
-    } else {
-        match sh::fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir) {
-            Ok(()) if cut => sh::clear_cut_if(seq, &paths),
-            Ok(()) => {},
-            Err(e) if e.code() == windows::Win32::Foundation::E_ABORT => {},
-            Err(e) => warn(h, &format!("Paste failed: {e}")),
-        }
     }
+    let seq=sh::clipboard_sequence();
+    let started=match sh::clip_get() {
+        Some((paths,cut)) => {
+            if sh::clipboard_sequence()!=seq { return; }
+            jobs::transfer(h as isize,paths,dir.clone(),cut,cut.then_some(seq))
+        }
+        None if sh::can_paste() => jobs::transfer_virtual(h as isize,dir.clone(),seq),
+        None => return,
+    };
+    if !started { transfer_popup::job_error("Another file operation is running. Try again.".into()); }
 }
-
-/// What a cut handed to our own copier: the clipboard is emptied only when that job ended well and still holds the same cut.
-static PENDING_CUT: std::sync::Mutex<Option<(Vec<PathBuf>, u32)>> = std::sync::Mutex::new(None);
 
 /// Whether a finished move empties the clipboard: it did not fail, and the clipboard still holds the cut that was moved (a new Ctrl+C
 /// or Ctrl+X made while the job ran is not to be wiped).
@@ -153,10 +140,11 @@ pub(crate) fn clears_cut(pending: &[PathBuf], ok: bool, clip: Option<(Vec<PathBu
     ok && !pending.is_empty() && clip.is_some_and(|(paths, cut)| cut && paths == pending)
 }
 
-/// The copier's job ended (WM_JOB), `ok` = with no error: empties the clipboard of a cut that arrived.
-pub(crate) fn cut_finished(ok: bool) {
-    let pending = PENDING_CUT.lock().unwrap().take();
-    if let Some((paths, seq)) = pending.filter(|_| ok) { sh::clear_cut_if(seq, &paths); }
+/// Clear only the cut carried by this successful job's own completion.
+pub(crate) fn finish_job(done: jobs::JobDone) -> Option<String> {
+    let jobs::JobDone {error,cut}=done;
+    if error.is_none() { if let Some((paths,seq))=cut { sh::clear_cut_if(seq,&paths); } }
+    error
 }
 
 pub(crate) fn warn(h: HWND, text: &str) {
