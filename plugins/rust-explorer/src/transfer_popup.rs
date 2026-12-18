@@ -188,6 +188,123 @@ impl App for ConflictPrompt {
     }
 }
 
+/// The merge prompt shows exact nested conflicts. Every conflict defaults
+/// to keeping the existing file; choosing Merge is an explicit decision.
+#[derive(Clone,Debug)]
+pub(crate) struct MergeConflict{
+    pub relative:String,
+    pub incoming_size:u64,
+    pub existing_size:u64,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) enum MergeChoice{Cancel,KeepBoth,SystemReview,Merge(Vec<bool>)}
+const MERGE_ACCEPT:Id=40;
+const MERGE_KEEP_FOLDER:Id=41;
+const MERGE_SYSTEM:Id=42;
+const MERGE_CANCEL:Id=43;
+const MERGE_PREV:Id=44;
+const MERGE_NEXT:Id=45;
+const MERGE_KEEP_ALL:Id=46;
+const MERGE_REPLACE_ALL:Id=47;
+const MERGE_ROW:Id=50;
+const MERGE_ROWS:usize=5;
+
+pub(crate) fn ask_merge(p:Arc<Progress>,target:std::path::PathBuf,files:usize,dirs:usize,conflicts:Vec<MergeConflict>)->MergeChoice{
+    if p.cancelled(){return MergeChoice::Cancel}
+    p.waiting_conflict.store(true,Relaxed);
+    let answer=Arc::new(std::sync::Mutex::new(MergeChoice::Cancel));
+    let replace=vec![false;conflicts.len()];
+    let _=run(Box::new(MergePrompt{p:p.clone(),answer:answer.clone(),target,files,dirs,conflicts,replace,page:0}),
+        Options{class:"WinRustFolderMerge",size:(680.0,480.0),icon:0,place_file:None});
+    p.conflict_hwnd.store(0,Relaxed);
+    p.waiting_conflict.store(false,Relaxed);
+    if p.cancelled(){return MergeChoice::Cancel}
+    let result=answer.lock().unwrap().clone();
+    result
+}
+
+struct MergePrompt{
+    p:Arc<Progress>,
+    answer:Arc<std::sync::Mutex<MergeChoice>>,
+    target:std::path::PathBuf,
+    files:usize,
+    dirs:usize,
+    conflicts:Vec<MergeConflict>,
+    replace:Vec<bool>,
+    page:usize,
+}
+impl MergePrompt{
+    fn pages(&self)->usize{self.conflicts.len().div_ceil(MERGE_ROWS).max(1)}
+    fn respond(&self,answer:MergeChoice,cx:&mut Cx){
+        if !self.p.cancelled(){*self.answer.lock().unwrap()=answer;}
+        cx.close_window();
+    }
+}
+impl App for MergePrompt{
+    fn title(&self)->String{"Merge folders".into()}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
+    fn min_size(&self)->(f32,f32){(650.0,480.0)}
+    fn start(&mut self,h:isize){
+        self.p.conflict_hwnd.store(h,Relaxed);
+        winrust_ui::window::post(h,TICK,0,0);
+    }
+    fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
+        let(w,h)=f.size;
+        c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        c.text_fit("Merge folders",Rect::new(20.0,10.0,w-40.0,38.0),Font::new(23.0,600),look::T1,Align::Start);
+        c.text_fit(&self.target.display().to_string(),Rect::new(20.0,50.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(&format!("{} new files · {} new folders · {} conflicting files",self.files.saturating_sub(self.conflicts.len()),self.dirs,self.conflicts.len()),
+            Rect::new(20.0,75.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
+        if self.conflicts.is_empty(){
+            c.text_fit("No nested file conflicts. Existing files stay unchanged.",Rect::new(20.0,119.0,w-40.0,34.0),look::BODY,look::T2,Align::Start);
+        }else{
+            button(c,f,MERGE_KEEP_ALL,Rect::new(20.0,109.0,150.0,29.0),"Keep all existing",Kind::Quiet);
+            button(c,f,MERGE_REPLACE_ALL,Rect::new(180.0,109.0,150.0,29.0),"Replace all conflicts",Kind::Quiet);
+            let selection=self.replace.iter().filter(|&&v|v).count();
+            c.text_fit(&format!("{selection} selected for replacement"),Rect::new(340.0,109.0,w-360.0,29.0),look::BODY,look::T2,Align::End);
+            for (row,conflict) in self.conflicts.iter().skip(self.page*MERGE_ROWS).take(MERGE_ROWS).enumerate(){
+                let i=self.page*MERGE_ROWS+row;
+                let y=148.0+row as f32*44.0;
+                c.fill(Rect::new(20.0,y,w-40.0,41.0),6.0,look::CARD);
+                c.text_fit(&conflict.relative,Rect::new(29.0,y+1.0,w-193.0,20.0),look::BODY,look::T1,Align::Start);
+                c.text_fit(&format!("Incoming {} · existing {}",crate::size_text(conflict.incoming_size),crate::size_text(conflict.existing_size)),
+                    Rect::new(29.0,y+21.0,w-193.0,18.0),look::BODY,look::T2,Align::Start);
+                button(c,f,MERGE_ROW+row as Id,Rect::new(w-147.0,y+5.0,118.0,31.0),
+                    if self.replace[i]{"Replace"}else{"Keep existing"},Kind::Quiet);
+            }
+            let y=371.0;
+            if self.page>0{button(c,f,MERGE_PREV,Rect::new(20.0,y,94.0,28.0),"Previous",Kind::Quiet);}
+            if self.page+1<self.pages(){button(c,f,MERGE_NEXT,Rect::new(w-114.0,y,94.0,28.0),"Next",Kind::Quiet);}
+            c.text_fit(&format!("Page {} of {}",self.page+1,self.pages()),Rect::new(120.0,y,w-240.0,28.0),look::BODY,look::T2,Align::Center);
+        }
+        c.text_fit("Replaced files are backed up. The source folder is not modified.",Rect::new(20.0,h-76.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        let bw=(w-70.0)/4.0;
+        for (i,(id,label,kind)) in [(MERGE_KEEP_FOLDER,"Keep both folders",Kind::Quiet),(MERGE_SYSTEM,"Windows review…",Kind::Quiet),(MERGE_CANCEL,"Cancel",Kind::Quiet),(MERGE_ACCEPT,"Merge selected",Kind::Accent)].into_iter().enumerate(){
+            button(c,f,id,Rect::new(20.0+(bw+10.0)*i as f32,h-42.0,bw,32.0),label,kind);
+        }
+    }
+    fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
+        match id{
+            MERGE_PREV=>self.page=self.page.saturating_sub(1),
+            MERGE_NEXT=>self.page=(self.page+1).min(self.pages()-1),
+            MERGE_KEEP_ALL=>self.replace.fill(false),
+            MERGE_REPLACE_ALL=>self.replace.fill(true),
+            MERGE_ACCEPT=>self.respond(MergeChoice::Merge(self.replace.clone()),cx),
+            MERGE_KEEP_FOLDER=>self.respond(MergeChoice::KeepBoth,cx),
+            MERGE_SYSTEM=>self.respond(MergeChoice::SystemReview,cx),
+            MERGE_CANCEL=>self.respond(MergeChoice::Cancel,cx),
+            id if (MERGE_ROW..MERGE_ROW+MERGE_ROWS as Id).contains(&id)=>{
+                if let Some(choice)=self.replace.get_mut(self.page*MERGE_ROWS+(id-MERGE_ROW)as usize){*choice=!*choice;}
+            }
+            _=>return,
+        }
+        cx.invalidate();
+    }
+    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
+    fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){if msg==TICK&&self.p.cancelled(){cx.close_window();}}
+}
+
 const CONFIRM:Id=21;
 const DISMISS:Id=22;
 static ASKING:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);

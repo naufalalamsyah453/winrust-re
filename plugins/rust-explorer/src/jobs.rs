@@ -587,6 +587,58 @@ impl QueueGuard{
 }
 
 const REPLACE_BATCH_LIMIT:usize=64;
+const MERGE_DIR_LIMIT:usize=64;
+const MERGE_DEPTH_LIMIT:usize=16;
+
+struct MergeSourceDir {
+    path:PathBuf,
+    identity:QueueDir,
+    names:Vec<std::ffi::OsString>,
+}
+struct MergeExistingDir { path:PathBuf, identity:QueueDir }
+struct FolderMerge {
+    target:PathBuf,
+    source_dirs:Vec<MergeSourceDir>,
+    existing_dirs:Vec<MergeExistingDir>,
+    create_dirs:Vec<PathBuf>,
+}
+impl FolderMerge {
+    fn destinations_unchanged(&self)->bool{
+        self.existing_dirs.iter().all(|d|queue_dir(&d.path).as_ref()==Some(&d.identity))
+    }
+    fn source_unchanged(&self)->bool{
+        self.source_dirs.iter().all(|d|
+            queue_dir(&d.path).as_ref()==Some(&d.identity)
+                && merge_names(&d.path).as_ref()==Some(&d.names))
+    }
+    fn snapshot_unchanged(&self)->bool{
+        self.destinations_unchanged()
+            && self.create_dirs.iter().all(|d|destination_free(d))
+            && self.source_unchanged()
+    }
+}
+
+// Read just one bounded directory at a time; a changed or oversized tree
+// must be reviewed through Windows rather than partially merged.
+fn merge_names(path:&Path)->Option<Vec<std::ffi::OsString>>{
+    let mut names=Vec::new();
+    let mut folded=std::collections::HashSet::new();
+    for item in fs::read_dir(path).ok()?{
+        if names.len()>=REPLACE_BATCH_LIMIT+MERGE_DIR_LIMIT{return None}
+        let name=item.ok()?.file_name();
+        if name.to_string_lossy().contains(':')||!folded.insert(name.to_string_lossy().to_lowercase()){return None}
+        names.push(name);
+    }
+    names.sort();
+    Some(names)
+}
+fn merge_dir(path:&Path)->Option<QueueDir>{
+    use std::os::windows::fs::MetadataExt;
+    let meta=fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir()||meta.file_attributes()&(1|4|0x400|0x1000)!=0{return None}
+    queue_dir(path)
+}
+
 struct ReplaceEntry {
     source:PathBuf,
     target:PathBuf,
@@ -618,6 +670,7 @@ struct ReplacePlan {
     destination:PathBuf,
     parent:QueueDir,
     moving:bool,
+    folder:Option<FolderMerge>,
 }
 impl ReplacePlan {
     fn new(from:&[PathBuf],to:&Path,moving:bool)->Option<Self>{
@@ -647,11 +700,90 @@ impl ReplacePlan {
         }
         if !entries.iter().any(|e|e.target_stamp.is_some()){return None}
         if entries.iter().any(|e|e.target_stamp.as_ref().is_some_and(|t|sources.contains(&(t.volume,t.index)))){return None}
-        Some(Self{entries,destination:to.to_owned(),parent,moving})
+        Some(Self{entries,destination:to.to_owned(),parent,moving,folder:None})
+    }
+    /// First native merge increment: a single ordinary source folder, its
+    /// existing namesake at the destination, and a bounded copy-only tree.
+    /// Capture every planned directory and file before offering choices.
+    fn for_merge(source:&Path,to:&Path,p:&Progress)->Option<Self>{
+        let parent=queue_dir(to)?;
+        let source_id=merge_dir(source)?;
+        let root=to.join(source.file_name()?);
+        let root_id=merge_dir(&root)?;
+        if root_id.volume!=parent.volume{return None}
+        let folded=|path:&Path|PathBuf::from(path.to_string_lossy().to_lowercase());
+        let a=folded(&source_id.canonical);
+        let b=folded(&root_id.canonical);
+        if a.starts_with(&b)||b.starts_with(&a){return None}
+        let mut folder=FolderMerge{target:root.clone(),source_dirs:Vec::new(),existing_dirs:Vec::new(),create_dirs:Vec::new()};
+        let mut entries=Vec::new();
+        let mut sources=std::collections::HashSet::new();
+        // Iterative bounded scan, parents are always recorded before children.
+        let mut pending=vec![(source.to_owned(),root,0usize)];
+        while let Some((src,dst,depth))=pending.pop(){
+            if p.cancelled()||depth>MERGE_DEPTH_LIMIT||folder.source_dirs.len()>=MERGE_DIR_LIMIT{return None}
+            let source_dir=merge_dir(&src)?;
+            if depth==0&&source_dir!=source_id{return None}
+            let names=merge_names(&src)?;
+            if destination_free(&dst){
+                if depth==0{return None}
+                folder.create_dirs.push(dst.clone());
+            }else{
+                let identity=merge_dir(&dst)?;
+                if identity.volume!=parent.volume||(depth==0&&identity!=root_id){return None}
+                folder.existing_dirs.push(MergeExistingDir{path:dst.clone(),identity});
+            }
+            for name in &names{
+                if p.cancelled(){return None}
+                let src_file=src.join(name);
+                let dst_file=dst.join(name);
+                let meta=fs::symlink_metadata(&src_file).ok()?;
+                if meta.is_dir(){
+                    if pending.len()+folder.source_dirs.len()+1>=MERGE_DIR_LIMIT{return None}
+                    // No junction traversal or file/directory type collision.
+                    merge_dir(&src_file)?;
+                    pending.push((src_file,dst_file,depth+1));
+                }else{
+                    if entries.len()>=REPLACE_BATCH_LIMIT{return None}
+                    let source_stamp=replace_stamp(&src_file)?;
+                    if !sources.insert((source_stamp.volume,source_stamp.index)){return None}
+                    let target_stamp=if destination_free(&dst_file){None}else{Some(replace_stamp(&dst_file)?)};
+                    if target_stamp.as_ref().is_some_and(|t|t.volume!=parent.volume){return None}
+                    entries.push(ReplaceEntry{source:src_file,target:dst_file,source_stamp,target_stamp,source_parent:Some(queue_dir(&src)?)});
+                }
+            }
+            folder.source_dirs.push(MergeSourceDir{path:src,identity:source_dir,names});
+        }
+        if entries.iter().any(|e|e.target_stamp.as_ref().is_some_and(|t|sources.contains(&(t.volume,t.index)))){return None}
+        // Determine stable ordering for review and numeric recovery names.
+        entries.sort_by_key(|e|e.target.clone());
+        let plan=Self{entries,destination:to.to_owned(),parent,moving:false,folder:Some(folder)};
+        if !plan.unchanged(){return None}
+        Some(plan)
+    }
+    fn merge_conflicts(&self)->Vec<crate::transfer_popup::MergeConflict>{
+        let Some(folder)=&self.folder else{return Vec::new()};
+        self.entries.iter().filter_map(|e|e.target_stamp.as_ref().map(|old|crate::transfer_popup::MergeConflict{
+            relative:e.target.strip_prefix(&folder.target).unwrap_or(&e.target).display().to_string(),
+            incoming_size:e.source_stamp.size,existing_size:old.size,
+        })).collect()
+    }
+    fn select_merge(&mut self,replace:&[bool])->bool{
+        if self.folder.is_none()||self.conflicts()!=replace.len()||!self.unchanged(){return false}
+        let mut selected=replace.iter();
+        self.entries.retain(|e|e.target_stamp.is_none()||selected.next().copied().unwrap_or(false));
+        true
     }
     fn conflicts(&self)->usize{self.entries.iter().filter(|e|e.target_stamp.is_some()).count()}
-    fn parent_unchanged(&self)->bool{queue_dir(&self.destination).as_ref()==Some(&self.parent)}
-    fn unchanged(&self)->bool{self.parent_unchanged()&&self.entries.iter().all(ReplaceEntry::unchanged)}
+    fn parent_unchanged(&self)->bool{
+        queue_dir(&self.destination).as_ref()==Some(&self.parent)
+            && self.folder.as_ref().is_none_or(FolderMerge::destinations_unchanged)
+    }
+    fn unchanged(&self)->bool{
+        self.parent_unchanged()
+            && self.folder.as_ref().is_none_or(FolderMerge::snapshot_unchanged)
+            && self.entries.iter().all(ReplaceEntry::unchanged)
+    }
 }
 /// No overwrite on installation or rollback. A competing arrival must
 /// survive even if it prevents automatic recovery of an original name.
@@ -676,6 +808,9 @@ struct StagedBatch {
     incoming_id:QueueDir,
     previous_id:QueueDir,
     entries:Vec<StagedEntry>,
+    // The only directories an automatic rollback may remove, and only
+    // when still the object created by us, empty, with parents unchanged.
+    created_dirs:Vec<(PathBuf,Option<QueueDir>)>,
 }
 impl StagedBatch {
     fn directories_unchanged(&self,plan:&ReplacePlan)->bool{
@@ -683,6 +818,7 @@ impl StagedBatch {
             && queue_dir(&self.recovery).as_ref()==Some(&self.recovery_id)
             && queue_dir(&self.incoming_dir).as_ref()==Some(&self.incoming_id)
             && queue_dir(&self.previous_dir).as_ref()==Some(&self.previous_id)
+            && self.created_dirs.iter().all(|(path,id)|id.as_ref().is_some_and(|expected|queue_dir(path).as_ref()==Some(expected)))
     }
 }
 fn reserve_recovery(plan:&ReplacePlan)->std::io::Result<PathBuf>{
@@ -714,18 +850,22 @@ fn stage_replacement(plan:&ReplacePlan,p:&Progress)->Result<StagedBatch,String>{
     let recovery_id=queue_dir(&recovery).ok_or_else(||stage_error("Recovery folder identity unavailable"))?;
     let incoming_id=queue_dir(&incoming_dir).ok_or_else(||stage_error("Staging folder identity unavailable"))?;
     let previous_id=queue_dir(&previous_dir).ok_or_else(||stage_error("Backup folder identity unavailable"))?;
-    let mut batch=StagedBatch{recovery:recovery.clone(),incoming_dir,previous_dir,recovery_id,incoming_id,previous_id,entries:Vec::new()};
+    let mut batch=StagedBatch{recovery:recovery.clone(),incoming_dir,previous_dir,recovery_id,incoming_id,previous_id,entries:Vec::new(),created_dirs:Vec::new()};
     p.total_files.store(plan.entries.len() as u64,Relaxed);
     // Same-volume moves are metadata operations: item progress only.
     // Do not claim that the file's full size was physically transferred.
     p.total_bytes.store(if plan.moving {0}else{plan.entries.iter().fold(0u64,|n,e|n.saturating_add(e.source_stamp.size))},Relaxed);
-    for entry in &plan.entries{
+    for (i,entry) in plan.entries.iter().enumerate(){
         if !p.wait_copy()||!batch.directories_unchanged(plan)||!entry.unchanged(){
             return Err(stage_error("Replacement cancelled or an item changed"))
         }
-        let name=entry.target.file_name().ok_or_else(||stage_error("Missing file name"))?;
-        let incoming=batch.incoming_dir.join(name);
-        let previous=batch.previous_dir.join(name);
+        let name=if plan.folder.is_some(){
+            // Nested files can share a leaf. Distinct short slots avoid
+            // both collisions and overly long backup names; map them below.
+            std::ffi::OsString::from(format!("{:04}.file",i+1))
+        }else{entry.target.file_name().ok_or_else(||stage_error("Missing file name"))?.to_owned()};
+        let incoming=batch.incoming_dir.join(&name);
+        let previous=batch.previous_dir.join(&name);
         *p.current.lock().unwrap()=entry.source.display().to_string();
         let stamp=if plan.moving {
             // Preparation does not move the source or replace a destination.
@@ -749,8 +889,12 @@ fn stage_replacement(plan:&ReplacePlan,p:&Progress)->Result<StagedBatch,String>{
     let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&note)
         .map_err(|e|stage_error(&format!("Cannot create recovery plan: {e}")))?;
     let write_plan=(||->std::io::Result<()> {
-        writeln!(f,"WinRust {} replacement. Planned locations, NOT a record of completed changes.",if plan.moving{"move"}else{"copy"})?;
+        writeln!(f,"WinRust {}. Planned locations, NOT a record of completed changes.",if plan.folder.is_some(){"folder merge"}else if plan.moving{"move replacement"}else{"copy replacement"})?;
         writeln!(f,"Inspect actual files and never overwrite a competing arrival when recovering.\n")?;
+        if let Some(folder)=&plan.folder{
+            for path in &folder.create_dirs{writeln!(f,"Planned new folder: {}",path.display())?;}
+            writeln!(f)?;
+        }
         for (entry,staged) in plan.entries.iter().zip(&batch.entries){
             writeln!(f,"Source: {}\nDestination: {}\nPrevious destination: {}\nStaged incoming: {}\n",entry.source.display(),entry.target.display(),
                 if entry.target_stamp.is_some(){staged.previous.display().to_string()}else{"(none at confirmation)".into()},
@@ -760,6 +904,35 @@ fn stage_replacement(plan:&ReplacePlan,p:&Progress)->Result<StagedBatch,String>{
     })();
     write_plan.map_err(|e|stage_error(&format!("Cannot flush recovery plan: {e}")))?;
     Ok(batch)
+}
+fn create_merge_dirs(plan:&ReplacePlan,batch:&mut StagedBatch)->Result<(),String>{
+    let Some(folder)=&plan.folder else{return Ok(())};
+    for path in &folder.create_dirs{
+        if !batch.directories_unchanged(plan)||!destination_free(path){
+            return Err(format!("New folder unavailable or changed: {}",path.display()))
+        }
+        fs::create_dir(path).map_err(|e|format!("Could not create {}: {e}",path.display()))?;
+        let identity=queue_dir(path);
+        let known=identity.is_some();
+        batch.created_dirs.push((path.clone(),identity));
+        if !known{return Err(format!("Created folder could not be verified: {}",path.display()))}
+    }
+    Ok(())
+}
+/// Reverse creation order, never recursively remove or touch an existing
+/// folder. A changed guard or nonempty directory is retained for review.
+fn rollback_created(plan:&ReplacePlan,batch:&mut StagedBatch)->usize{
+    let mut unresolved=0;
+    while !batch.created_dirs.is_empty(){
+        if !batch.directories_unchanged(plan){
+            return unresolved+batch.created_dirs.len()
+        }
+        let (path,id)=batch.created_dirs.pop().unwrap();
+        if id.is_none()||queue_dir(&path).as_ref()!=id.as_ref()||fs::remove_dir(&path).is_err(){
+            unresolved+=1;
+        }
+    }
+    unresolved
 }
 fn install_staged(plan:&ReplacePlan,batch:&mut StagedBatch,i:usize)->Result<(),String>{
     if !batch.directories_unchanged(plan){return Err("Destination or recovery folder changed".into())}
@@ -813,7 +986,7 @@ fn rollback_staged(plan:&ReplacePlan,batch:&mut StagedBatch)->usize{
         let staged=&mut batch.entries[i];
         if staged.installed{
             let restore=if plan.moving{&entry.source}else{&staged.incoming};
-            if !entry.source_parent_unchanged()
+            if (plan.moving&&!entry.source_parent_unchanged())
                 || replace_stamp(&entry.target).as_ref()!=Some(&staged.stamp)
                 || !destination_free(restore)
                 || rename_without_replace(&entry.target,restore).is_err(){
@@ -822,8 +995,8 @@ fn rollback_staged(plan:&ReplacePlan,batch:&mut StagedBatch)->usize{
             // If the name changed in the validation/rename gap, restore the
             // actual file to its name if free, and leave the older backup for
             // manual review. Never silently discard the competing object.
-            if !entry.source_parent_unchanged()||replace_stamp(restore).as_ref()!=Some(&staged.stamp){
-                if entry.source_parent_unchanged(){let _=rename_without_replace(restore,&entry.target);}
+            if (plan.moving&&!entry.source_parent_unchanged())||replace_stamp(restore).as_ref()!=Some(&staged.stamp){
+                if !plan.moving||entry.source_parent_unchanged(){let _=rename_without_replace(restore,&entry.target);}
                 unresolved+=1;continue
             }
             staged.installed=false;
@@ -846,10 +1019,14 @@ fn replace_files(plan:&ReplacePlan,p:&Progress)->Result<PathBuf,String>{
     }
     // All copies or the whole rename plan are prepared before cancellation
     // is disabled. No cancellation can interrupt the critical rename sequence.
+    if let Err(e)=create_merge_dirs(plan,&mut batch){
+        let unresolved=rollback_created(plan,&mut batch);
+        return Err(format!("{e}. {unresolved} new folder(s) need review. Recovery plan: {}",batch.recovery.display()))
+    }
     for i in 0..plan.entries.len(){
         *p.current.lock().unwrap()=plan.entries[i].source.display().to_string();
         if let Err(e)=install_staged(plan,&mut batch,i){
-            let unresolved=rollback_staged(plan,&mut batch);
+            let unresolved=rollback_staged(plan,&mut batch)+rollback_created(plan,&mut batch);
             p.files.store(0,Relaxed);
             return Err(format!("{e}. {}. Recovery files: {}",
                 if unresolved==0{"Completed changes rolled back".into()}else{format!("{unresolved} item(s) require manual recovery")},
@@ -861,6 +1038,9 @@ fn replace_files(plan:&ReplacePlan,p:&Progress)->Result<PathBuf,String>{
     // Do not report a fully completed cut (and clear its clipboard) then.
     if plan.moving && plan.entries.iter().any(|e|!e.source_parent_unchanged()||!destination_free(&e.source)){
         return Err(format!("Move installed, but a source location changed or was recreated. Verify the files; recovery plan: {}",batch.recovery.display()))
+    }
+    if plan.folder.is_some()&&(plan.folder.as_ref().is_some_and(|f|!f.source_unchanged())||plan.entries.iter().any(|e|!e.source_unchanged())){
+        return Err(format!("Reviewed folder snapshot installed, but source folder contents changed; inspect for files not copied or updated. Recovery plan: {}",batch.recovery.display()))
     }
     Ok(batch.previous_dir)
 }
@@ -890,7 +1070,29 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
         if conflict_count>0 {
             use crate::transfer_popup::ConflictChoice;
             let replacement=ReplacePlan::new(&from,&to,moving).filter(|plan|plan.conflicts()==conflict_count);
-            let action=crate::transfer_popup::ask_conflict(p.clone(),conflict_count,from.len(),to.clone(),replacement.is_some());
+            let merge=if !moving&&from.len()==1{ReplacePlan::for_merge(&from[0],&to,p)}else{None};
+            let action=if let Some(mut plan)=merge{
+                use crate::transfer_popup::MergeChoice;
+                let folder=plan.folder.as_ref().unwrap();
+                match crate::transfer_popup::ask_merge(p.clone(),folder.target.clone(),plan.entries.len(),folder.create_dirs.len(),plan.merge_conflicts()){
+                    MergeChoice::Merge(choices)=>{
+                        if p.cancelled()||!plan.select_merge(&choices){
+                            return Err("Folder merge cancelled or reviewed files changed. No items changed.".into())
+                        }
+                        if plan.entries.is_empty()&&plan.folder.as_ref().is_some_and(|f|f.create_dirs.is_empty()){
+                            crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,"No changes needed; existing files kept.".to_string());
+                            return Ok(())
+                        }
+                        p.pausable.store(true,Relaxed);
+                        let backup=replace_files(&plan,p)?;
+                        crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("Folder merge completed. Recovery: {}",backup.parent().unwrap_or(&backup).display()));
+                        return Ok(())
+                    }
+                    MergeChoice::KeepBoth=>ConflictChoice::KeepBoth,
+                    MergeChoice::SystemReview=>ConflictChoice::SystemReview,
+                    MergeChoice::Cancel=>ConflictChoice::Cancel,
+                }
+            }else{crate::transfer_popup::ask_conflict(p.clone(),conflict_count,from.len(),to.clone(),replacement.is_some())};
             if action==ConflictChoice::ReplaceBackup {
                 let plan=replacement.ok_or("Native replacement is unavailable for this selection.")?;
                 p.pausable.store(!plan.moving,Relaxed);
@@ -1410,6 +1612,139 @@ mod tests {
         assert_eq!(fs::read(&from[0]).unwrap(),b"source");
         assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old");
         drop(lock);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_replaces_only_selected_and_keeps_nested_names_distinct(){
+        let d=tmp("merge-select");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for root in [&src,&dst]{for name in ["a","b"]{fs::create_dir_all(root.join(name)).unwrap();}}
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::create_dir_all(src.join("newdir")).unwrap();
+        fs::write(src.join("a/same.txt"),b"new a").unwrap();
+        fs::write(src.join("b/same.txt"),b"new b").unwrap();
+        fs::write(dst.join("a/same.txt"),b"old a").unwrap();
+        fs::write(dst.join("b/same.txt"),b"old b").unwrap();
+        fs::write(src.join("new.txt"),b"new root").unwrap();
+        fs::write(src.join("newdir/leaf.txt"),b"new leaf").unwrap();
+        fs::write(dst.join("unrelated"),b"other").unwrap();
+        let p=Progress::new("Copy".into());
+        let mut plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        let conflicts=plan.merge_conflicts();
+        assert_eq!(conflicts.len(),2);
+        assert_eq!(plan.folder.as_ref().unwrap().create_dirs.len(),2);
+        let choices:Vec<_>=conflicts.iter().map(|c|Path::new(&c.relative)==Path::new("a/same.txt")).collect();
+        assert_eq!(choices.iter().filter(|&&x|x).count(),1);
+        assert!(plan.select_merge(&choices));
+        let index=plan.entries.iter().position(|e|e.target==dst.join("a/same.txt")).unwrap();
+        let backup=replace_files(&plan,&p).unwrap();
+        assert_eq!(p.files.load(Relaxed),3);
+        assert_eq!(fs::read(backup.join(format!("{:04}.file",index+1))).unwrap(),b"old a");
+        assert_eq!(fs::read(dst.join("a/same.txt")).unwrap(),b"new a");
+        assert_eq!(fs::read(dst.join("b/same.txt")).unwrap(),b"old b");
+        assert_eq!(fs::read(dst.join("new.txt")).unwrap(),b"new root");
+        assert_eq!(fs::read(dst.join("newdir/leaf.txt")).unwrap(),b"new leaf");
+        assert_eq!(fs::read(dst.join("unrelated")).unwrap(),b"other");
+        assert!(dst.join("empty").is_dir());
+        assert_eq!(fs::read(src.join("b/same.txt")).unwrap(),b"new b");
+        let note=fs::read_to_string(backup.parent().unwrap().join("Recovery plan.txt")).unwrap();
+        assert!(note.contains(&dst.join("a").join("same.txt").display().to_string()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_backs_up_duplicate_leaf_names_separately(){
+        let d=tmp("merge-dupe");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for root in [&src,&dst]{for name in ["a","b"]{fs::create_dir_all(root.join(name)).unwrap();}}
+        for name in ["a","b"]{
+            fs::write(src.join(name).join("same"),format!("new {name}")).unwrap();
+            fs::write(dst.join(name).join("same"),format!("old {name}")).unwrap();
+        }
+        let p=Progress::new("Copy".into());
+        let mut plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        assert!(plan.select_merge(&[true,true]));
+        let backup=replace_files(&plan,&p).unwrap();
+        for (i,entry) in plan.entries.iter().enumerate(){
+            let name=entry.target.parent().unwrap().file_name().unwrap().to_string_lossy();
+            assert_eq!(fs::read_to_string(backup.join(format!("{:04}.file",i+1))).unwrap(),format!("old {name}"));
+            assert_eq!(fs::read_to_string(&entry.target).unwrap(),format!("new {name}"));
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_refuses_type_collision_and_overlapping_roots(){
+        let d=tmp("merge-reject");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(dst.join("x")).unwrap();
+        fs::write(src.join("x"),b"file").unwrap();
+        let p=Progress::new("Copy".into());
+        assert!(ReplacePlan::for_merge(&src,&out,&p).is_none());
+        assert!(ReplacePlan::for_merge(&src,src.parent().unwrap(),&p).is_none());
+        assert!(dst.join("x").is_dir());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_refuses_late_source_and_destination_directory(){
+        let d=tmp("merge-late");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("future")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Copy".into());
+        let plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        fs::write(src.join("late"),b"late source").unwrap();
+        assert!(replace_files(&plan,&p).is_err());
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        let plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        fs::create_dir(dst.join("future")).unwrap();
+        fs::write(dst.join("future/arrival"),b"late destination").unwrap();
+        assert!(replace_files(&plan,&p).is_err());
+        assert_eq!(fs::read(dst.join("future/arrival")).unwrap(),b"late destination");
+        assert!(!dst.join("late").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_rolls_back_files_and_only_empty_created_dirs(){
+        let d=tmp("merge-rollback");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for name in ["empty","new"]{fs::create_dir_all(src.join(name)).unwrap();}
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        fs::write(src.join("new/y"),b"incoming").unwrap();
+        let p=Progress::new("Copy".into());
+        let plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        let mut batch=stage_replacement(&plan,&p).unwrap();
+        create_merge_dirs(&plan,&mut batch).unwrap();
+        let x=plan.entries.iter().position(|e|e.target==dst.join("x")).unwrap();
+        let y=plan.entries.iter().position(|e|e.target==dst.join("new/y")).unwrap();
+        install_staged(&plan,&mut batch,x).unwrap();
+        fs::write(dst.join("new/y"),b"late").unwrap();
+        assert!(install_staged(&plan,&mut batch,y).is_err());
+        assert_eq!(rollback_staged(&plan,&mut batch),0);
+        assert_eq!(rollback_created(&plan,&mut batch),1);
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert_eq!(fs::read(dst.join("new/y")).unwrap(),b"late");
+        assert!(!dst.join("empty").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_cancel_leaves_existing_and_source_untouched(){
+        let d=tmp("merge-cancel");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Copy".into());
+        let plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        p.cancel.store(true,Relaxed);
+        assert!(replace_files(&plan,&p).is_err());
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert_eq!(fs::read(src.join("x")).unwrap(),b"new");
+        assert!(!dst.join("empty").exists());
         fs::remove_dir_all(d).unwrap();
     }
 
