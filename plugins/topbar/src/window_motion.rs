@@ -6,10 +6,10 @@ use super::*;
 use i18n::style::{Anim,WindowMotion};
 use std::collections::VecDeque;
 use windows::Win32::Graphics::{
-    Direct3D11::{D3D11_BOX,ID3D11DeviceContext,ID3D11Texture2D,ID3D11Device},
+    Direct3D11::{D3D11_BOX,D3D11_TEXTURE2D_DESC,D3D11_USAGE_STAGING,D3D11_CPU_ACCESS_READ,D3D11_MAP_READ,D3D11_MAPPED_SUBRESOURCE,ID3D11DeviceContext,ID3D11Texture2D,ID3D11Device},
     DirectComposition::{IDCompositionAnimation,IDCompositionDevice,IDCompositionSurface,IDCompositionTarget,IDCompositionVisual,DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR},
-    Dxgi::{IDXGIAdapter1,IDXGIOutput1,IDXGIResource,DXGI_OUTDUPL_FRAME_INFO},
-    Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_MODE_ROTATION_IDENTITY},
+    Dxgi::{IDXGIAdapter1,IDXGIOutput1,IDXGIResource,IDXGISurface,DXGI_OUTDUPL_FRAME_INFO},
+    Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_MODE_ROTATION_IDENTITY,DXGI_SAMPLE_DESC},
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmFlush,DwmGetWindowAttribute,DwmSetWindowAttribute,DWMWA_TRANSITIONS_FORCEDISABLED};
 
@@ -135,74 +135,126 @@ unsafe fn curve(dc:&IDCompositionDevice,from:f32,to:f32,ms:u32,restore:bool)->Op
     let a=dc.CreateAnimation().ok()?;let(c0,c1,c2,c3)=coefficients(from,to,ms,restore);
     a.AddCubic(0.0,c0,c1,c2,c3).ok()?;a.End(f64::from(ms)/1000.0,to).ok()?;Some(a)
 }
-/// Copy only the source window rectangle from the newest desktop frame.
-/// No screen-wide textures retained, no scaling to a tiny bitmap.
-unsafe fn duplicate(rect:RECT,ctx:&ID3D11DeviceContext,dev:&ID3D11Device,adapter:&IDXGIAdapter1,surface:&IDCompositionSurface)->bool{
-    let mut i=0;
+/// Screen pixels are never accepted merely because the capture API returned
+/// success. In particular a fully black redirection surface can otherwise be
+/// displayed for the entire animation. Sample the interior, not wallpaper
+/// visible in the rounded corners. Truly black windows use the native path.
+fn usable_pixels(pixels:&[u32],w:usize,h:usize)->bool{
+    if w<32||h<32||pixels.len()!=w*h{return false}
+    let mut visible=0;
+    for y in 1..8{for x in 1..8{
+        let p=pixels[(h*y/8)*w+w*x/8];
+        if p&0x00ff_ffff!=0 && ((p>>16)&255).max((p>>8)&255).max(p&255)>12{visible+=1;}
+    }}
+    visible>=3
+}
+/// Screen captures have undefined alpha. Make window content explicitly
+/// opaque; trim only the custom rounded corners (not the whole host).
+fn normalize_pixels(pixels:&mut[u32],w:usize,h:usize,radius:usize){
+    for p in pixels.iter_mut(){*p|=0xff00_0000;}
+    let r=radius.min(w/2).min(h/2);
+    if r==0{return}
+    for y in 0..r{for x in 0..r{
+        let dx=r as f32-x as f32-0.5;let dy=r as f32-y as f32-0.5;
+        let alpha=(r as f32-(dx*dx+dy*dy).sqrt()+0.5).clamp(0.0,1.0);
+        if alpha>=1.0{continue}
+        for i in [y*w+x,y*w+(w-1-x),(h-1-y)*w+x,(h-1-y)*w+(w-1-x)]{
+            let p=pixels[i];
+            let ch=|s:u32| ((((p>>s)&255) as f32*alpha).round() as u32)<<s;
+            pixels[i]=ch(24)|ch(16)|ch(8)|ch(0);
+        }
+    }}
+}
+/// Capture only the visible client for WinRust's self-drawn window frame.
+unsafe fn capture_frame(w:HWND)->(RECT,bool){
+    let ours=!GetPropW(w,wide("WinRust.ClientFrame").as_ptr()).is_null();
+    if ours{
+        let mut rect:RECT=zeroed();let mut p:POINT=zeroed();
+        if GetClientRect(w,&mut rect)!=0&&ClientToScreen(w,&mut p)!=0{
+            rect.left+=p.x;rect.right+=p.x;rect.top+=p.y;rect.bottom+=p.y;
+            return (rect,true)
+        }
+    }
+    let(l,t,r,b)=ui::live::frame_of(w as isize);
+    (RECT{left:l,top:t,right:r,bottom:b},false)
+}
+/// Validated DXGI fallback in case screen DC capture is not available.
+unsafe fn duplicate_pixels(rect:RECT,ctx:&ID3D11DeviceContext,dev:&ID3D11Device,adapter:&IDXGIAdapter1)->Option<Vec<u32>>{
+    let(w,h)=bounds(rect);let mut i=0;
     while let Ok(output)=adapter.EnumOutputs(i){
         i+=1;
         let Ok(desc)=output.GetDesc()else{continue};
         let r=desc.DesktopCoordinates;
         let screen=RECT{left:r.left,top:r.top,right:r.right,bottom:r.bottom};
         if !contains(screen,rect)||desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY{continue}
-        let Ok(o)=output.cast::<IDXGIOutput1>()else{return false};
-        let Ok(dup)=o.DuplicateOutput(dev)else{return false};
+        let o=output.cast::<IDXGIOutput1>().ok()?;
+        let dup=o.DuplicateOutput(dev).ok()?;
         let mut info=DXGI_OUTDUPL_FRAME_INFO::default();let mut resource:Option<IDXGIResource>=None;
-        if dup.AcquireNextFrame(20,&mut info,&mut resource).is_err(){return false}
-        let copied=(||->Option<()>{
+        dup.AcquireNextFrame(40,&mut info,&mut resource).ok()?;
+        let result=(||->Option<Vec<u32>>{
             let tex=resource?.cast::<ID3D11Texture2D>().ok()?;
-            let box_=D3D11_BOX{left:(rect.left-r.left)as u32,top:(rect.top-r.top)as u32,front:0,right:(rect.right-r.left)as u32,bottom:(rect.bottom-r.top)as u32,back:1};
-            let mut at=windows::Win32::Foundation::POINT::default();
-            let dst=surface.BeginDraw::<ID3D11Texture2D>(None,&mut at).ok()?;
-            ctx.CopySubresourceRegion(&dst,0,at.x as u32,at.y as u32,0,&tex,0,Some(&box_));
-            surface.EndDraw().ok()
-        })().is_some();
-        let _=dup.ReleaseFrame();return copied
-    }
-    false
-}
-/// One native-resolution GDI capture/upload only if Desktop Duplication is
-/// unavailable (rotated display, another capture app, or secondary adapter).
-/// Animation itself always stays on the compositor, never GDI.
-unsafe fn upload(rect:RECT,ctx:&ID3D11DeviceContext,surface:&IDCompositionSurface)->bool{
-    let(w,h)=bounds(rect);
-    let screen=GetDC(null_mut());if screen.is_null(){return false}
-    let mem=CreateCompatibleDC(screen);
-    let mut info:BITMAPINFO=zeroed();
-    info.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>()as u32;
-    info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
-    let mut bits=null_mut();
-    let bmp=CreateDIBSection(screen,&info,DIB_RGB_COLORS,&mut bits,null_mut(),0);
-    let mut ok=false;
-    if !mem.is_null()&&!bmp.is_null()&&!bits.is_null(){
-        let previous=SelectObject(mem,bmp);
-        if BitBlt(mem,0,0,w,h,screen,rect.left,rect.top,SRCCOPY)!=0{
-            let mut at=windows::Win32::Foundation::POINT::default();
-            if let Ok(dst)=surface.BeginDraw::<ID3D11Texture2D>(None,&mut at){
-                let b=D3D11_BOX{left:at.x as u32,top:at.y as u32,front:0,right:at.x as u32+w as u32,bottom:at.y as u32+h as u32,back:1};
-                ctx.UpdateSubresource(&dst,0,Some(&b),bits,(w*4)as u32,0);
-                ok=surface.EndDraw().is_ok();
+            let desc=D3D11_TEXTURE2D_DESC{Width:w as u32,Height:h as u32,MipLevels:1,ArraySize:1,Format:DXGI_FORMAT_B8G8R8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Usage:D3D11_USAGE_STAGING,CPUAccessFlags:D3D11_CPU_ACCESS_READ.0 as u32,..Default::default()};
+            let mut stage=None;dev.CreateTexture2D(&desc,None,Some(&mut stage)).ok()?;
+            let stage=stage?;
+            let area=D3D11_BOX{left:(rect.left-r.left)as u32,top:(rect.top-r.top)as u32,front:0,right:(rect.right-r.left)as u32,bottom:(rect.bottom-r.top)as u32,back:1};
+            ctx.CopySubresourceRegion(&stage,0,0,0,0,&tex,0,Some(&area));
+            let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&stage,0,D3D11_MAP_READ,0,Some(&mut mapped)).ok()?;
+            let mut pixels=vec![0u32;w as usize*h as usize];
+            for y in 0..h as usize{
+                std::ptr::copy_nonoverlapping((mapped.pData as *const u8).add(y*mapped.RowPitch as usize),pixels.as_mut_ptr().add(y*w as usize).cast::<u8>(),w as usize*4);
             }
-        }
-        SelectObject(mem,previous);
+            ctx.Unmap(&stage,0);
+            Some(pixels)
+        })();
+        let _=dup.ReleaseFrame();return result
     }
-    if !bmp.is_null(){DeleteObject(bmp);}if !mem.is_null(){DeleteDC(mem);}ReleaseDC(null_mut(),screen);
-    ok
+    None
+}
+/// BeginDraw documents IDXGISurface, then query its D3D texture. Always
+/// EndDraw after a successful BeginDraw, even if the upload fails.
+unsafe fn upload_pixels(w:i32,h:i32,pixels:&[u32],ctx:&ID3D11DeviceContext,surface:&IDCompositionSurface)->bool{
+    let mut at=windows::Win32::Foundation::POINT::default();
+    let Ok(dst)=surface.BeginDraw::<IDXGISurface>(None,&mut at)else{return false};
+    let uploaded=if let Ok(tex)=dst.cast::<ID3D11Texture2D>(){
+        let b=D3D11_BOX{left:at.x as u32,top:at.y as u32,front:0,right:at.x as u32+w as u32,bottom:at.y as u32+h as u32,back:1};
+        ctx.UpdateSubresource(&tex,0,Some(&b),pixels.as_ptr().cast(),(w*4)as u32,0);
+        true
+    }else{false};
+    let ended=surface.EndDraw().is_ok();ctx.Flush();
+    uploaded&&ended
 }
 unsafe fn capture(w:HWND)->Option<Picture>{
     if GetForegroundWindow()!=w||IsIconic(w)!=0{note("capture skipped: not visible foreground");return None}
     let mut affinity=0u32;if GetWindowDisplayAffinity(w,&mut affinity)!=0&&affinity!=0{return None}
-    let(l,t,r,b)=ui::live::frame_of(w as isize);let rect=RECT{left:l,top:t,right:r,bottom:b};
+    let(rect,own_client)=capture_frame(w);
     let mut mi:MONITORINFO=zeroed();mi.cbSize=size_of::<MONITORINFO>()as u32;
     if GetMonitorInfoW(MonitorFromWindow(w,MONITOR_DEFAULTTONEAREST),&mut mi)==0{note("capture skipped: monitor unavailable");return None}
-    // Maximized/tiling frames can extend a few pixels beyond the monitor.
-    // Clip to the visible portion rather than silently losing all motion.
+    let orig=rect;
     let rect=RECT{left:rect.left.max(mi.rcMonitor.left),top:rect.top.max(mi.rcMonitor.top),right:rect.right.min(mi.rcMonitor.right),bottom:rect.bottom.min(mi.rcMonitor.bottom)};
     let(wd,ht)=bounds(rect);if wd<32||ht<32||wd as u64*ht as u64*4>CACHE_LIMIT{return None}
     let Some((dc,ctx,dev,adapter))=desks_slide::motion_device()else{note("capture skipped: GPU device unavailable");return None};
-    let surface=dc.CreateSurface(wd as u32,ht as u32,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_IGNORE).ok()?;
-    if !duplicate(rect,&ctx,&dev,&adapter,&surface)&&!upload(rect,&ctx,&surface){note("capture skipped: DXGI and GDI upload failed");return None}
-    dc.Commit().ok()?;
+    let _=DwmFlush();
+    // CAPTUREBLT includes composed/layered windows; the ordinary SRCCOPY
+    // fallback used before could report success with only a black surface.
+    let mut shot=winrust_ui::gfx::Surface::new();
+    let mut pixels=if shot.grab(rect.left,rect.top,wd,ht)&&usable_pixels(shot.pixels(),wd as usize,ht as usize){
+        note("capture: validated screen pixels");shot.pixels().to_vec()
+    }else{
+        let p=duplicate_pixels(rect,&ctx,&dev,&adapter)?;
+        if !usable_pixels(&p,wd as usize,ht as usize){note("capture rejected: black or empty window");return None}
+        note("capture: validated DXGI pixels");p
+    };
+    drop(shot);
+    let work=mi.rcWork;
+    let fills_height=(rect.top-work.top).abs()<=2&&(rect.bottom-work.bottom).abs()<=2;
+    let touches_side=(rect.left-work.left).abs()<=2||(rect.right-work.right).abs()<=2;
+    let round=own_client&&IsZoomed(w)==0&&!(fills_height&&touches_side)&&contains(rect,orig);
+    let radius=if round{let dpi=windows_sys::Win32::UI::HiDpi::GetDpiForWindow(w);(16.0*dpi.max(96) as f32/96.0).round()as usize}else{0};
+    normalize_pixels(&mut pixels,wd as usize,ht as usize,radius);
+    let surface=dc.CreateSurface(wd as u32,ht as u32,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED).ok()?;
+    if !upload_pixels(wd,ht,&pixels,&ctx,&surface){note("capture: DComp texture upload failed");return None}
+    dc.Commit().ok()?;dc.WaitForCommitCompletion().ok()?;
     Some(Picture{rect,dc,surface})
 }
 unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
@@ -228,12 +280,15 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
     let dc=&picture.dc;
     let class=wide("WinRustWindowMotionGpu");let hi=GetModuleHandleW(null());
     RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:hi,lpszClassName:class.as_ptr(),..zeroed()});
-    // Same cover strategy as the desktop slide; isolated from live Topbar.
-    let ex=WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST;
+    // A pure no-redirection DComp host has transparent space outside the
+    // moving visual; a layered constant-alpha host can expose a black
+    // backing rectangle. HTTRANSPARENT also passes taskbar-thread clicks.
+    let ex=WS_EX_NOREDIRECTIONBITMAP|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST;
     let(wd,ht)=bounds(host);
     let hwnd=CreateWindowExW(ex,class.as_ptr(),null(),WS_POPUP,host.left,host.top,wd,ht,null_mut(),null_mut(),hi,null());
     if hwnd.is_null(){return None}let cover=Cover(hwnd);
-    if SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA)==0{return None}
+    let disabled=1i32;
+    let _=DwmSetWindowAttribute(hwnd,DWMWA_TRANSITIONS_FORCEDISABLED as u32,(&disabled as *const i32).cast(),4);
     let target=dc.CreateTargetForHwnd(whwnd(hwnd),true).ok()?;
     // DComp applies a visual's offset BEFORE its transform. Separate the
     // translation parent from the scaled child, so the anchor is not scaled.
@@ -246,7 +301,7 @@ unsafe fn show(picture:Picture,anchor:(i32,i32),icon:bool,restore:bool,w:HWND,pi
     visual.SetContent(&picture.surface).ok()?;
     root.SetOffsetX2(start.x).ok()?;root.SetOffsetY2(start.y).ok()?;
     root.AddVisual(&visual,false,None::<&IDCompositionVisual>).ok()?;
-    target.SetRoot(&root).ok()?;dc.Commit().ok()?;
+    target.SetRoot(&root).ok()?;dc.Commit().ok()?;dc.WaitForCommitCompletion().ok()?;
     let bar=BAR.load(Relaxed) as HWND;if bar.is_null(){return None}
     // Prepare curves before changing the real window. If native motion
     // cannot be suppressed, don't present a second animation.
@@ -338,7 +393,7 @@ pub unsafe fn handoff_tick(bar:HWND){
     // Host-protocol windows acknowledge after submitting their new surface.
     // Third-party windows use their visibility and the compositor fence.
     let ready=valid&&IsIconic(w)==0&&IsWindowVisible(w)!=0&&!restore_pending(w);
-    if valid&&!ready&&elapsed<350{
+    if valid&&!ready&&elapsed<900{
         HANDOFF.set(Some(h));return
     }
     KillTimer(bar,HANDOFF_TIMER);
@@ -348,6 +403,16 @@ pub unsafe fn handoff_tick(bar:HWND){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn rejects_black_capture_and_preserves_window_alpha(){
+        let mut p=vec![0u32;64*64];
+        assert!(!usable_pixels(&p,64,64));
+        p.fill(0x00202020);
+        assert!(usable_pixels(&p,64,64));
+        normalize_pixels(&mut p,64,64,12);
+        assert_eq!(p[0],0);
+        assert_eq!(p[32*64+32],0xff202020);
+        assert_eq!(p[63],0);
+    }
     #[test]fn unsupported_policy_read_uses_default_instead_of_canceling_motion(){
         assert_eq!(previous_transition_policy(0,1),1);
         assert_eq!(previous_transition_policy(0,0),0);

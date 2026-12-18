@@ -20,7 +20,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, ScreenToClient};
 use windows_sys::Win32::System::DataExchange::{COPYDATASTRUCT, CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
@@ -147,11 +148,15 @@ unsafe fn restore_from_taskbar(hwnd: HWND, bar: HWND, token: usize) -> bool {
         if !current_taskbar_restore(bar, hwnd, token) || !restore_foreground_allowed(bar, hwnd) { return false; }
         // Do not hold a Host borrow over ShowWindow/SetForegroundWindow: Win32
         // synchronously calls our own window procedure during the transition.
-        if with(hwnd, |h| {
+        let Some(composed)=with(hwnd, |h| {
             h.restore_in_progress = true;
             h.restore_rebuild = h.composed;
             if h.shadow_shown { ShowWindow(h.shadow, SW_HIDE); h.shadow_shown = false; }
-        }).is_none() { return false; }
+            h.composed
+        }) else { return false; };
+        // DWM can show the native frame while a DirectComposition target is
+        // being replaced. Cloak only our own app until the new frame is ready.
+        let gate=composed.then(|| PresentationGate::new(hwnd,false));
         if IsIconic(hwnd) != 0 {
             let mut p: WINDOWPLACEMENT = std::mem::zeroed();
             p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
@@ -169,8 +174,11 @@ unsafe fn restore_from_taskbar(hwnd: HWND, bar: HWND, token: usize) -> bool {
             h.reshow();
             None
         });
-        let ready = with(hwnd, |h| h.presentation_ready() && (!h.composed || gfx::commit_and_wait())).unwrap_or(false)
+        let ready = with(hwnd, |h| h.wait_presented()).unwrap_or(false)
             && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+        // Release the cloak and reveal the shadow only after committing the
+        // app's real frame. The taskbar keeps its snapshot until our ACK.
+        drop(gate);
         if !ready || !current_taskbar_restore(bar, hwnd, token) { return false; }
         if restore_foreground_allowed(bar, hwnd) && GetForegroundWindow() != hwnd {
             SetForegroundWindow(hwnd);
@@ -195,6 +203,9 @@ pub(crate) struct Host {
     /// What the shadow was last painted for: its picture's size (device pixels), the window's, and the scale.
     shadow_key: (i32, i32, i32, i32, u32),
     shadow_shown: bool,
+    /// While an initial show or a taskbar restore is awaiting its first
+    /// committed frame, the separate shadow must remain hidden too.
+    presentation_blocked: bool,
     popup_buttons: u8,
     // A minimized DComp host may retain a stale compositor target. Rebuild once
     // after the next restore, not on every focus change or repaint.
@@ -333,9 +344,70 @@ fn responsive_scale(dpi_scale: f32, client: (i32, i32), min: (f32, f32)) -> f32 
     if step > 0.0 { step } else { fit.max(f32::MIN_POSITIVE) }
 }
 
-fn set_dwm(hwnd: HWND, attr: i32, v: u32) {
+fn try_set_dwm(hwnd: HWND, attr: i32, v: u32) -> bool {
     // SAFETY: a 4-byte attribute value on our own window.
-    unsafe { DwmSetWindowAttribute(hwnd, attr as u32, (&raw const v).cast(), 4) };
+    unsafe { DwmSetWindowAttribute(hwnd, attr as u32, (&raw const v).cast(), 4) >= 0 }
+}
+fn set_dwm(hwnd: HWND, attr: i32, v: u32) {
+    let _=try_set_dwm(hwnd,attr,v);
+}
+
+/// Own-process only. Cloaking keeps DWM composition running, while neither
+/// the native frame nor a half-rendered client is visible to the user.
+/// Always uncloak, including an unsuccessful frame or interrupted restore.
+struct PresentationGate { hwnd:HWND,cloaked:bool,suppressed:bool }
+impl PresentationGate {
+    fn new(hwnd:HWND,startup:bool)->Self{
+        with(hwnd,|h|{
+            h.presentation_blocked=true;
+            if h.shadow_shown{
+                unsafe{ShowWindow(h.shadow,SW_HIDE);}
+                h.shadow_shown=false;
+            }
+        });
+        // Suppress Windows' native opening fade only for the first show.
+        // Restore's native policy belongs to the taskbar motion guard.
+        let suppressed=startup&&try_set_dwm(hwnd,DWMWA_TRANSITIONS_FORCEDISABLED,1);
+        let cloaked=try_set_dwm(hwnd,DWMWA_CLOAK,1);
+        Self{hwnd,cloaked,suppressed}
+    }
+}
+impl Drop for PresentationGate {
+    fn drop(&mut self){
+        if self.cloaked{set_dwm(self.hwnd,DWMWA_CLOAK,0);}
+        with(self.hwnd,|h|{
+            h.presentation_blocked=false;
+            h.sync_shadow();
+            gfx::commit();
+        });
+        unsafe{let _=windows_sys::Win32::Graphics::Dwm::DwmFlush();}
+        if self.suppressed{set_dwm(self.hwnd,DWMWA_TRANSITIONS_FORCEDISABLED,0);}
+    }
+}
+
+/// First show is a real compositor transaction, not an asynchronous fade
+/// over an uninitialized no-redirection window.
+pub(crate) unsafe fn show_initial(hwnd:HWND,cmd:i32)->bool{
+    if !with(hwnd,|h|h.composed).unwrap_or(false){
+        unsafe{ShowWindow(hwnd,cmd);}
+        return true
+    }
+    let previous=unsafe{GetForegroundWindow()};
+    let gate=PresentationGate::new(hwnd,true);
+    unsafe{ShowWindow(hwnd,cmd);}
+    let ready=with(hwnd,|h|{
+        // WM_SIZE may have changed the client (e.g. start maximized).
+        h.frame();
+        h.wait_presented()
+    }).unwrap_or(false);
+    drop(gate);
+    if cmd==SW_SHOW||cmd==SW_SHOWMAXIMIZED{
+        let fg=unsafe{GetForegroundWindow()};
+        if fg.is_null()||fg==previous||fg==hwnd{
+            unsafe{SetForegroundWindow(hwnd);}
+        }
+    }
+    ready
 }
 
 fn is_zoomed(hwnd: HWND) -> bool {
@@ -369,7 +441,8 @@ impl Host {
             self.shadow_shown = false;
             self.surf = Surface::composed();
             gfx::forget_window(whwnd(self.hwnd));
-            gfx::commit();
+            // Do not commit an empty visual tree. The first commit below
+            // contains the newly painted surface in the same transaction.
             self.lost = false;
         }
         let native_scale = self.dpi.max(1) as f32 / 96.0;
@@ -453,13 +526,22 @@ impl Host {
         !self.lost && self.surf.is_current() && self.surf.size() == client_px(self.hwnd)
     }
 
+    /// Confirm a frame, retry once after an ordinary device/commit error.
+    /// No busy wait for the window to become visible.
+    fn wait_presented(&mut self)->bool{
+        if self.presentation_ready()&&(!self.composed||gfx::commit_and_wait()){return true}
+        self.lost=false;
+        self.frame();
+        self.presentation_ready()&&(!self.composed||gfx::commit_and_wait())
+    }
+
     /// The shadow window follows the visible window: its place, its z-order right under it, and its picture when the size changed.
     fn sync_shadow(&mut self) {
         if !self.composed || self.shadow.is_null() {
             return;
         }
         // SAFETY: plain queries on our own windows.
-        let show = !self.restore_in_progress && !self.restore_rebuild && self.presentation_ready()
+        let show = !self.presentation_blocked && !self.restore_in_progress && !self.restore_rebuild && self.presentation_ready()
             && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 && IsZoomed(self.hwnd) == 0 }
             && self.stand != Stand::Full && !tiled(self.hwnd);
         if !show {
@@ -1565,6 +1647,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             dpi: real,
             shadow_key: (0, 0, 0, 0, 0),
             shadow_shown: false,
+            presentation_blocked: false,
             popup_buttons: popup_mouse(),
             restore_rebuild: false,
             restore_in_progress: false,
@@ -1605,8 +1688,8 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             h.frame();
             gfx::commit();
         });
-        if maxed {
-            ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        if maxed && !with(hwnd,|h|h.core.app.start_hidden()).unwrap_or(false) {
+            let _=show_initial(hwnd, SW_SHOWMAXIMIZED);
         }
         Some(hwnd)
     }
@@ -1650,7 +1733,9 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
         Some(lock)
     } else { None };
     style::follow_system();
-    gfx::fast_start();
+    // Prefer one hardware device before first show. Starting on WARP then
+    // switching a visible window to hardware discarded its first target,
+    // exposing a transparent outline. Hardware failure still falls back to WARP.
     // Keep the accelerated DirectComposition renderer by default. The native
     // redirection fallback is still available for A/B diagnosis (WINRUST_APP_RENDERER=native).
     // WINRUST_ULW remains a force-fallback override.
@@ -1658,11 +1743,11 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
     let composed = app_uses_dcomp(choice.as_deref()) && gfx::compose_windows();
     if !composed { gfx::compose_off(); }
     let Some(hwnd) = create(app, &o, composed, None) else { return 1 };
-    // SAFETY: the loop of our own thread; the first frame is on the surface, so showing the window cannot flash.
+    // SAFETY: the loop of our own thread; show_initial fences the first frame.
     unsafe {
         let hidden = with(hwnd, |h| h.core.app.start_hidden()).unwrap_or(false);
         if IsZoomed(hwnd) == 0 && !hidden {
-            ShowWindow(hwnd, SW_SHOW);
+            let _=show_initial(hwnd, SW_SHOW);
             if popup {
                 // Poll only while this short-lived popup is open. No global hook
                 // and no input capture: the clicked underlying app receives it.

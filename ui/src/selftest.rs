@@ -483,6 +483,12 @@ fn restore_ab(visual: bool, demo: Option<fn(&str) -> Box<dyn App>>) -> i32 {
             let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
             let ready = with(hwnd, |h| h.frames > before && h.presentation_ready()).unwrap_or(false);
             rep.check(visible && ready, &format!("{mode}: {phase}, visible and fresh backing store"));
+            if composed {
+                use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute,DWMWA_CLOAKED};
+                let mut cloak=0u32;
+                let hr=unsafe{DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED as u32,(&raw mut cloak).cast(),4)};
+                rep.check(hr<0||cloak&1==0,&format!("{mode}: {phase}, app cloak released"));
+            }
             if visual {
                 unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush(); }
                 let (x, y) = client_origin(hwnd);
@@ -496,7 +502,8 @@ fn restore_ab(visual: bool, demo: Option<fn(&str) -> Box<dyn App>>) -> i32 {
             }
         };
         let n = with(hwnd, |h| h.frames).unwrap_or(0);
-        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+        let initial_ready=unsafe { crate::window::show_initial(hwnd, SW_SHOWNOACTIVATE) };
+        rep.check(initial_ready, &format!("{mode}: initial show committed"));
         check(&mut rep, "show", n);
         for _ in 0..3 {
             unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE); }
