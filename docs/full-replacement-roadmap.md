@@ -136,7 +136,20 @@ replace the signed latest release until all required acceptance gates pass.
   Created, Modified and Accessed timestamps are individually editable in UTC
   with a handle identity and relevant timestamp checks; other timestamps are
   not explicitly changed and filesystem-managed access time may still update.
-  ACL editing, snapshot enumeration and share management are not complete.
+  Security now reads the descriptor on an identity-checked handle and shows
+  explicit/inherited DACL entries, trustee SID, type, flags and mask, plus
+  raw SDDL. Native ACL edit increment: for an existing standard explicit
+  allow ACE on an ordinary local fixed NTFS file, review and toggle specific
+  file rights (data, execute, attributes and EAs). WRITE_DAC is requested
+  without auto-elevation; owner, group, generic/standard rights, other ACEs
+  and ACL order remain intact. Hold the verified handle during review
+  without delete sharing, re-read the descriptor before save and verify
+  the result afterward. There is no atomic compare-and-swap for ACLs;
+  competing permission edits remain a race and a verification mismatch is
+  reported, not blindly rolled back. Null/empty DACLs, inherited/deny/
+  conditional or object ACEs, owner changes, new/removed entries, directory
+  ACLs, inheritance changes and remote paths are not editable in this
+  increment. Snapshot enumeration and share management are still pending.
 - [ ] MTP/PTP browsing and transfer (requires physical phone).
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;
@@ -226,7 +239,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Recovery Manager | From More in the parent or recovery folder, inspect previous/incoming and retained-original slots, search hints, copy plan/hint text, recover a file to an explicit unused path. Verify original and recovered bytes, refusal of an existing output, changed/replaced source and slot folder, links, missing/partial plan, virtual folders and a failed copy. Confirm/cancel exact reviewed paths; restore one original on same volume and verify identity and named streams. Cleanup requires a distinct equal comparison copy outside recovery; test equal-length mismatch, locked source, missing copy, named streams on either file, and retained sibling/plan. No recursive or automated purge, metadata not compared. |
 | Large folder merge | Use scratch trees around 1,024, 10,000 and 42,807 files including many subfolders, large files, duplicate leaf names, matching folders, and mixed conflicts. Record scan/staging/verification/finalization times and peak memory, search for paths, test filtered Keep/Replace and page navigation, and verify byte/item counts and recovery maps. Test changed siblings and ancestors, late arrivals, cancellation during staging, rollback and cap/path-budget refusal. No publishing until physical-volume and real desktop checks pass. |
 | Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count and clear-queue. Modify a waiting source or replace its destination directory: it must be skipped. Confirm cut/delete are not silently queued. |
-| Properties | Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. |
+| Properties | Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. On a disposable ordinary NTFS file, edit one explicit Allow ACE data right, verify the exact SID, other ACE bytes, owner/group and content stay unchanged; deny stale and unsupported writes. Verify denied WRITE_DAC and cancel on the real desktop. |
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
 | USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
 | Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. |

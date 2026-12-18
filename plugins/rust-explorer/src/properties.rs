@@ -3,6 +3,7 @@ use std::{path::{Path, PathBuf}, os::windows::{fs::MetadataExt, io::AsRawHandle}
 use winrust_common::{reg, wide_os};
 use winrust_ui::{core::App, frame::{Button,Cx,Frame,Id,Mods}, gfx::{Align,Canvas,Font,Rect}, widgets::{button::{button,Kind},field,field_model::{Ev,TextField},look}, window::{Options,run as run_window,quit}};
 type Rows = Vec<(String,String)>;
+mod acl;
 const TABS: [&str;5] = ["General","Details","Security","Sharing","Versions"];
 const TAB: Id = 30;
 const CLOSE: Id = 10;
@@ -27,6 +28,10 @@ const TIME_FIELD:Id=26;
 const SAVE_TIME:Id=27;
 const CANCEL_TIME:Id=28;
 const EDITABLE_FLAGS:u32=0x27;
+const ACL_EDIT:Id=100;
+const ACL_RIGHT:Id=120;
+const ACL_SAVE:Id=130;
+const ACL_CANCEL:Id=131;
 fn attribute_change(current:u32,original:u32,desired:u32,dir:bool)->u32{
     let mask=(original^desired)&(if dir{EDITABLE_FLAGS&!1}else{EDITABLE_FLAGS});
     let a=(current&0x3127&!mask)|(desired&mask);
@@ -114,34 +119,6 @@ fn version(p:&Path)->Rows{
 }
 fn principal(s:&str)->String{
     match s {"BA"=>"Administrators","BU"=>"Users","SY"=>"SYSTEM","WD"=>"Everyone","AU"=>"Authenticated users","CO"=>"Creator owner","OW"=>"Owner rights","BG"=>"Guests",_=>s}.to_owned()
-}
-fn security(p:&Path)->Rows{
-    use windows_sys::Win32::{Foundation::LocalFree,Security::{OWNER_SECURITY_INFORMATION,GROUP_SECURITY_INFORMATION,DACL_SECURITY_INFORMATION},Security::Authorization::{GetNamedSecurityInfoW,ConvertSecurityDescriptorToStringSecurityDescriptorW,SE_FILE_OBJECT,SDDL_REVISION_1}};
-    let mut out=Vec::new();
-    let info=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
-    let mut sd=std::ptr::null_mut();
-    let w=wide_os(p);
-    unsafe{
-        let code=GetNamedSecurityInfoW(w.as_ptr(),SE_FILE_OBJECT,info,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut(),&mut sd);
-        if code!=0{return vec![row("Security descriptor",format!("Unavailable (Windows error {code})"))]}
-        let mut text=std::ptr::null_mut();let mut len=0;
-        let ok=ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,info,&mut text,&mut len);
-        let _=LocalFree(sd.cast());
-        if ok==0||text.is_null(){return vec![row("Security descriptor","Unavailable")]}
-        let value=String::from_utf16_lossy(std::slice::from_raw_parts(text,len as usize)).trim_end_matches('\0').to_owned();
-        let _=LocalFree(text.cast());
-        if let Some(o)=value.strip_prefix("O:"){let n=o.split("G:").next().unwrap_or(o).split("D:").next().unwrap_or(o);out.push(row("Owner",principal(n)))}
-        if let Some(g)=value.split("G:").nth(1){out.push(row("Primary group",principal(g.split("D:").next().unwrap_or(g))))}
-        for ace in value.split('(').skip(1){
-            let a=ace.split(')').next().unwrap_or(ace);let f:Vec<_>=a.split(';').collect();
-            if f.len()>=6 {
-                let mode=match f[0]{"A"=>"Allow","D"=>"Deny",v=>v};
-                let rights=match f[2]{"FA"=>"Full control","FR"=>"Read","FW"=>"Write","FX"=>"Execute","GA"=>"Generic all","GR"=>"Generic read","GW"=>"Generic write",v=>v};
-                out.push(row(&principal(f[5]),format!("{mode}: {rights} · flags {}",f[1])));
-            }
-        }
-        out.push(row("Raw SDDL",value));
-    }out
 }
 fn sharing(p:&Path)->Rows{
     if !p.is_dir(){return vec![row("Sharing","Files inherit access through their containing share.")]}
@@ -233,22 +210,22 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
     Ok(())
 }
 
-struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<Scan>,scanning:bool,details:Rows,security:Rows,sharing:Rows,allocation:Option<u64>,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>}
+struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<Scan>,scanning:bool,details:Rows,security:Result<acl::Snapshot,String>,sharing:Rows,allocation:Option<u64>,
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>}
 
 impl Props{
     fn new(path:PathBuf)->Self{
-        let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scanning:false,details:Vec::new(),security:Vec::new(),sharing:Vec::new(),allocation:None,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None};
+        let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scanning:false,details:Vec::new(),security:Err("Permissions not read".into()),sharing:Vec::new(),allocation:None,
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None};
         p.refresh();p
     }
     fn refresh(&mut self){
         self.meta=std::fs::symlink_metadata(&self.path).ok();
-        self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;
+        self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;self.acl_edit=None;
         self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&EDITABLE_FLAGS);self.flags=self.original_flags;
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.allocation=self.meta.as_ref().filter(|m|m.is_file()&&m.file_attributes()&0x400==0).and_then(|_|allocated(&self.path));
-        self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=security(&self.path);self.sharing=sharing(&self.path);
+        self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=acl::inspect(&self.path);self.sharing=sharing(&self.path);
     }
     fn rows(&self)->Rows{
         let Some(m)=&self.meta else{return vec![row("Error","File or folder is unavailable.")]};
@@ -263,7 +240,7 @@ impl Props{
                 row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time())),
                 row("Attributes",attrs((a&!EDITABLE_FLAGS)|self.flags))],
             1=>{let mut r=vec![row("Full path",self.path.display().to_string()),row("Name",label(&self.path)),row("Extension",self.path.extension().map_or("—".into(),|s|s.to_string_lossy().into_owned())),row("Logical bytes",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|s.bytes.to_string())}else{m.len().to_string()}),row("Attributes",attrs(a)),row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time()))];r.extend(self.details.clone());r},
-            2=>self.security.clone(),
+            2=>match &self.security{Ok(snapshot)=>snapshot.rows(),Err(e)=>vec![row("Permissions",e.clone())]},
             3=>self.sharing.clone(),
             _=>vec![row("Previous versions","Snapshot and File History enumeration is not implemented."),row("Note","This does not mean there are no backups.")],
         }
@@ -302,6 +279,31 @@ impl Props{
         let label=edit.kind.label();
         match write_timestamp(&self.path,edit.stamp,edit.kind,ft){
             Ok(())=>{self.refresh();self.start_scan();cx.toast(format!("{label} timestamp saved."),None);}
+            Err(err)=>cx.toast(err,None),
+        }
+        cx.invalidate();
+    }
+    fn acl_row(&self,i:usize)->Option<usize>{
+        if self.tab!=2||self.folder()||!self.editable(){return None}
+        self.security.as_ref().ok()?.editable_row(i)
+    }
+    fn open_acl(&mut self,row:usize,cx:&mut Cx){
+        if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
+        let Some(index)=self.acl_row(row)else{return};
+        let Ok(snapshot)=&self.security else{return};
+        match acl::Edit::begin(&self.path,snapshot,index){
+            Ok(edit)=>{self.acl_edit=Some(edit);cx.invalidate();}
+            Err(err)=>cx.toast(err,None),
+        }
+    }
+    fn save_acl(&mut self,cx:&mut Cx){
+        let Some(edit)=self.acl_edit.take()else{return};
+        let unchanged=edit.wanted==edit.ace().mask;
+        let result=edit.save();
+        drop(edit); // release the non-delete-sharing handle before refreshing the view
+        self.refresh();self.start_scan();
+        match result{
+            Ok(())=>cx.toast(if unchanged{"Permissions unchanged."}else{"Permissions saved and verified."},None),
             Err(err)=>cx.toast(err,None),
         }
         cx.invalidate();
@@ -348,6 +350,25 @@ impl App for Props{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        if let Some(edit)=&self.acl_edit{
+            c.text_fit("Edit explicit Allow permissions",Rect::new(16.0,10.0,w-32.0,32.0),Font::new(18.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,48.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(&edit.ace().sid,Rect::new(16.0,77.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.fill(Rect::new(12.0,110.0,w-24.0,174.0),8.0,look::CARD);
+            let bw=(w-40.0)/2.0;
+            for (i,(mask,label)) in acl::RIGHTS.iter().enumerate(){
+                let x=16.0+(i%2)as f32*(bw+8.0);
+                let y=117.0+(i/2)as f32*40.0;
+                let mark=if edit.wanted&*mask!=0{"☑"}else{"☐"};
+                button(c,f,ACL_RIGHT+i as Id,Rect::new(x,y,bw,36.0),&format!("{mark} {label}"),Kind::Quiet);
+            }
+            c.text_fit(&format!("Mask: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,291.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Other rights and ACL entries are retained.",Rect::new(16.0,320.0,w-32.0,23.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Changes may affect access to this file.",Rect::new(16.0,345.0,w-32.0,23.0),look::BODY,look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            button(c,f,ACL_SAVE,Rect::new(w-134.0,h-46.0,118.0,30.0),"Save permissions",Kind::Accent);
+            return
+        }
         if let Some(edit)=&mut self.time_edit{
             c.text_fit(&format!("Edit {} timestamp",edit.kind.label().to_lowercase()),Rect::new(16.0,12.0,w-32.0,36.0),Font::new(22.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,58.0,w-32.0,30.0),look::BODY,look::T2,Align::Start);
@@ -374,10 +395,12 @@ impl App for Props{
             c.text_fit(k,Rect::new(20.0,y,kw-7.0,24.0),look::BODY,look::T2,Align::Start);
             let change_app=self.tab==0&&!self.folder()&&k=="Opens with";
             let edit_time=if self.tab==0&&self.editable(){TimeField::from_label(k)}else{None};
-            let reserve=if change_app||edit_time.is_some(){70.0}else{0.0};
+            let edit_acl=self.acl_row(self.page*PAGE+i).is_some();
+            let reserve=if change_app||edit_time.is_some()||edit_acl{70.0}else{0.0};
             c.text_fit(v,Rect::new(20.0+kw,y,w-40.0-kw-reserve,24.0),look::BODY,look::T1,Align::Start);
             if change_app{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if let Some(kind)=edit_time{button(c,f,kind.id(),Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
+            if edit_acl{button(c,f,ACL_EDIT+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
         }
         if self.tab==0&&self.editable(){
             let y=346.0;let bw=(w-30.0)/4.0;
@@ -388,9 +411,9 @@ impl App for Props{
             button(c,f,SYSTEM,Rect::new(18.0+3.0*bw,y,bw,28.0),if self.flags&4!=0{"☑ System"}else{"☐ System"},Kind::Quiet);
         }else if pages>1{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
-            c.text_fit(&format!("{} / {} · Read-only",self.page+1,pages),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
+            c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>"Permission entries · Read-only",3=>"Share information · Read-only",4=>"Previous versions not implemented",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Share information · Read-only",4=>"Previous versions not implemented",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
@@ -398,9 +421,22 @@ impl App for Props{
         if self.dirty(){button(c,f,APPLY,Rect::new(w-180.0,y,78.0,30.0),"Apply",Kind::Accent);}
         button(c,f,CLOSE,Rect::new(w-94.0,y,82.0,30.0),"Close",if self.dirty(){Kind::Quiet}else{Kind::Accent});
     }
-    fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
+    fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
+        if self.acl_edit.is_some(){
+            if b!=Button::Left{return}
+            match id{
+                ACL_SAVE=>self.save_acl(cx),
+                ACL_CANCEL=>{self.acl_edit=None;cx.invalidate();},
+                i if (ACL_RIGHT..ACL_RIGHT+acl::RIGHTS.len() as Id).contains(&i)=>{
+                    self.acl_edit.as_mut().unwrap().toggle(acl::RIGHTS[(i-ACL_RIGHT)as usize].0);cx.invalidate();
+                }
+                _=>{}
+            }
+            return
+        }
         if self.time_edit.is_some(){match id{SAVE_TIME=>self.save_timestamp(cx),CANCEL_TIME=>{self.time_edit=None;cx.invalidate();},_=>{}}return}
         match id{
+            i if b==Button::Left&&(ACL_EDIT..ACL_EDIT+PAGE as Id).contains(&i)=>self.open_acl(self.page*PAGE+(i-ACL_EDIT)as usize,cx),
             EDIT_MODIFIED=>self.edit_timestamp(TimeField::Modified,cx),
             EDIT_CREATED=>self.edit_timestamp(TimeField::Created,cx),
             EDIT_ACCESSED=>self.edit_timestamp(TimeField::Accessed,cx),
@@ -424,8 +460,9 @@ impl App for Props{
             _=>{}
         }cx.invalidate();
     }
-    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if let Some(edit)=&mut self.time_edit{if id==TIME_FIELD{edit.field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}else if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
+    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if id==TIME_FIELD{edit.field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}else if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
     fn key(&mut self,vk:u32,mods:Mods,cx:&mut Cx)->bool{
+        if self.acl_edit.is_some(){if vk==0x1b{self.acl_edit=None;cx.invalidate();return true}return false}
         if self.time_edit.is_some(){
             if vk==0x1b{self.time_edit=None;cx.invalidate();return true}
             if cx.focus==Some(TIME_FIELD){
@@ -441,7 +478,7 @@ impl App for Props{
             cx.invalidate();return ev.used();
         }false
     }
-    fn text(&mut self,s:&str,cx:&mut Cx){if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
+    fn text(&mut self,s:&str,cx:&mut Cx){if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
     fn message(&mut self,msg:u32,wp:usize,_:isize,cx:&mut Cx){if msg==SCAN{let(generation,scan)=unsafe{*Box::from_raw(wp as *mut (u64,Scan))};if generation==self.generation{self.scan=Some(scan);self.scanning=false;cx.invalidate();}}}
 }
 
