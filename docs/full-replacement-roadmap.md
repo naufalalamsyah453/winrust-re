@@ -1,0 +1,55 @@
+# WinRust full replacement development — release hold
+
+Base: v0.8.34 / c9f7a8cb2f781a93512c105390d50af6fe7abf7c.
+Development branch: `dev-full-roadmap`. Do not merge to main or publish a
+release while this programme is in progress. A draft PR may run Windows tests;
+the release job is restricted to main. Do not bump the release version or
+replace the signed latest release until all required acceptance gates pass.
+
+## P0 — file manager and window reliability
+- [ ] Transitions: restore/minimize from taskbar, opening, tiling, resize:
+  inspect real frames on Windows with custom and native renderer, no ghost/black
+  frame, no dropped animation or abrupt geometry change.
+- [ ] File conflict UI: first increment handles Keep both, Skip and Cancel
+  for writable filesystem paths. Native, recoverable replacement and nested
+  folder conflict review still required; protected/virtual operations continue
+  to use Windows confirmations. A same-volume resolved rename has no Explorer
+  undo entry. Test duplicate roots, a late arrival, same folder, cancel, and
+  mixed-volume moves on Windows.
+- [ ] Transfer progress parity: real bytes/time, pause/resume, safely queue
+  jobs and reopen via status bar; distinguish system estimates from true speed.
+- [ ] Properties: compact UI, permissions and metadata editing, previous
+  versions and sharing with capability/permission checks.
+- [ ] MTP/PTP browsing and transfer (requires physical phone).
+- [ ] Network discovery/SMB.
+- [ ] Safe removal of removable disks; do not force removal or disable devices
+  (requires physical USB device and veto/in-use tests).
+- [ ] Open/save/select-folder dialog integrations for supported applications;
+  third-party apps may retain their own dialog.
+
+## P1 — settings and desktop shell
+- [ ] Third-party Windows notifications (supported identity/permission path).
+- [ ] Emoji/GIF input picker, hotkey.
+- [ ] Snap Assist and tiling settings, custom shortcuts.
+- [ ] Touchpad/gestures, accounts, accessibility.
+- [ ] Default-app coverage within Windows' association protections.
+- [ ] Search on non-NTFS volumes.
+
+## P2 — administration
+- [ ] Services, Task Scheduler, Resource/Performance Monitor.
+- [ ] Computer Management, Firewall management, Credential Manager.
+- [ ] Integrate tools into Settings and safe installer/uninstaller, keep
+  system services, security and OS policies intact.
+
+## P3 — ecosystem
+- [ ] Script/plugin API with capability isolation; shared theme engine.
+- [ ] Optional media backend, expanded archive handling.
+- [ ] Font viewer/settings, lightweight image editor.
+
+## Gates before release
+- [ ] Windows CI builds and tests all crates, no publishing during development.
+- [ ] Manual clean Windows 11 VM install/upgrade/uninstall/rollback and reboot.
+- [ ] Real device/network and accessibility checks where required.
+- [ ] Verify existing v0.8.34 features with no regression; test default/fallback.
+- [ ] Review each checkbox and update known limitations accurately.
+- [ ] Only then merge to main and allow signed release.

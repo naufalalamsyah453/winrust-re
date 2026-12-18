@@ -28,6 +28,8 @@ pub struct Progress {
     shell_work: AtomicU64,
     pub(crate) popup_open: AtomicBool,
     pub(crate) popup_hwnd: AtomicIsize,
+    pub(crate) waiting_conflict: AtomicBool,
+    pub(crate) conflict_hwnd: AtomicIsize,
     pub(crate) current: Mutex<String>,
     pub(crate) route: Mutex<String>, // Esc: packing and unpacking stop at the next step
     pub(crate) done: AtomicBool, // this job's own end: its ticker stops on it, not on RUNNING (a job that starts next sets that again)
@@ -36,7 +38,7 @@ pub struct Progress {
 
 impl Progress {
     fn new(what: String) -> Arc<Progress> {
-        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), control: Mutex::new(()), paused: false.into(), pausable: false.into(), finalizing: false.into(), system_assisted: false.into(), shell_work: 0.into(), popup_open: false.into(), popup_hwnd: 0.into(), current: Mutex::new(String::new()), route: Mutex::new(String::new()), done: false.into(), started: Instant::now() })
+        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), control: Mutex::new(()), paused: false.into(), pausable: false.into(), finalizing: false.into(), system_assisted: false.into(), shell_work: 0.into(), popup_open: false.into(), popup_hwnd: 0.into(), waiting_conflict: false.into(), conflict_hwnd: 0.into(), current: Mutex::new(String::new()), route: Mutex::new(String::new()), done: false.into(), started: Instant::now() })
     }
 
     pub(crate) fn fraction(&self) -> Option<f64> {
@@ -121,7 +123,16 @@ fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: im
     let p = Progress::new(what);
     *JOB.lock().unwrap() = Some(p.clone());
     let delayed=p.clone();
-    std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(450)); if !delayed.done.load(Relaxed) { crate::transfer_popup::show_automatically(delayed); } });
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        // Never put the progress window over a question that must be answered first.
+        while delayed.waiting_conflict.load(Relaxed) && !delayed.done.load(Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !delayed.done.load(Relaxed) && !delayed.cancelled() {
+            crate::transfer_popup::show_automatically(delayed);
+        }
+    });
     let ticker = std::thread::spawn({
         let p = p.clone();
         move || {
@@ -130,6 +141,8 @@ fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: im
                 unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as _, super::fm::live::MSG_TICK, 0, 0) };
                 let popup=p.popup_hwnd.load(Relaxed);
                 if popup!=0 { winrust_ui::window::post(popup,crate::transfer_popup::TICK,0,0); }
+                let question=p.conflict_hwnd.load(Relaxed);
+                if question!=0 { winrust_ui::window::post(question,crate::transfer_popup::TICK,0,0); }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             drop(p);
@@ -229,15 +242,15 @@ fn walk(src: &Path, rel: PathBuf, out: &mut Vec<Entry>) -> std::io::Result<()> {
 /// [`walk`] that also says which folder links it left out.
 fn walk_links(src: &Path, rel: PathBuf, out: &mut Vec<Entry>, links: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let md = fs::symlink_metadata(src)?;
-    if md.is_dir() {
+    use std::os::windows::fs::MetadataExt;
+    if md.file_attributes() & 0x400 != 0 && (md.is_dir() || fs::metadata(src).is_ok_and(|m| m.is_dir())) {
+        links.push(src.to_path_buf());
+    } else if md.is_dir() {
         out.push((src.to_path_buf(), rel.clone(), None));
         for e in fs::read_dir(src)? {
             let e = e?;
             walk_links(&e.path(), rel.join(e.file_name()), out, links)?;
         }
-    } else if md.file_type().is_symlink() && fs::metadata(src).is_ok_and(|m| m.is_dir()) {
-        // a directory link: skipped on purpose
-        links.push(src.to_path_buf());
     } else {
         out.push((src.to_path_buf(), rel, Some(fs::metadata(src).map_or(md.len(), |m| m.len()))));
     }
@@ -285,18 +298,67 @@ fn reserve<T>(path: &Path, is_dir: bool, make: impl Fn(&Path) -> std::io::Result
 
 /// Plain paths on a drive (not shell items like a phone or a library), and the destination not inside a source.
 pub fn can_fast_copy(from: &[PathBuf], to: &Path) -> bool {
-    to.is_dir() && to.has_root() && !from.is_empty() && from.iter().all(|p| p.has_root() && fs::symlink_metadata(p).is_ok() && !to.starts_with(p))
+    if !to.is_dir() || !to.has_root() || from.is_empty() {return false}
+    // Windows paths have aliases and are usually case-insensitive. Do not
+    // walk a tree into itself via differently cased paths, mounts or links.
+    let Ok(canonical_to)=fs::canonicalize(to) else{return false};
+    let folded=|p:&Path|PathBuf::from(p.to_string_lossy().to_lowercase());
+    let dest=folded(&canonical_to);
+    from.iter().all(|p|{
+        if !p.has_root(){return false}
+        let Ok(meta)=fs::symlink_metadata(p) else{return false};
+        if meta.is_dir() || fs::metadata(p).is_ok_and(|m|m.is_dir()) {
+            fs::canonicalize(p).is_ok_and(|src|!dest.starts_with(folded(&src)))
+        }else{true}
+    })
 }
 
-/// Some source's name is already taken in `to` (its own folder included). Only "not found" means free, as in `free_name`.
-pub fn clashes(from: &[PathBuf], to: &Path) -> bool {
+/// Only a definite not-found is considered free. An unavailable path is never
+/// treated as an invitation to overwrite an existing item.
+fn destination_free(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The first available source for each name, in selection order, without
+/// touching the destination. Later duplicates are conflicts too.
+fn nonconflicting(from: &[PathBuf], to: &Path) -> Vec<PathBuf> {
     let mut names=std::collections::HashSet::new();
-    from.iter().any(|p| p.file_name().is_some_and(|n| {
-        // A multi-folder selection may contain two identically named roots.
-        // Leave those decisions to the Shell rather than silently merging them.
-        !names.insert(n.to_string_lossy().to_lowercase())
-            || !fs::symlink_metadata(to.join(n)).is_err_and(|e| e.kind()==std::io::ErrorKind::NotFound)
-    }))
+    from.iter().filter(|p| p.file_name().is_some_and(|n|
+        names.insert(n.to_string_lossy().to_lowercase()) && destination_free(&to.join(n))
+    )).cloned().collect()
+}
+
+pub fn clashes(from: &[PathBuf], to: &Path) -> bool {
+    nonconflicting(from, to).len() != from.len()
+}
+
+/// Plan distinct destination names for the entire batch, not just the
+/// files already present on disk. A late arrival must fail atomically at
+/// creation/rename; we never merge into an existing destination directory.
+fn plan_roots(from: &[PathBuf], to: &Path, keep_both: bool) -> Result<Vec<(PathBuf,PathBuf)>,String> {
+    let mut reserved=std::collections::HashSet::new();
+    let mut roots=Vec::with_capacity(from.len());
+    for src in from {
+        let name=src.file_name().ok_or_else(||format!("{}: no name",src.display()))?;
+        let name=name.to_string_lossy();
+        let (stem,ext)=match name.rsplit_once('.') {
+            Some((s,e)) if !src.is_dir() && !s.is_empty()=>(s.to_owned(),format!(".{e}")),
+            _=>(name.to_string(),String::new()),
+        };
+        let limit=if keep_both {10_000} else {1};
+        let mut chosen=None;
+        for n in 1..=limit {
+            let candidate=if n==1 {name.to_string()} else {format!("{stem} ({n}){ext}")};
+            let key=candidate.to_lowercase();
+            if !reserved.contains(&key) && destination_free(&to.join(&candidate)) {
+                reserved.insert(key);
+                chosen=Some(PathBuf::from(candidate));
+                break;
+            }
+        }
+        roots.push((src.clone(),chosen.ok_or_else(||format!("Destination name unavailable: {}",to.join(&*name).display()))?));
+    }
+    Ok(roots)
 }
 
 /// The destination accepts new files without elevation (otherwise the shell copy asks for it).
@@ -393,9 +455,28 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
     if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
-/// All filesystem moves and copies use the same job/popup. Native fast copy
-/// is used on writable, conflict-free paths. Same-volume renames, protected
-/// destinations and conflicts use the shell service WITHOUT its progress UI.
+/// Native rename for explicitly resolved conflicts on the same volume. No
+/// REPLACE_EXISTING or COPY_ALLOWED: a late arrival or mount-point boundary
+/// fails instead of overwriting or silently turning into copy/delete.
+fn move_resolved(from: &[PathBuf], to: &Path, keep_both: bool, p: &Progress) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let roots=plan_roots(from,to,keep_both)?;
+    p.total_files.store(roots.len() as u64,Relaxed);
+    for (src,rel) in roots {
+        if !p.wait_copy(){return Err("Move cancelled; completed items remain at the destination.".into())}
+        let dst=to.join(rel);
+        *p.current.lock().unwrap()=src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if unsafe { MoveFileExW(crate::longpath::wide(&src).as_ptr(),crate::longpath::wide(&dst).as_ptr(),0) }==0 {
+            return Err(format!("Could not move {}: {}. Completed items remain at the destination.",src.display(),std::io::Error::last_os_error()));
+        }
+        p.files.fetch_add(1,Relaxed);
+    }
+    Ok(())
+}
+
+/// All filesystem moves and copies use the same job/popup. Plain writable
+/// destinations get WinRust conflict choices before anything is copied.
+/// Protected or non-filesystem operations retain system confirmation.
 pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq: Option<u32>) -> bool {
     if from.is_empty() { return false; }
     let what = if moving { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制") }.to_string();
@@ -403,12 +484,35 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
     spawn_with_cut(h, what, cut, move |p| {
         *p.route.lock().unwrap()=format!("{} → {}",from.first().and_then(|p|p.parent()).map_or(String::new(),|p|p.display().to_string()),to.display());
         if p.cancelled() { return Err("Cancelled".into()); }
-        let fast = can_fast_copy(&from, &to)
-            && !(moving && from.iter().all(|src| same_volume(src, &to)))
-            && !clashes(&from, &to) && writable(&to);
-        if fast {
+        let native = can_fast_copy(&from, &to) && writable(&to);
+        let same_drive = moving && from.iter().all(|src| same_volume(src, &to));
+        let can_copy = if native { nonconflicting(&from,&to) } else { Vec::new() };
+        let conflict_count = if native { from.len()-can_copy.len() } else { 0 };
+        if conflict_count>0 {
+            use crate::transfer_popup::ConflictChoice;
+            let action=crate::transfer_popup::ask_conflict(p.clone(),conflict_count,from.len(),to.clone());
+            if p.cancelled() || action==ConflictChoice::Cancel {return Err("File operation cancelled; no items changed.".into())}
+            if action!=ConflictChoice::SystemReview {
+                let keep=action==ConflictChoice::KeepBoth;
+                let selected=if keep {from.as_slice()} else {can_copy.as_slice()};
+                if !selected.is_empty() {
+                    p.pausable.store(true,Relaxed);
+                    if same_drive {move_resolved(selected,&to,keep,p)?;}
+                    else {
+                        let adaptive=adaptive_copy();
+                        copy_with_policy(selected,&to,moving,p,adaptive,keep)?;
+                    }
+                }
+                // Retain the exact cut transaction on partial moves.
+                if moving && selected.len()!=from.len() {
+                    return Err(format!("Moved {} item(s); {} skipped and retained at the source.",selected.len(),from.len()-selected.len()));
+                }
+                return Ok(());
+            }
+        }
+        if native && !same_drive && conflict_count==0 {
             p.pausable.store(true,Relaxed);
-            copy_now(&from, &to, moving, p)
+            copy_with_policy(&from,&to,moving,p,adaptive_copy(),false)
         } else {
             p.system_assisted.store(true,Relaxed);
             crate::sh::transfer_with_progress(h, &from, &to, moving, p.clone()).map_err(|e| e.to_string())?;
@@ -432,20 +536,20 @@ pub fn transfer_virtual(h: isize, to: PathBuf, seq: u32) -> bool {
     })
 }
 
+fn adaptive_copy()->bool{
+    std::env::var("WINRUST_TRANSFER_ENGINE").map_or_else(|_|winrust_common::style::ADAPTIVE_TRANSFER.get(),|s|s.eq_ignore_ascii_case("adaptive"))
+}
 fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Result<(), String> {
-    let adaptive=std::env::var("WINRUST_TRANSFER_ENGINE").map_or_else(|_|winrust_common::style::ADAPTIVE_TRANSFER.get(),|s|s.eq_ignore_ascii_case("adaptive"));
-    copy_with_mode(from,to,then_delete,p,adaptive)
+    copy_with_mode(from,to,then_delete,p,adaptive_copy())
 }
 fn copy_with_mode(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress, adaptive:bool) -> Result<(), String> {
+    copy_with_policy(from,to,then_delete,p,adaptive,true)
+}
+fn copy_with_policy(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress, adaptive:bool,keep_both:bool) -> Result<(), String> {
     let mut entries = vec![];
     let mut links = vec![];
     let seek=from.iter().any(|p|drive_slot(p).is_none()||seek_penalty(p))||drive_slot(to).is_none()||seek_penalty(to);
-    let mut roots=Vec::new();
-    for src in from {
-        let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?.to_string_lossy().into_owned();
-        let top = free_name(to, &name, src.is_dir());
-        roots.push((src.clone(),PathBuf::from(top.file_name().unwrap())));
-    }
+    let roots=plan_roots(from,to,keep_both)?;
     if adaptive && !seek {
         let (found, skipped)=winrust_transfer::scan(&roots,winrust_transfer::worker_count(false,16,0),||p.wait_copy()).map_err(|e|e.to_string())?;
         entries=found;links=skipped;
@@ -472,8 +576,11 @@ fn copy_with_mode(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress, 
     p.total_files.store(entries.iter().filter(|e| e.2.is_some()).count() as u64, Relaxed);
     p.total_bytes.store(entries.iter().filter_map(|e| e.2).sum(), Relaxed);
     for (_, rel, size) in &entries {
+        if !p.wait_copy(){return Err(t!("Отменено", "Cancelled", ja: "キャンセルされました", pt: "Cancelado", zh: "已取消").to_string());}
         if size.is_none() {
-            fs::create_dir_all(to.join(rel)).map_err(|e| format!("{}: {e}", to.join(rel).display()))?;
+            // Both scanners emit parents before children. create_dir is
+            // intentional: create_dir_all would silently merge a late collision.
+            fs::create_dir(to.join(rel)).map_err(|e| format!("{}: {e}", to.join(rel).display()))?;
         }
     }
     let mut files: Vec<&Entry> = entries.iter().filter(|e| e.2.is_some()).collect();
@@ -730,6 +837,40 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_names_are_reserved_before_any_copy() {
+        let d=tmp("reserved-roots");
+        for sub in ["a","b","dst"] {fs::create_dir(d.join(sub)).unwrap();}
+        fs::write(d.join("a/x.txt"),b"first").unwrap();
+        fs::write(d.join("b/X.txt"),b"second").unwrap();
+        let from=vec![d.join("a/x.txt"),d.join("b/X.txt")];
+        let dst=d.join("dst");
+        assert_eq!(nonconflicting(&from,&dst),vec![from[0].clone()]);
+        assert!(plan_roots(&from,&dst,false).is_err());
+        let roots=plan_roots(&from,&dst,true).unwrap();
+        assert_eq!(roots[0].1,PathBuf::from("x.txt"));
+        assert_eq!(roots[1].1,PathBuf::from("X (2).txt"));
+        copy_with_policy(&from,&dst,false,&Progress::new(String::new()),true,true).unwrap();
+        assert_eq!(fs::read(dst.join("x.txt")).unwrap(),b"first");
+        assert_eq!(fs::read(dst.join("X (2).txt")).unwrap(),b"second");
+        assert!(plan_roots(&from,&dst,false).is_err(), "late arrivals are not replaced");
+        let _=fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resolved_move_keeps_existing_file_and_moves_to_new_name() {
+        let d=tmp("resolved-move");
+        fs::create_dir(d.join("out")).unwrap();
+        fs::write(d.join("x.txt"),b"source").unwrap();
+        fs::write(d.join("out/x.txt"),b"existing").unwrap();
+        let src=d.join("x.txt");let to=d.join("out");
+        move_resolved(std::slice::from_ref(&src),&to,true,&Progress::new(String::new())).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(to.join("x.txt")).unwrap(),b"existing");
+        assert_eq!(fs::read(to.join("x (2).txt")).unwrap(),b"source");
+        let _=fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn copies_a_tree_and_moves_it() {
         let d = tmp("copy");
         tree(&d);
@@ -745,6 +886,7 @@ mod tests {
         copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(String::new())).unwrap();
         assert!(d.join("dst/src (2)/a/two.bin").is_file() && !d.join("src").exists());
         assert!(!can_fast_copy(&[d.join("dst")], &d.join("dst/src")), "into itself");
+        assert!(!can_fast_copy(&[d.join("dst")], &d.join("DST/SRC")), "case aliases are not safe copy destinations");
         let _ = fs::remove_dir_all(&d);
     }
 

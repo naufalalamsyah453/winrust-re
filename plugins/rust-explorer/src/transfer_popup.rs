@@ -10,6 +10,13 @@ pub fn show(p:Arc<Progress>){show_impl(p,true)}
 pub fn show_automatically(p:Arc<Progress>){show_impl(p,false)}
 fn show_impl(p:Arc<Progress>,explicit:bool){
     if p.done.load(Relaxed){return}
+    if p.waiting_conflict.load(Relaxed) {
+        if explicit {
+            let hwnd=p.conflict_hwnd.load(Relaxed);
+            if hwnd!=0 {winrust_ui::window::reveal_popup(hwnd);}
+        }
+        return
+    }
     if p.popup_open.swap(true,std::sync::atomic::Ordering::AcqRel){
         if explicit {
             let hwnd=p.popup_hwnd.load(std::sync::atomic::Ordering::Acquire);
@@ -90,6 +97,82 @@ impl App for Transfer{
                 if hwnd!=0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _)!=0 } {cx.invalidate();}
             }
         }
+    }
+}
+
+/// Choices refer to top-level selected items, not every nested file. Folder
+/// replacement/merge is deliberately not an unattended destructive operation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ConflictChoice { Cancel, KeepBoth, Skip, SystemReview }
+
+const KEEP_BOTH:Id=31;
+const SKIP_CONFLICTS:Id=32;
+const REVIEW_SYSTEM:Id=33;
+const CANCEL_CONFLICT:Id=34;
+
+/// Runs on the file job's worker, never the file manager's UI thread.
+/// Closing it, clicking outside, Esc, a creation failure, or a cancelled
+/// progress job all leave the default answer at Cancel.
+pub(crate) fn ask_conflict(p:Arc<Progress>,count:usize,total:usize,to:std::path::PathBuf)->ConflictChoice {
+    if p.cancelled(){return ConflictChoice::Cancel}
+    p.waiting_conflict.store(true,Relaxed);
+    let answer=Arc::new(std::sync::Mutex::new(ConflictChoice::Cancel));
+    let _=run(Box::new(ConflictPrompt{p:p.clone(),answer:answer.clone(),count,total,to}),Options{
+        class:"WinRustFileConflict",size:(560.0,285.0),icon:0,place_file:None
+    });
+    p.conflict_hwnd.store(0,Relaxed);
+    p.waiting_conflict.store(false,Relaxed);
+    if p.cancelled(){return ConflictChoice::Cancel}
+    let choice=*answer.lock().unwrap();
+    choice
+}
+
+struct ConflictPrompt {
+    p:Arc<Progress>,
+    answer:Arc<std::sync::Mutex<ConflictChoice>>,
+    count:usize,
+    total:usize,
+    to:std::path::PathBuf,
+}
+impl App for ConflictPrompt {
+    fn title(&self)->String{"File name conflict".into()}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
+    fn min_size(&self)->(f32,f32){(520.0,285.0)}
+    fn start(&mut self,h:isize){
+        self.p.conflict_hwnd.store(h,Relaxed);
+        winrust_ui::window::post(h,TICK,0,0);
+    }
+    fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
+        let(w,h)=f.size;
+        c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        c.text_fit("Items have the same name",Rect::new(20.0,14.0,w-40.0,37.0),Font::new(23.0,600),look::T1,Align::Start);
+        c.text_fit(&format!("{} of {} selected items have a conflicting name.",self.count,self.total),Rect::new(20.0,56.0,w-40.0,27.0),look::BODY,look::T1,Align::Start);
+        c.text_fit(&self.to.display().to_string(),Rect::new(20.0,84.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Keep both uses a new name; Skip leaves existing items as they are.",Rect::new(20.0,122.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Review replacement opens Windows' confirmation for individual items.",Rect::new(20.0,151.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+        let bw=(w-50.0)/2.0;
+        button(c,f,KEEP_BOTH,Rect::new(20.0,h-88.0,bw,32.0),"Keep both",Kind::Accent);
+        button(c,f,SKIP_CONFLICTS,Rect::new(30.0+bw,h-88.0,bw,32.0),"Skip conflicts",Kind::Quiet);
+        button(c,f,REVIEW_SYSTEM,Rect::new(20.0,h-46.0,bw,32.0),"Review replacement…",Kind::Quiet);
+        button(c,f,CANCEL_CONFLICT,Rect::new(30.0+bw,h-46.0,bw,32.0),"Cancel",Kind::Quiet);
+    }
+    fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
+        let choice=match id {
+            KEEP_BOTH=>ConflictChoice::KeepBoth,
+            SKIP_CONFLICTS=>ConflictChoice::Skip,
+            REVIEW_SYSTEM=>ConflictChoice::SystemReview,
+            CANCEL_CONFLICT=>ConflictChoice::Cancel,
+            _=>return,
+        };
+        if !self.p.cancelled(){*self.answer.lock().unwrap()=choice;}
+        cx.close_window();
+    }
+    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{
+        if vk==0x1b{cx.close_window();true}else{false}
+    }
+    fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){
+        if msg==TICK && self.p.cancelled(){cx.close_window();}
     }
 }
 
