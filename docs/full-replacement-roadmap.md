@@ -201,8 +201,18 @@ replace the signed latest release until all required acceptance gates pass.
   destination permissions and do not restore metadata, ACLs or EAs.
   Directory version listing only; folder recovery, larger/unsupported
   files, non-client-accessible snapshots, remote/other backup providers,
+  File History configuration is now read independently on a separate
+  background COM worker using IFhConfigMgr (current caller, read-only).
+  The Versions tab shows its configuration state and configured target
+  separately from VSS, including explicit missing/unavailable states.
+  A configured target does not establish that it is connected or contains
+  a version of the selected item; the catalog remains unqueried. No service
+  start, configuration changes, target provisioning, raw backup scan,
+  network path access, or elevation. The configuration API is deprecated:
+  unsupported systems show an unavailable state rather than guessed data.
   File History backup discovery and restore remain pending. Real VSS
-  snapshots and permission failures require Windows acceptance tests.
+  snapshots, File History states and permission failures require Windows
+  acceptance tests.
 - [ ] MTP/PTP browsing and transfer (requires physical phone).
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;

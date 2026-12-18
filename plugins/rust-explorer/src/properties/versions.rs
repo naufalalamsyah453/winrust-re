@@ -262,7 +262,7 @@ pub(super) struct Inspection{pub(super) target:Target,pub(super) versions:Vec<Ve
 impl Inspection{
     pub(super) fn rows(&self)->Rows{
         let mut rows=vec![
-            row("Available versions",self.versions.len().to_string()),
+            row("VSS versions",self.versions.len().to_string()),
             row("VSS scope",format!("{} matching client-accessible snapshots",self.candidates)),
             row("Unavailable",if self.unavailable==0{"None reported".into()}else{format!("{} unreadable; {}",self.unavailable,self.diagnostic.as_deref().unwrap_or("results partial"))}),
             row("Not present",format!("{} paths missing or different type",self.missing)),

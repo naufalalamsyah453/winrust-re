@@ -6,6 +6,7 @@ type Rows = Vec<(String,String)>;
 mod acl;
 mod shares;
 mod versions;
+mod file_history;
 mod size_scan;
 const TABS: [&str;5] = ["General","Details","Security","Sharing","Versions"];
 const TAB: Id = 30;
@@ -46,6 +47,7 @@ const VERSION_NAME:Id=180;
 const VERSION_CONFIRM:Id=181;
 const VERSION_CANCEL:Id=182;
 const VERSION_MESSAGE:u32=0x8000+55;
+const HISTORY_MESSAGE:u32=0x8000+56;
 fn attribute_change(current:u32,original:u32,desired:u32,dir:bool)->u32{
     let mask=(original^desired)&(if dir{EDITABLE_FLAGS&!1}else{EDITABLE_FLAGS});
     let a=(current&0x3127&!mask)|(desired&mask);
@@ -189,12 +191,12 @@ enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
 struct VersionEdit{version:versions::Version,name:TextField}
 enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>)}
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<size_scan::View>,scan_worker:Option<std::sync::Arc<size_scan::Worker>>,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool}
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
 
 impl Props{
     fn new(path:PathBuf)->Self{
         let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scan_worker:None,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false};
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
         p.refresh();p
     }
     fn refresh(&mut self){
@@ -205,6 +207,7 @@ impl Props{
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=acl::inspect(&self.path);self.share_generation=self.share_generation.wrapping_add(1);self.sharing=ShareState::Idle;self.share_edit=None;
         self.version_generation=self.version_generation.wrapping_add(1);self.versions=VersionState::Idle;self.version_edit=None;
+        self.history_generation=self.history_generation.wrapping_add(1);self.history=file_history::View::Idle;
     }
     fn rows(&self)->Rows{
         let Some(m)=&self.meta else{return vec![row("Error","File or folder is unavailable.")]};
@@ -226,11 +229,15 @@ impl Props{
                 ShareState::Ready(info)=>info.rows(),
                 ShareState::Error(err)=>vec![row("Sharing","Live SMB information is unavailable."),row("Reason",err.clone())],
             },
-            _=>match &self.versions{
-                VersionState::Idle=>vec![row("Previous versions","Select Refresh to query local VSS snapshots.")],
-                VersionState::Loading=>vec![row("Previous versions","Checking local VSS snapshots…")],
-                VersionState::Ready(info)=>info.rows(),
-                VersionState::Error(err)=>vec![row("Previous versions","VSS information unavailable."),row("Reason",err.clone()),row("Note","This does not mean there are no backups.")],
+            _=>{
+                let mut rows=self.history.rows();
+                rows.extend(match &self.versions{
+                    VersionState::Idle=>vec![row("VSS versions","Select Refresh to query local snapshots.")],
+                    VersionState::Loading=>vec![row("VSS versions","Checking local snapshots…")],
+                    VersionState::Ready(info)=>info.rows(),
+                    VersionState::Error(err)=>vec![row("VSS versions","Information unavailable."),row("Reason",err.clone()),row("Note","This does not mean there are no backups.")],
+                });
+                rows
             },
         }
     }
@@ -290,6 +297,9 @@ impl Props{
     }
     fn start_versions(&mut self){
         if self.hwnd==0||self.tab!=4||self.meta.is_none()||self.version_working{return}
+        self.history_generation=self.history_generation.wrapping_add(1);self.history=file_history::View::Loading;
+        let hg=self.history_generation;let hwnd=self.hwnd;
+        std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,HISTORY_MESSAGE,(hg,file_history::inspect())));
         self.version_generation=self.version_generation.wrapping_add(1);self.versions=VersionState::Loading;
         let generation=self.version_generation;let hwnd=self.hwnd;let path=self.path.clone();
         std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,VERSION_MESSAGE,(generation,VersionMessage::Inspected(versions::inspect(&path)))));
@@ -297,7 +307,7 @@ impl Props{
     fn version_row(&self,row:usize)->Option<usize>{
         if self.tab!=4||self.version_working||self.dirty(){return None}
         let VersionState::Ready(info)=&self.versions else{return None};
-        info.export_row(row)
+        info.export_row(file_history::vss_row(row)?)
     }
     fn open_version(&mut self,row:usize,cx:&mut Cx){
         let Some(i)=self.version_row(row)else{return};
@@ -516,7 +526,7 @@ impl App for Props{
         let card=Rect::new(12.0,108.0,w-24.0,232.0);c.fill(card,8.0,look::CARD);
         for(i,(k,v))in rows.iter().skip(self.page*PAGE).take(PAGE).enumerate(){
             let y=111.0+i as f32*25.0;let row_index=self.page*PAGE+i;
-            let kw=if self.tab==4&&row_index>=4{(w*0.46).clamp(178.0,210.0)}else{(w*0.29).clamp(96.0,134.0)};
+            let kw=if self.tab==4&&row_index>=file_history::ROW_COUNT+4{(w*0.46).clamp(178.0,210.0)}else{(w*0.29).clamp(96.0,134.0)};
             c.text_fit(k,Rect::new(20.0,y,kw-7.0,24.0),look::BODY,look::T2,Align::Start);
             let change_app=self.tab==0&&!self.folder()&&k=="Opens with";
             let edit_time=if self.tab==0&&self.editable(){TimeField::from_label(k)}else{None};
@@ -544,7 +554,7 @@ impl App for Props{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
             c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · VSS versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Exact local folder shares · not parent shares",4=>"Local VSS only · File History not included",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Exact local folder shares · not parent shares",4=>"VSS copies · File History configuration only",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
@@ -661,6 +671,11 @@ impl App for Props{
             };
             self.sharing=match latest{Ok(info)=>ShareState::Ready(info),Err(error)=>ShareState::Error(error)};
             cx.invalidate();
+        }else if msg==HISTORY_MESSAGE{
+            let(generation,view)=unsafe{*Box::from_raw(wp as *mut (u64,file_history::View))};
+            if generation!=self.history_generation{return}
+            self.history=view;
+            if self.tab==4{cx.invalidate();}
         }else if msg==VERSION_MESSAGE{
             let(generation,message)=unsafe{*Box::from_raw(wp as *mut (u64,VersionMessage))};
             if generation!=self.version_generation{return}
