@@ -343,3 +343,45 @@ fn the_clipboard_the_line_ends_and_go_to_line() {
     let s = crate::store::Settings::load(&t.0.join("set.txt"));
     assert_eq!((s.zoom, s.wrap), (110, false));
 }
+
+#[test]
+fn native_save_as_cancel_keeps_the_document_and_existing_file(){
+    use super::{After,PickPurpose,PickChoice};
+    let t=Tmp::new("native-save-cancel");
+    let target=t.0.join("target.txt");
+    std::fs::write(&target,b"existing").unwrap();
+    let mut r=Rig::new(&t);
+    r.typed("new contents");
+    let id=r.v.doc().id;
+    r.with(|v,cx|v.begin_picker(PickPurpose::Save{id,after:After::Stay,name:target.clone()},cx));
+    assert!(r.v.picker.is_some());
+    r.with(|v,cx|v.finish_picker(PickChoice::Cancel,cx));
+    assert!(r.v.picker.is_none());
+    assert!(r.v.doc().dirty());
+    assert_eq!(std::fs::read(&target).unwrap(),b"existing");
+    r.with(|v,cx|v.begin_picker(PickPurpose::Save{id,after:After::Stay,name:target.clone()},cx));
+    r.with(|v,cx|v.finish_picker(PickChoice::Save(target.clone()),cx));
+    assert!(r.dialog.is_some());
+    r.answer(0);
+    assert!(r.v.doc().dirty());
+    assert_eq!(std::fs::read(&target).unwrap(),b"existing");
+}
+
+#[test]
+fn native_save_as_confirmed_target_is_rechecked_before_writing(){
+    use super::{After,PickPurpose,PickChoice};
+    let t=Tmp::new("native-save-changed");
+    let target=t.0.join("target.txt");
+    std::fs::write(&target,b"old").unwrap();
+    let mut r=Rig::new(&t);
+    r.typed("new text");
+    let id=r.v.doc().id;
+    r.with(|v,cx|v.begin_picker(PickPurpose::Save{id,after:After::Stay,name:target.clone()},cx));
+    r.with(|v,cx|v.finish_picker(PickChoice::Save(target.clone()),cx));
+    std::fs::write(&target,b"external change").unwrap();
+    r.answer(1);
+    assert_eq!(std::fs::read(&target).unwrap(),b"external change");
+    assert!(r.v.doc().dirty());
+    assert!(r.dialog.is_some()); // failure/retry, not a false success
+    r.answer(0);
+}

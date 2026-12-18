@@ -7,6 +7,7 @@ pub mod overlay;
 pub mod field;
 pub mod field_model;
 pub mod list;
+pub mod picker;
 pub mod scroll;
 pub mod scroll_model;
 pub mod list_model;

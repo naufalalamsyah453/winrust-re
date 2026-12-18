@@ -16,6 +16,8 @@ use winrust_ui::gfx::{Canvas, ParaStyle, Rect};
 use winrust_ui::widgets::field;
 use winrust_ui::widgets::field_model::{Ev, TextField};
 use winrust_ui::widgets::overlay::{Dialog, MenuItem};
+use winrust_ui::widgets::picker::{Choice as PickChoice, Mode as PickMode, Picker};
+use crate::save::SaveTarget;
 
 use crate::doc::Doc;
 use crate::drafts::Drafts;
@@ -117,9 +119,11 @@ enum Ask {
     /// Save before closing?
     Save { id: u32, after: After },
     /// Characters the encoding does not have.
-    Lossy { id: u32, path: PathBuf, after: After },
+    Lossy { id: u32, path: PathBuf, after: After, target: Option<SaveTarget> },
     /// The file was changed since it was read; write over it?
-    Over { id: u32, path: PathBuf, after: After },
+    Over { id: u32, path: PathBuf, after: After, target: Option<SaveTarget> },
+    /// Explicit replacement of an existing file picked in Save As.
+    PickOverwrite { id: u32, path: PathBuf, after: After, target: SaveTarget },
     /// It could not be written.
     Failed { id: u32, after: After },
     /// The path of the command line has no file.
@@ -129,6 +133,9 @@ enum Ask {
     /// The file is gone.
     Gone { id: u32 },
 }
+
+enum PickPurpose { Open { near: Option<PathBuf> }, Save { id: u32, after: After, name: PathBuf } }
+struct PickerFlow { picker: Picker, purpose: PickPurpose }
 
 /// What is outside the window, so that a render, a test and the benchmark touch nothing of the user's.
 #[derive(Default)]
@@ -155,6 +162,7 @@ pub struct View {
     env: Env,
     hwnd: isize,
     ask: Option<Ask>,
+    picker: Option<PickerFlow>,
     /// Closing the window: the tabs whose changes may go.
     discard: Vec<u32>,
     /// Every tab has been asked about.
@@ -195,6 +203,7 @@ impl View {
             env,
             hwnd: 0,
             ask: None,
+            picker: None,
             discard: Vec::new(),
             leave: false,
             title: String::new(),
@@ -293,7 +302,9 @@ impl View {
     }
     /// The one timer of the window: the scrolling of a drag, or the next draft.
     fn arm(&self, cx: &mut Cx) {
-        if self.pull.is_some() {
+        if self.picker.as_ref().is_some_and(|p| p.picker.loading()) {
+            cx.wake_in(50);
+        } else if self.pull.is_some() {
             cx.wake_in(30);
         } else if let Some(t) = self.draft_at {
             cx.wake_in(t.saturating_sub(now_ms()).max(1) as u32);
@@ -314,6 +325,7 @@ impl View {
     // commands
 
     pub fn run(&mut self, cmd: Cmd, cx: &mut Cx) {
+        if self.picker.is_some() { return; }
         let now = now_ms();
         match cmd {
             Cmd::New => {
@@ -322,8 +334,7 @@ impl View {
             Cmd::Open => {
                 if self.env.live {
                     let near = self.doc().path.clone();
-                    let files = crate::shell::open(self.hwnd, near.as_deref());
-                    self.open_all(files, cx);
+                    self.begin_picker(PickPurpose::Open { near }, cx);
                 }
             }
             Cmd::Save | Cmd::SaveAs => self.save(self.cur, cmd == Cmd::SaveAs, After::Stay, cx),
@@ -530,7 +541,14 @@ impl App for View {
         draw::TITLE
     }
     fn draw(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>) {
-        self.paint(c, f);
+        if let Some(flow)=&mut self.picker {
+            let (w,h)=f.size;
+            let title=Rect::new(0.0,0.0,w,draw::TITLE);
+            c.fill(title,0.0,winrust_ui::widgets::look::MENU_SOLID);
+            let right=winrust_ui::widgets::caption::window_buttons(c,f,title);
+            c.text_fit("Notepad",Rect::new(14.0,0.0,(right-28.0).max(1.0),draw::TITLE),winrust_ui::widgets::look::BODY,winrust_ui::widgets::look::T1,winrust_ui::gfx::Align::Start);
+            flow.picker.draw(c,f,Rect::new(0.0,draw::TITLE,w,h-draw::TITLE));
+        } else { self.paint(c, f); }
     }
     fn start(&mut self, hwnd: isize) {
         self.hwnd = hwnd;
@@ -540,6 +558,7 @@ impl App for View {
     }
 
     fn down(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(flow)=&mut self.picker { if b==Button::Left {flow.picker.down(id,x,cx);} return; }
         let now = now_ms();
         if let Some(t) = self.field(Some(id)) {
             t.mouse_down(x, cx.mods.shift, now);
@@ -583,6 +602,7 @@ impl App for View {
         cx.invalidate();
     }
     fn drag(&mut self, id: Id, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(flow)=&mut self.picker { flow.picker.drag(id,x,cx); return; }
         if let Some(t) = self.field(Some(id)) {
             t.mouse_drag(x, now_ms());
             return;
@@ -603,6 +623,7 @@ impl App for View {
         cx.invalidate();
     }
     fn release(&mut self, id: Id, cx: &mut Cx) {
+        if let Some(flow)=&mut self.picker { flow.picker.release(id); return; }
         self.pull = None;
         if let Some(t) = self.field(Some(id)) {
             t.mouse_up();
@@ -611,6 +632,7 @@ impl App for View {
     }
 
     fn click(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(flow)=&mut self.picker { let choice=flow.picker.click(id,b,cx); if let Some(choice)=choice { self.finish_picker(choice,cx); } self.arm(cx); return; }
         if id >= TAB {
             let (i, x) = (((id - TAB) / 2) as usize, (id - TAB) % 2 == 1);
             match b {
@@ -651,6 +673,7 @@ impl App for View {
     }
 
     fn wheel(&mut self, id: Option<Id>, dx: f32, dy: f32, m: Mods, cx: &mut Cx) {
+        if let Some(flow)=&mut self.picker { flow.picker.wheel(dy,cx); return; }
         if m.ctrl {
             if dy != 0.0 {
                 self.zoom(i64::from(self.set.zoom) + if dy > 0.0 { 10 } else { -10 });
@@ -666,6 +689,7 @@ impl App for View {
     }
 
     fn key(&mut self, vk: u32, m: Mods, cx: &mut Cx) -> bool {
+        if let Some(flow)=&mut self.picker { let (used,choice)=flow.picker.key(vk,m,cx); if let Some(choice)=choice { self.finish_picker(choice,cx); } self.arm(cx); return used; }
         let alt = cx.alt;
         let ctrl = m.ctrl && !alt;
         let focus = cx.focus;
@@ -776,6 +800,7 @@ impl App for View {
     }
 
     fn text(&mut self, s: &str, cx: &mut Cx) {
+        if let Some(flow)=&mut self.picker { flow.picker.text(s,cx); return; }
         let focus = cx.focus;
         if let Some(t) = self.field(focus) {
             let digits: String = s.chars().filter(char::is_ascii_digit).collect();
@@ -788,6 +813,7 @@ impl App for View {
     }
 
     fn command(&mut self, tag: u32, choice: usize, cx: &mut Cx) {
+        if self.picker.is_some() { return; }
         match tag {
             T_CMD => {
                 if let Some(&c) = Cmd::ALL.get(choice) {
@@ -814,7 +840,7 @@ impl App for View {
         self.sync(cx);
     }
     fn copy_data(&mut self, tag: usize, data: &[u8], cx: &mut Cx) -> bool {
-        if tag != crate::single::TAG {
+        if tag != crate::single::TAG || self.picker.is_some() {
             return false;
         }
         crate::single::bring_forward(self.hwnd);
@@ -823,6 +849,7 @@ impl App for View {
         true
     }
     fn wake(&mut self, cx: &mut Cx) {
+        if let Some(flow)=&mut self.picker { flow.picker.poll(cx); }
         if let Some((x, y)) = self.pull {
             self.drag_text(x, y);
             cx.invalidate();
@@ -835,21 +862,23 @@ impl App for View {
     }
 
     fn drag_over(&mut self, _paths: &[String], _x: f32, _y: f32) -> bool {
-        self.ask.is_none()
+        self.ask.is_none() && self.picker.is_none()
     }
     fn drag_effect(&self, _paths: &[String], _ctrl: bool) -> DropFx {
         DropFx::Copy
     }
     fn drop(&mut self, paths: Vec<String>, _x: f32, _y: f32, cx: &mut Cx) {
+        if self.picker.is_some() { return; }
         self.open_all(paths.into_iter().map(PathBuf::from).collect(), cx);
         self.sync(cx);
     }
 
     fn close(&mut self, cx: &mut Cx) -> bool {
+        if self.picker.is_some() { self.finish_picker(PickChoice::Cancel,cx); return false; }
         self.leave || (self.ask.is_none() && self.may_close(cx))
     }
     fn activate(&mut self, on: bool, cx: &mut Cx) {
-        if on {
+        if on && self.picker.is_none() {
             self.check_files(cx);
         }
     }

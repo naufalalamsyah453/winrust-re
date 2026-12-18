@@ -59,6 +59,93 @@ pub fn read(p: &Path) -> Result<(Vec<u8>, Stamp), OpenError> {
     Ok((v, stamp))
 }
 
+/// The explicit state seen by the native Save As picker. A new file must
+/// not clobber a later arrival; an existing file must keep its identity and
+/// write stamp through confirmation and any encoding question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveTarget { New, Existing(TargetStamp) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetStamp { volume: u32, index: u64, size: u64, write: u64, created: u64 }
+
+fn target_stamp(file: &File) -> io::Result<TargetStamp> {
+    let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut i) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(i.nFileIndexHigh)<<32)|u64::from(i.nFileIndexLow);
+    // Do not write through a reparse point, special object or sparse
+    // provider reporting no stable identity. Large targets use the system
+    // fallback rather than a potentially unbounded rollback buffer.
+    let size=(u64::from(i.nFileSizeHigh)<<32)|u64::from(i.nFileSizeLow);
+    if index==0 || i.nNumberOfLinks!=1 || i.dwFileAttributes&(16|0x400|0x1000)!=0 || size>LIMIT {
+        return Err(io::Error::other("Target is not a supported ordinary file (maximum 50 MiB)."));
+    }
+    Ok(TargetStamp { volume:i.dwVolumeSerialNumber,index,size,
+        write:(u64::from(i.ftLastWriteTime.dwHighDateTime)<<32)|u64::from(i.ftLastWriteTime.dwLowDateTime),
+        created:(u64::from(i.ftCreationTime.dwHighDateTime)<<32)|u64::from(i.ftCreationTime.dwLowDateTime) })
+}
+impl SaveTarget {
+    pub fn capture(path:&Path)->io::Result<Self>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES};
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind()==io::ErrorKind::NotFound => Ok(Self::New),
+            Err(e)=>Err(e),
+            Ok(m) if m.is_file() && m.file_attributes()&(0x400|0x1000)==0 => {
+                let file=OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+                Ok(Self::Existing(target_stamp(&file)?))
+            }
+            Ok(_)=>Err(io::Error::other("Select an ordinary file, not a folder or link.")),
+        }
+    }
+    pub fn write(self,path:&Path,data:&[u8])->io::Result<Stamp>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,MoveFileExW};
+        match self {
+            Self::New => {
+                // A flushed temporary sibling is installed with no replacement
+                // or cross-volume fallback. A late arrival survives intact.
+                let parent=path.parent().ok_or_else(||io::Error::other("No parent folder"))?;
+                let leaf=path.file_name().ok_or_else(||io::Error::other("No filename"))?;
+                let target=std::fs::canonicalize(parent)?.join(leaf);
+                let tmp=temporary(&target,data,Fail::Never)?;
+                if unsafe{MoveFileExW(wide_os(&tmp).as_ptr(),wide_os(&target).as_ptr(),0)}==0{
+                    let e=io::Error::last_os_error();let _=std::fs::remove_file(&tmp);return Err(e)
+                }
+                Stamp::of(&target).ok_or_else(||io::Error::from(io::ErrorKind::NotFound))
+            }
+            Self::Existing(expected)=>{
+                // Keep the confirmed object open without write/delete sharing.
+                // This is an in-place write with rollback, not a path-based
+                // replacement that could overwrite a newly substituted file.
+                let mut f=OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+                if target_stamp(&f)?!=expected{
+                    return Err(io::Error::other("Save target changed after selection. Choose Save As again."));
+                }
+                let mut old=Vec::new();
+                (&mut f).take(LIMIT+1).read_to_end(&mut old)?;
+                if old.len() as u64!=expected.size || target_stamp(&f)?!=expected{
+                    return Err(io::Error::other("Save target changed while preparing backup."));
+                }
+                f.rewind()?;
+                // Keep a flushed recovery copy until the guarded write succeeds.
+                // Refuse replacement instead of risking data if the backup cannot
+                // be created; on an error report the retained recovery path.
+                let backup=temporary(path,&old,Fail::Never)?;
+                if let Err(e)=write_existing(&mut f,&old,data,false){
+                    return Err(io::Error::other(format!("Save failed: {e}. Recovery copy: {}",backup.display())))
+                }
+                drop(f); // Windows commits the last-write time when the writing handle closes.
+                let _=std::fs::remove_file(&backup);
+                Stamp::of(path).ok_or_else(||io::Error::from(io::ErrorKind::NotFound))
+            }
+        }
+    }
+}
+
 /// Where a test makes a save fail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Fail {
@@ -185,15 +272,21 @@ fn replace(target: &Path, tmp: &Path, fail: Fail) -> bool {
 fn in_place(target: &Path, data: &[u8], fail: bool) -> io::Result<()> {
     let old = std::fs::read(target)?;
     let mut f = OpenOptions::new().write(true).open(target)?;
-    // the room is taken before a byte is changed: a full disk is found out here
+    write_existing(&mut f,&old,data,fail)
+}
+
+/// Writes to the already-open object; reports an incomplete rollback with
+/// the original write failure instead of falsely claiming it succeeded.
+fn write_existing(f:&mut File,old:&[u8],data:&[u8],fail:bool)->io::Result<()>{
     if data.len() > old.len() {
         f.set_len(data.len() as u64).inspect_err(|_| {
             let _ = f.set_len(old.len() as u64);
         })?;
     }
-    let done = write_all(&mut f, data, fail).and_then(|()| f.set_len(data.len() as u64)).and_then(|()| f.sync_all());
+    let done = write_all(f, data, fail).and_then(|()| f.set_len(data.len() as u64)).and_then(|()| f.sync_all());
     if let Err(e) = done {
-        let _ = f.rewind().and_then(|()| f.write_all(&old)).and_then(|()| f.set_len(old.len() as u64)).and_then(|()| f.sync_all());
+        let rollback=f.rewind().and_then(|()| f.write_all(old)).and_then(|()| f.set_len(old.len() as u64)).and_then(|()| f.sync_all());
+        if let Err(r)=rollback{return Err(io::Error::other(format!("Write failed ({e}); rollback failed ({r}).")))}
         return Err(e);
     }
     Ok(())
@@ -229,6 +322,32 @@ pub mod tests {
         unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide_os(p).as_ptr(), set) };
     }
 
+    #[test]
+    fn native_save_refuses_late_arrival_and_changed_target() {
+        let t=Tmp::new("guarded-save");
+        let path=t.0.join("a.txt");
+        let new=SaveTarget::capture(&path).unwrap();
+        assert_eq!(new,SaveTarget::New);
+        std::fs::write(&path,b"late").unwrap();
+        assert!(new.write(&path,b"new").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"late");
+        let original=SaveTarget::capture(&path).unwrap();
+        std::fs::write(&path,b"changed").unwrap();
+        assert!(original.write(&path,b"new").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"changed");
+        let expected=SaveTarget::capture(&path).unwrap();
+        std::fs::rename(&path,t.0.join("old.txt")).unwrap();
+        std::fs::write(&path,b"changed").unwrap();
+        assert!(expected.write(&path,b"new").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"changed");
+        let target=SaveTarget::capture(&path).unwrap();
+        target.write(&path,b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),b"new");
+        let path=t.0.join("new.txt");
+        SaveTarget::capture(&path).unwrap().write(&path,b"hello").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),b"hello");
+    }
+    
     #[test]
     fn a_save_keeps_the_files_attributes_streams_and_creation_time() {
         let t = Tmp::new("keeps");

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use winrust_ui::frame::Cx;
 use winrust_ui::widgets::overlay::Dialog;
 
-use super::{After, Ask, M_PRINTED, T_RESTORE, View};
+use super::{After, Ask, M_PRINTED, T_RESTORE, View, PickerFlow, PickPurpose, PickChoice, PickMode, Picker, SaveTarget, TEXT};
 use crate::doc::Doc;
 use crate::drafts::Draft;
 use crate::encoding::{Enc, Format, Lost};
@@ -121,21 +121,57 @@ impl View {
     /// Saves tab `i` (`other`: under a name that is asked for), then goes on with `after`.
     pub(super) fn save(&mut self, i: usize, other: bool, after: After, cx: &mut Cx) {
         let d = &self.docs[i];
-        let path = match &d.path {
-            Some(p) if !other => p.clone(),
-            p => {
-                let name = p.clone().unwrap_or_else(|| PathBuf::from(format!("{}.txt", d.name())));
-                match self.env.live.then(|| crate::shell::save(self.hwnd, &name)).flatten() {
-                    Some(p) => p,
-                    None => return self.stop_closing(),
+        if let Some(path)=d.path.as_ref().filter(|_|!other).cloned() {
+            return self.write(i,path,after,false,None,cx);
+        }
+        if !self.env.live { return self.stop_closing(); }
+        let name=d.path.clone().unwrap_or_else(||PathBuf::from(format!("{}.txt",d.name())));
+        let id=d.id;
+        self.begin_picker(PickPurpose::Save{id,after,name},cx);
+    }
+
+    pub(super) fn begin_picker(&mut self,purpose:PickPurpose,cx:&mut Cx) {
+        if self.picker.is_some() || self.ask.is_some() { return; }
+        self.pull=None;
+        let picker=match &purpose {
+            PickPurpose::Open{near} => Picker::new(PickMode::Open,near.as_deref(),None,cx),
+            PickPurpose::Save{name,..} => Picker::new(PickMode::Save,Some(name),Some(name),cx),
+        };
+        self.picker=Some(PickerFlow{picker,purpose});
+        self.arm(cx);cx.invalidate();
+    }
+    pub(super) fn finish_picker(&mut self,choice:PickChoice,cx:&mut Cx) {
+        let Some(flow)=self.picker.take() else { return };
+        cx.focus(TEXT);
+        match (flow.purpose,choice) {
+            (PickPurpose::Open{..},PickChoice::Open(paths))=>self.open_all(paths,cx),
+            (PickPurpose::Open{near},PickChoice::System)=>{
+                let files=crate::shell::open(self.hwnd,near.as_deref());self.open_all(files,cx);
+            }
+            (PickPurpose::Save{id,after,..},PickChoice::Save(path))=>{
+                let Some(i)=self.at(id)else{self.stop_closing();return};
+                match SaveTarget::capture(&path){
+                    Ok(SaveTarget::New)=>self.write(i,path,after,false,Some(SaveTarget::New),cx),
+                    Ok(target @ SaveTarget::Existing(_))=>{
+                        let q=dialog("Replace this file?".into(),format!("{}\nThe current contents will be replaced.",path.display()),&[cancel(),"Replace"],false);
+                        self.put(Ask::PickOverwrite{id,path,after,target},q,cx);
+                    }
+                    Err(e)=>{cx.toast_at(format!("Cannot save here: {e}"),None,TOAST);self.stop_closing();}
                 }
             }
-        };
-        self.write(i, path, after, false, cx);
+            (PickPurpose::Save{id,after,name},PickChoice::System)=>{
+                if let (Some(i),Some(path))=(self.at(id),crate::shell::save(self.hwnd,&name)){
+                    self.write(i,path,after,false,None,cx);
+                }else{self.stop_closing();}
+            }
+            (PickPurpose::Save{..},_)=>self.stop_closing(),
+            _=>{}
+        }
+        self.sync(cx);
     }
 
     /// `over`: the user knows that another program changed the file.
-    fn write(&mut self, i: usize, path: PathBuf, after: After, over: bool, cx: &mut Cx) {
+    fn write(&mut self, i: usize, path: PathBuf, after: After, over: bool, target: Option<SaveTarget>, cx: &mut Cx) {
         let d = &mut self.docs[i];
         let (id, name) = (d.id, d.name());
         let own = d.path.as_ref().is_some_and(|p| same(p, &path));
@@ -147,14 +183,14 @@ impl View {
                 &[cancel(), t!("Сохранить", "Save", ja: "保存", pt: "Salvar", zh: "保存")],
                 false,
             );
-            return self.put(Ask::Over { id, path, after }, q, cx);
+            return self.put(Ask::Over { id, path, after, target }, q, cx);
         }
         let (bytes, lost) = d.bytes();
         if lost.count > 0 && !d.lossy {
             let q = lossy(&lost, d.format.enc);
-            return self.put(Ask::Lossy { id, path, after }, q, cx);
+            return self.put(Ask::Lossy { id, path, after, target }, q, cx);
         }
-        match d.write(&path, &bytes) {
+        match d.write_to(&path, &bytes, target) {
             Ok(()) => {
                 let name = d.name();
                 self.forget_draft(id);
@@ -254,7 +290,7 @@ impl View {
 
     /// The window came to the front: files that others changed or removed are asked about, one at a time.
     pub(super) fn check_files(&mut self, cx: &mut Cx) {
-        if self.ask.is_some() || self.leave {
+        if self.ask.is_some() || self.picker.is_some() || self.leave {
             return;
         }
         let Some(i) = self.docs.iter().position(Doc::changed_outside) else { return };
@@ -300,23 +336,27 @@ impl View {
                 (2, Some(i)) => self.save(i, false, after, cx),
                 _ => self.stop_closing(),
             },
-            Ask::Lossy { id, path, after } => match (choice, self.at(id)) {
+            Ask::Lossy { id, path, after, target } => match (choice, self.at(id)) {
                 (0, Some(i)) => {
                     self.docs[i].lossy = true;
-                    self.write(i, path, after, true, cx);
+                    self.write(i, path, after, true, target, cx);
                 }
                 (2, Some(i)) => {
                     self.docs[i].format = Format::new(Enc::Utf8);
-                    self.write(i, path, after, true, cx);
+                    self.write(i, path, after, true, target, cx);
                     if self.ask.is_none() {
                         cx.toast_at(t!("Сохранено в UTF-8", "Saved as UTF-8", ja: "UTF-8 で保存しました", pt: "Salvo em UTF-8", zh: "已保存为 UTF-8"), None, TOAST);
                     }
                 }
                 _ => self.stop_closing(),
             },
-            Ask::Over { id, path, after } => match (choice, self.at(id)) {
-                (1, Some(i)) => self.write(i, path, after, true, cx),
+            Ask::Over { id, path, after, target } => match (choice, self.at(id)) {
+                (1, Some(i)) => self.write(i, path, after, true, target, cx),
                 _ => self.stop_closing(),
+            },
+            Ask::PickOverwrite { id, path, after, target } => match (choice,self.at(id)) {
+                (1,Some(i))=>self.write(i,path,after,true,Some(target),cx),
+                _=>self.stop_closing(),
             },
             Ask::Failed { id, after } => match (choice, self.at(id)) {
                 (1, Some(i)) => self.save(i, true, after, cx),
