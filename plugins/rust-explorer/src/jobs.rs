@@ -1131,7 +1131,7 @@ fn replace_files(plan:&ReplacePlan,p:&Progress)->Result<PathBuf,String>{
 }
 
 /// The first native cross-volume conflict replacement is intentionally
-/// bounded to files from one verified source directory on a fixed volume.
+/// bounded to one verified source directory of files or one folder tree on a fixed volume.
 /// Reuse the Copy plan for staging/install/rollback; never ask the same-
 /// volume rename path to move a staged copy back across volumes.
 struct CrossVolumePlan{
@@ -1149,6 +1149,25 @@ impl CrossVolumePlan{
             let dir=queue_dir(entry.source.parent()?)?;
             if dir!=source_id||entry.source_stamp.volume!=source_id.volume{return None}
             entry.source_parent=Some(dir);
+        }
+        let plan=Self{copy,source_parent,source_id};
+        if !plan.unchanged(){return None}
+        Some(plan)
+    }
+    fn for_folder(source:&Path,to:&Path,p:&Progress)->Option<Self>{
+        // Reuse the copy-only merge scan and choices, because destination
+        // installation copies across volumes. Original source files are
+        // retained by same-volume rename into a sibling recovery directory.
+        let copy=ReplacePlan::for_merge_operation(source,to,false,p)?;
+        let source_parent=source.parent()?.to_owned();
+        let source_id=queue_dir(&source_parent)?;
+        if source_id.volume==copy.parent.volume{return None}
+        let folder=copy.folder.as_ref()?;
+        if folder.source_dirs.is_empty()
+            ||folder.source_dirs.iter().any(|d|d.identity.volume!=source_id.volume)
+            ||copy.entries.iter().any(|e|e.source_stamp.volume!=source_id.volume
+                ||e.source_parent.as_ref().is_none_or(|d|d.volume!=source_id.volume)){
+            return None
         }
         let plan=Self{copy,source_parent,source_id};
         if !plan.unchanged(){return None}
@@ -1236,6 +1255,13 @@ fn write_cross_recovery_map(plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&C
         writeln!(map,"The source recovery files are ORIGINAL file objects. Source volume space is not freed. The destination copies were checked for primary stream bytes; other streams and metadata are not independently verified.")?;
         writeln!(map,"Do not delete recovery files before checking actual data. Restore only into a free name.")?;
         writeln!(map,"Destination recovery: {}\nSource recovery: {}\n",batch.recovery.display(),recovery.folder.display())?;
+        if let Some(folder)=&plan.copy.folder{
+            writeln!(map,"Folder merge: only after original files are retained and verified, remove verified empty source directories. Restore missing original directories manually before restoring files.")?;
+            writeln!(map,"Skipped files retained in place: {}",folder.skipped)?;
+            for dir in &folder.source_dirs{writeln!(map,"Original source directory: {}",dir.path.display())?;}
+            for path in &folder.create_dirs{writeln!(map,"Planned new destination directory: {}",path.display())?;}
+            writeln!(map)?;
+        }
         for (i,entry) in plan.copy.entries.iter().enumerate(){
             writeln!(map,"Original source: {}\nRetained original: {}\nDestination: {}\nPrevious destination: {}\nStaged copy: {}\n",
                 entry.source.display(),recovery.slots[i].display(),entry.target.display(),
@@ -1257,13 +1283,16 @@ fn write_cross_recovery_map(plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&C
     Ok(())
 }
 fn cross_destinations_installed(plan:&CrossVolumePlan,batch:&StagedBatch)->bool{
-    batch.directories_unchanged(&plan.copy)&&plan.copy.entries.iter().zip(&batch.entries).all(|(entry,staged)|
+    batch.entries.len()==plan.copy.entries.len()
+        &&plan.copy.folder.as_ref().is_none_or(|f|f.create_dirs.len()==batch.created_dirs.len())
+        &&batch.directories_unchanged(&plan.copy)&&plan.copy.entries.iter().zip(&batch.entries).all(|(entry,staged)|
         staged.installed&&replace_stamp(&entry.target).as_ref()==Some(&staged.stamp)
             &&entry.target_stamp.as_ref().is_none_or(|old|staged.saved_old&&replace_stamp(&staged.previous).as_ref()==Some(old)))
 }
 fn quarantine_cross_source(plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&mut CrossSourceRecovery,i:usize)->Result<(),String>{
     let entry=&plan.copy.entries[i];
     if !cross_destinations_installed(plan,batch)||!recovery.unchanged(plan)
+        ||plan.copy.folder.as_ref().is_some_and(|folder|!folder.source_dirs_unchanged())
         ||!entry.source_unchanged()||!destination_free(&recovery.slots[i]){
         return Err(format!("Source or destination changed before retaining original: {}",entry.source.display()))
     }
@@ -1297,12 +1326,42 @@ fn cross_move_failure(plan:&CrossVolumePlan,batch:&mut StagedBatch,recovery:&mut
     // Do not remove any installed copy while an original is unverified or
     // cannot be returned to its exact source name. Both volumes retain data.
     let result=if unresolved==0&&plan.copy.entries.iter().all(ReplaceEntry::source_unchanged){
-        let dest_unresolved=rollback_staged(&plan.copy,batch);
+        let dest_unresolved=rollback_staged(&plan.copy,batch)+rollback_created(&plan.copy,batch);
         if dest_unresolved==0{"Completed changes rolled back.".into()}else{format!("{dest_unresolved} destination item(s) require review.")}
     }else{
         format!("Source restoration uncertain ({unresolved} unresolved rename(s)); installed destination copies kept for review.")
     };
     format!("{reason}. {result} Destination recovery: {}. Source recovery: {}",batch.recovery.display(),recovery.folder.display())
+}
+// After files are installed and their original objects retained, directory
+// cleanup is a separate nonrecursive step. Once a source directory has
+// been removed, never attempt rollback into that missing tree.
+fn finish_cross_folder(plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&CrossSourceRecovery)->Result<(),String>{
+    let folder=plan.copy.folder.as_ref().ok_or("Missing cross-volume folder plan")?;
+    let locations=||format!("Destination recovery: {}. Source recovery: {}",batch.recovery.display(),recovery.folder.display());
+    // Source file parent directories will disappear during cleanup. Verify
+    // the retained originals by their recovery slots, not via missing paths.
+    let retained_ok=||cross_destinations_installed(plan,batch)&&recovery.unchanged(plan)
+        &&plan.copy.entries.iter().enumerate().all(|(i,entry)|
+            recovery.moved[i]&&replace_stamp(&recovery.slots[i]).as_ref()==Some(&entry.source_stamp));
+    if !retained_ok()||!folder.source_remainder_matches(&plan.copy.entries){
+        return Err(format!("Copies installed and originals retained, but folder contents changed. No original directories removed. {}",locations()))
+    }
+    let root=&folder.source_dirs.first().ok_or("Missing source root")?.path;
+    let mut failed=0;
+    for dir in folder.source_dirs.iter().rev(){
+        if !retained_ok(){return Err(format!("Destination or original recovery changed during source folder cleanup. {}",locations()))}
+        if queue_dir(&dir.path).as_ref()!=Some(&dir.identity){failed+=1;continue}
+        match merge_names(&dir.path){
+            Some(names) if !names.is_empty()=>{},
+            Some(_) if remove_verified_empty_dir(&dir.path,&dir.identity)=>{},
+            _=>failed+=1,
+        }
+    }
+    if failed!=0||folder.skipped!=0||!destination_free(root)||!retained_ok(){
+        return Err(format!("Moved {} file(s); {} skipped by choice. Source folder remains or requires review. Original data retained; source space not freed. {}",plan.copy.entries.len(),folder.skipped,locations()))
+    }
+    Ok(())
 }
 fn replace_cross_volume(plan:&CrossVolumePlan,p:&Progress)->Result<(PathBuf,PathBuf),String>{
     let mut batch=stage_replacement(&plan.copy,p)?;
@@ -1323,6 +1382,9 @@ fn replace_cross_volume(plan:&CrossVolumePlan,p:&Progress)->Result<(PathBuf,Path
     if !plan.unchanged()||!batch.directories_unchanged(&plan.copy)||!recovery.unchanged(plan)||!p.begin_finalize(){
         return Err(format!("Operation cancelled or items changed before finalization. Originals untouched by WinRust. Recovery: {} and {}",batch.recovery.display(),recovery.folder.display()))
     }
+    if let Err(e)=create_merge_dirs(&plan.copy,&mut batch){
+        return Err(cross_move_failure(plan,&mut batch,&mut recovery,&e))
+    }
     for i in 0..plan.copy.entries.len(){
         *p.current.lock().unwrap()=format!("Installing {}",plan.copy.entries[i].target.display());
         if let Err(e)=install_staged(&plan.copy,&mut batch,i){
@@ -1341,6 +1403,15 @@ fn replace_cross_volume(plan:&CrossVolumePlan,p:&Progress)->Result<(PathBuf,Path
         !entry.source_parent_unchanged()||!destination_free(&entry.source)||replace_stamp(&recovery.slots[i]).as_ref()!=Some(&entry.source_stamp)){
         p.files.store(0,Relaxed);
         return Err(cross_move_failure(plan,&mut batch,&mut recovery,"Source or destination changed after cross-volume move"))
+    }
+    if let Some(folder)=&plan.copy.folder{
+        // No source-directory deletion has happened yet, so this exact
+        // remainder check can still trigger a normal reverse rollback.
+        if !folder.source_remainder_matches(&plan.copy.entries){
+            p.files.store(0,Relaxed);
+            return Err(cross_move_failure(plan,&mut batch,&mut recovery,"Source folder remainder changed before cleanup"))
+        }
+        finish_cross_folder(plan,&batch,&recovery)?;
     }
     Ok((batch.recovery,recovery.folder))
 }
@@ -1372,10 +1443,11 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
             let replacement=ReplacePlan::new(&from,&to,moving).filter(|plan|plan.conflicts()==conflict_count);
             let cross=if moving&&replacement.is_none(){CrossVolumePlan::new(&from,&to).filter(|p|p.copy.conflicts()==conflict_count)}else{None};
             let merge=if from.len()==1{ReplacePlan::for_merge_operation(&from[0],&to,moving,p)}else{None};
+            let cross_merge=if moving&&from.len()==1&&merge.is_none(){CrossVolumePlan::for_folder(&from[0],&to,p)}else{None};
             let action=if let Some(mut plan)=merge{
                 use crate::transfer_popup::MergeChoice;
                 let folder=plan.folder.as_ref().unwrap();
-                match crate::transfer_popup::ask_merge(p.clone(),folder.target.clone(),plan.entries.len(),folder.create_dirs.len(),plan.merge_conflicts(),plan.moving){
+                match crate::transfer_popup::ask_merge(p.clone(),folder.target.clone(),plan.entries.len(),folder.create_dirs.len(),plan.merge_conflicts(),plan.moving,false){
                     MergeChoice::Merge(choices)=>{
                         if p.cancelled()||!plan.select_merge(&choices){
                             return Err("Folder merge cancelled or reviewed files changed. No items changed.".into())
@@ -1387,6 +1459,23 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
                         p.pausable.store(!plan.moving,Relaxed);
                         let backup=replace_files(&plan,p)?;
                         crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("{} folder merge completed. Recovery: {}",if plan.moving{"Move"}else{"Copy"},backup.parent().unwrap_or(&backup).display()));
+                        return Ok(())
+                    }
+                    MergeChoice::KeepBoth=>ConflictChoice::KeepBoth,
+                    MergeChoice::SystemReview=>ConflictChoice::SystemReview,
+                    MergeChoice::Cancel=>ConflictChoice::Cancel,
+                }
+            }else if let Some(mut plan)=cross_merge{
+                use crate::transfer_popup::MergeChoice;
+                let folder=plan.copy.folder.as_ref().unwrap();
+                match crate::transfer_popup::ask_merge(p.clone(),folder.target.clone(),plan.copy.entries.len(),folder.create_dirs.len(),plan.copy.merge_conflicts(),true,true){
+                    MergeChoice::Merge(choices)=>{
+                        if p.cancelled()||!plan.copy.select_merge(&choices){
+                            return Err("Folder merge cancelled or reviewed files changed. No items changed.".into())
+                        }
+                        p.pausable.store(true,Relaxed);
+                        let (dest,src)=replace_cross_volume(&plan,p)?;
+                        crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("Folder move completed. Originals retained (space not freed): {}. Previous destination: {}",src.display(),dest.display()));
                         return Ok(())
                     }
                     MergeChoice::KeepBoth=>ConflictChoice::KeepBoth,
@@ -1931,6 +2020,184 @@ mod tests {
         let source_id=queue_dir(&source_parent).unwrap();
         for e in &mut copy.entries{e.source_parent=Some(queue_dir(e.source.parent().unwrap()).unwrap());}
         CrossVolumePlan{copy,source_parent,source_id}
+    }
+
+    // Exercise the folder protocol using one real test volume, while the
+    // production constructor refuses a move unless volume serials differ.
+    fn cross_folder_protocol_fixture(source:&Path,to:&Path,p:&Progress)->CrossVolumePlan{
+        let copy=ReplacePlan::for_merge_operation(source,to,false,p).unwrap();
+        let source_parent=source.parent().unwrap().to_owned();
+        let source_id=queue_dir(&source_parent).unwrap();
+        CrossVolumePlan{copy,source_parent,source_id}
+    }
+
+    #[test]
+    fn cross_folder_merge_preserves_nested_originals_and_old_destinations(){
+        let d=tmp("cross-folder-full");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for root in [&src,&dst]{for name in ["a","b"]{fs::create_dir_all(root.join(name)).unwrap();}}
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::write(src.join("a/x"),b"new a").unwrap();fs::write(dst.join("a/x"),b"old a").unwrap();
+        fs::write(src.join("b/x"),b"new b").unwrap();fs::write(dst.join("b/x"),b"old b").unwrap();
+        fs::write(src.join("unique"),b"unique").unwrap();fs::write(dst.join("unrelated"),b"keep").unwrap();
+        let p=Progress::new("Move".into());
+        assert!(CrossVolumePlan::for_folder(&src,&out,&p).is_none());
+        let mut plan=cross_folder_protocol_fixture(&src,&out,&p);
+        assert!(plan.copy.select_merge(&[true,true]));
+        let (dest_recovery,source_recovery)=replace_cross_volume(&plan,&p).unwrap();
+        assert!(destination_free(&src));assert!(dst.join("empty").is_dir());
+        assert_eq!(fs::read(dst.join("unrelated")).unwrap(),b"keep");
+        for (i,entry) in plan.copy.entries.iter().enumerate(){
+            let slot=format!("{:04}.file",i+1);
+            let original=source_recovery.join(&slot);
+            assert_eq!(replace_stamp(&original).as_ref(),Some(&entry.source_stamp));
+            assert_eq!(fs::read(&original).unwrap(),fs::read(&entry.target).unwrap());
+            if entry.target_stamp.is_some(){
+                assert_eq!(replace_stamp(&dest_recovery.join("previous").join(&slot)).as_ref(),entry.target_stamp.as_ref());
+            }
+        }
+        assert_eq!(fs::read(dst.join("a/x")).unwrap(),b"new a");
+        assert_eq!(fs::read(dst.join("b/x")).unwrap(),b"new b");
+        assert_eq!(p.files.load(Relaxed),3);
+        let map=fs::read(dest_recovery.join("Cross-volume move plan.txt")).unwrap();
+        assert_eq!(map,fs::read(source_recovery.join("Cross-volume move plan.txt")).unwrap());
+        assert!(String::from_utf8(map).unwrap().contains("Original source directory:"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_keeps_skipped_file_in_source_and_reports_partial(){
+        let d=tmp("cross-folder-skip");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for root in [&src,&dst]{for name in ["a","b"]{fs::create_dir_all(root.join(name)).unwrap();}}
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::write(src.join("a/x"),b"new a").unwrap();fs::write(dst.join("a/x"),b"old a").unwrap();
+        fs::write(src.join("b/x"),b"new b").unwrap();fs::write(dst.join("b/x"),b"old b").unwrap();
+        let p=Progress::new("Move".into());
+        let mut plan=cross_folder_protocol_fixture(&src,&out,&p);
+        let choices:Vec<_>=plan.copy.merge_conflicts().iter().map(|c|Path::new(&c.relative)==Path::new("a/x")).collect();
+        assert_eq!(choices.iter().filter(|&&v|v).count(),1);
+        assert!(plan.copy.select_merge(&choices));
+        let err=replace_cross_volume(&plan,&p).unwrap_err();
+        assert!(err.contains("1 skipped by choice"),"{err}");
+        assert_eq!(fs::read(src.join("b/x")).unwrap(),b"new b");
+        assert_eq!(fs::read(dst.join("b/x")).unwrap(),b"old b");
+        assert_eq!(fs::read(dst.join("a/x")).unwrap(),b"new a");
+        assert!(destination_free(&src.join("a")));assert!(destination_free(&src.join("empty")));
+        assert!(dst.join("empty").is_dir()&&src.is_dir());
+        let source_backup=src.parent().unwrap().join("WinRust cross-volume source backup");
+        assert_eq!(fs::read(source_backup.join("0001.file")).unwrap(),b"new a");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_moves_empty_trees_without_changing_existing_directory(){
+        let d=tmp("cross-folder-empty");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("existing")).unwrap();fs::create_dir_all(src.join("new/nested")).unwrap();
+        fs::create_dir_all(dst.join("existing")).unwrap();
+        let id=queue_dir(&dst.join("existing")).unwrap();
+        let p=Progress::new("Move".into());
+        let mut plan=cross_folder_protocol_fixture(&src,&out,&p);
+        assert!(plan.copy.entries.is_empty());assert!(plan.copy.select_merge(&[]));
+        replace_cross_volume(&plan,&p).unwrap();
+        assert!(destination_free(&src));assert!(dst.join("new/nested").is_dir());
+        assert_eq!(queue_dir(&dst.join("existing")).as_ref(),Some(&id));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_rollback_only_removes_empty_new_destination_directories(){
+        let d=tmp("cross-folder-rollback");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(src.join("new")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        fs::write(src.join("new/y"),b"incoming").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=cross_folder_protocol_fixture(&src,&out,&p);
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        write_cross_recovery_map(&plan,&batch,&recovery).unwrap();
+        create_merge_dirs(&plan.copy,&mut batch).unwrap();
+        let x=plan.copy.entries.iter().position(|e|e.target==dst.join("x")).unwrap();
+        let y=plan.copy.entries.iter().position(|e|e.target==dst.join("new/y")).unwrap();
+        install_staged(&plan.copy,&mut batch,x).unwrap();
+        fs::write(dst.join("new/y"),b"late").unwrap();
+        let err=install_staged(&plan.copy,&mut batch,y).unwrap_err();
+        let message=cross_move_failure(&plan,&mut batch,&mut recovery,&err);
+        assert!(message.contains("1 destination item(s) require review"),"{message}");
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert_eq!(fs::read(src.join("x")).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("new/y")).unwrap(),b"late");
+        assert_eq!(fs::read(src.join("new/y")).unwrap(),b"incoming");
+        assert!(destination_free(&dst.join("empty"))&&src.join("empty").is_dir());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_late_source_stops_empty_directory_cleanup(){
+        let d=tmp("cross-folder-late");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=cross_folder_protocol_fixture(&src,&out,&p);
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        create_merge_dirs(&plan.copy,&mut batch).unwrap();
+        install_staged(&plan.copy,&mut batch,0).unwrap();
+        quarantine_cross_source(&plan,&batch,&mut recovery,0).unwrap();
+        fs::write(src.join("arrival"),b"late").unwrap();
+        assert!(finish_cross_folder(&plan,&batch,&recovery).is_err());
+        assert!(src.join("empty").is_dir());
+        assert_eq!(fs::read(src.join("arrival")).unwrap(),b"late");
+        assert_eq!(fs::read(&recovery.slots[0]).unwrap(),b"new");
+        let message=cross_move_failure(&plan,&mut batch,&mut recovery,"late arrival");
+        assert!(message.contains("Completed changes rolled back"));
+        assert_eq!(fs::read(src.join("x")).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert_eq!(fs::read(src.join("arrival")).unwrap(),b"late");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_recreated_nested_source_retains_installed_copies(){
+        let d=tmp("cross-folder-source-recreated");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("sub")).unwrap();fs::create_dir_all(dst.join("sub")).unwrap();
+        fs::write(src.join("sub/x"),b"new").unwrap();fs::write(dst.join("sub/x"),b"old").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=cross_folder_protocol_fixture(&src,&out,&p);
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        create_merge_dirs(&plan.copy,&mut batch).unwrap();
+        install_staged(&plan.copy,&mut batch,0).unwrap();
+        quarantine_cross_source(&plan,&batch,&mut recovery,0).unwrap();
+        fs::write(src.join("sub/x"),b"arrival").unwrap();
+        let message=cross_move_failure(&plan,&mut batch,&mut recovery,"source recreated");
+        assert!(message.contains("installed destination copies kept"),"{message}");
+        assert_eq!(fs::read(src.join("sub/x")).unwrap(),b"arrival");
+        assert_eq!(fs::read(dst.join("sub/x")).unwrap(),b"new");
+        assert_eq!(fs::read(&recovery.slots[0]).unwrap(),b"new");
+        assert_eq!(fs::read(&batch.entries[0].previous).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_cancel_before_copy_leaves_both_trees_untouched(){
+        let d=tmp("cross-folder-cancel");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=cross_folder_protocol_fixture(&src,&out,&p);
+        p.cancel.store(true,Relaxed);
+        assert!(replace_cross_volume(&plan,&p).is_err());
+        assert_eq!(fs::read(src.join("x")).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert!(src.join("empty").is_dir()&&destination_free(&dst.join("empty")));
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

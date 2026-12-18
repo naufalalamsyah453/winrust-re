@@ -44,8 +44,8 @@ replace the signed latest release until all required acceptance gates pass.
   move and preserve the clipboard cut transaction. Directory cleanup is a
   separate phase, not rolled back after directories have been removed;
   the recovery map records original source directories. Multiple-root merges,
-  oversized trees, type collisions, links and cross-volume folder merges still
-  require explicit Windows review. The first native cross-volume file
+  oversized trees, type collisions and links still require explicit Windows
+  review. The native cross-volume file
   replacement option specifically retains originals on the source volume:
   up to 64 ordinary files from one verified source directory, with at least
   one name conflict, on different fixed volumes. Stage all destination copies,
@@ -58,9 +58,21 @@ replace the signed latest release until all required acceptance gates pass.
   original identities cannot be confirmed, keep installed copies alongside
   recovery files instead of risking data loss. Other metadata and alternate
   streams are not independently verified, backups are not automatically
-  purged, and the recovery maps are not atomic crash journals. Real distinct
-  volume testing is pending; automated protocol tests use isolated folders on
-  the Windows runner's single volume. Protected/virtual and unsupported
+  purged, and the recovery maps are not atomic crash journals. The same
+  retained-original protocol now applies to a bounded single-folder
+  cross-volume Cut/Move merge (64 files, 64 directories, depth 16): nested
+  conflict choices, new/empty directories, numbered recovery slots for
+  duplicate leaf names, primary-stream comparison and two recovery maps.
+  Verify the expected source remainder and all installed copies/backups,
+  then remove only verified empty original directories. Skipped files
+  stay in place and keep the cut transaction pending; a failed destination
+  install or original retention attempts reverse rollback before cleanup.
+  If a source restoration is uncertain, preserve installed copies and
+  recovery files. The cleanup phase is nonrecursive and not rolled back
+  after removing directories. Both dialogs make it explicit that source
+  space is not freed; normal Windows review remains available. Real distinct
+  volume testing is pending; automated file and folder protocol tests use
+  isolated folders on the Windows runner's single volume. Protected/virtual and unsupported
   operations continue to use Windows confirmations.
   Test duplicate roots, a late arrival, same folder, cancel, and mixed-volume
   moves on Windows.
@@ -160,8 +172,9 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Transfer progress | Copy a large test file, pause/resume, hide the popup, click the explorer status progress to reopen. Repeat for cut, recycle and permanent delete (scratch only). The same operation stays visible; no duplicate popup or fake throughput. |
 | Replacement conflict | Copy and same-volume Cut a single file and mixed batch (conflicting and new names); choose Replace (keep backups), compare new destinations and preserved previous destinations byte-for-byte, verify source identity for Cut and item-only progress. Also test cancel during preparation, Keep both, Skip, duplicate names, same-file source, locked source, late destination, recreated source and replaced source directory. Verify reverse-order recovery without overwriting new arrivals and inspect the recovery plan. Cross-volume Cut offers a retained-original replacement option for the bounded one-directory file selection; unsupported folder merges continue with explicit system review. |
 | Nested folder merge | Copy one existing folder with duplicate leaf names in different subfolders, new and empty folders, unrelated destination files and mixed per-file choices. Verify default Keep existing, Replace all, Keep all, paging, Cancel, and separate backup slots with a recovery map. Reject late source changes, file/directory collisions and late destination directories. Force a failed finalization and verify original files and unrelated arrivals survive; retain nonempty new directories. |
-| Same-volume nested folder Cut/Move | Repeat nested merge with Cut, verify original file identities and streams survive rename, previous destinations are backed up, and unique/new/empty folders move. A full move removes only verified empty source directories; a skipped conflict remains in source and the cut clipboard is retained. Test all-empty matching trees, cancellation, late source/destination arrivals, busy directory, replaced source directory, reverse rollback and recovery map. Verify partial/uncertain status rather than false success when cleanup is blocked; cross-volume folder Cut stays in Windows review. |
-| Cross-volume file Cut/Move replacement | Use two actual fixed volumes and scratch files from one directory, with conflicting and nonconflicting names. Verify dialog explains source disk space is not freed; choose Move (keep both backups), compare primary stream bytes and retained source object identities, inspect both recovery maps and previous destination files. Test an equal-length corrupted staging file, cancelled verification, out-of-space, locked files, late source name or recovery slot, changed destination, source and destination rollback and clipboard retention on partial results. Verify normal Windows review remains available and multiple source directories or cross-volume folder merges do not offer native replacement. |
+| Same-volume nested folder Cut/Move | Repeat nested merge with Cut, verify original file identities and streams survive rename, previous destinations are backed up, and unique/new/empty folders move. A full move removes only verified empty source directories; a skipped conflict remains in source and the cut clipboard is retained. Test all-empty matching trees, cancellation, late source/destination arrivals, busy directory, replaced source directory, reverse rollback and recovery map. Verify partial/uncertain status rather than false success when cleanup is blocked. |
+| Cross-volume file Cut/Move replacement | Use two actual fixed volumes and scratch files from one directory, with conflicting and nonconflicting names. Verify dialog explains source disk space is not freed; choose Move (keep both backups), compare primary stream bytes and retained source object identities, inspect both recovery maps and previous destination files. Test an equal-length corrupted staging file, cancelled verification, out-of-space, locked files, late source name or recovery slot, changed destination, source and destination rollback and clipboard retention on partial results. Verify normal Windows review remains available and multiple source directories do not offer the bounded file replacement. |
+| Cross-volume nested folder Cut/Move merge | Use two actual fixed volumes; one matching folder with repeated leaf names across subfolders, mixed Replace/Skip choices, new and empty directories. Verify both recovery maps and original file identities, byte comparison, prior destinations and empty-directory cleanup. Full completion removes the old empty tree but source volume retains original files in recovery; a skip leaves its original source and retains clipboard. Test all-empty trees, cancelled verification, late destination, recreated nested source, late source directory contents, rollback and cleanup veto. Unsupported roots, type collisions, reparse points and over-limit trees use explicit Windows review. |
 | Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count and clear-queue. Modify a waiting source or replace its destination directory: it must be skipped. Confirm cut/delete are not silently queued. |
 | Properties | Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. |
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
