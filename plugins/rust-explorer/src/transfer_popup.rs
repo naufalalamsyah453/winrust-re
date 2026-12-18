@@ -4,15 +4,28 @@ use crate::jobs::Progress;
 use winrust_ui::{core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},look},window::{Options,run}};
 pub(crate) const TICK:u32=0x8000+76;
 const HIDE:Id=10;const CANCEL:Id=11;const PAUSE:Id=12;
-pub fn show(p:Arc<Progress>){
-    if p.done.load(Relaxed)||p.popup_open.swap(true,Relaxed){return}
+/// Explicit clicks reveal the existing window. The delayed automatic request
+/// never reopens a popup the user has already hidden.
+pub fn show(p:Arc<Progress>){show_impl(p,true)}
+pub fn show_automatically(p:Arc<Progress>){show_impl(p,false)}
+fn show_impl(p:Arc<Progress>,explicit:bool){
+    if p.done.load(Relaxed){return}
+    if p.popup_open.swap(true,std::sync::atomic::Ordering::AcqRel){
+        if explicit {
+            let hwnd=p.popup_hwnd.load(std::sync::atomic::Ordering::Acquire);
+            if hwnd!=0 {winrust_ui::window::reveal_popup(hwnd);}
+            // A zero HWND here means the initial window is still being created.
+        }
+        return
+    }
     let p2=p.clone();
     if std::thread::Builder::new().name("transfer-popup".into()).spawn(move||{
         if !p2.done.load(Relaxed){
             let _=run(Box::new(Transfer::new(p2.clone())),Options{class:"WinRustTransferPopup",size:(510.0,350.0),icon:0,place_file:None});
         }
-        p2.popup_hwnd.store(0,Relaxed);p2.popup_open.store(false,Relaxed);
-    }).is_err(){p.popup_open.store(false,Relaxed);}
+        p2.popup_hwnd.store(0,std::sync::atomic::Ordering::Release);
+        p2.popup_open.store(false,std::sync::atomic::Ordering::Release);
+    }).is_err(){p.popup_open.store(false,std::sync::atomic::Ordering::Release);}
 }
 struct Transfer{p:Arc<Progress>,last:Instant,bytes:u64,speed:f64,history:VecDeque<f64>}
 impl Transfer{
@@ -27,9 +40,10 @@ impl Transfer{
 impl App for Transfer{
     fn title(&self)->String{self.p.what.clone()}
     fn popup(&self)->bool{true}
+    fn keep_popup_on_close(&self)->bool{!self.p.done.load(Relaxed)}
     fn caption_height(&self)->f32{0.0}
     fn min_size(&self)->(f32,f32){(450.0,350.0)}
-    fn start(&mut self,h:isize){self.p.popup_hwnd.store(h,Relaxed);winrust_ui::window::post(h,TICK,0,0);}
+    fn start(&mut self,h:isize){self.p.popup_hwnd.store(h,std::sync::atomic::Ordering::Release);winrust_ui::window::post(h,TICK,0,0);}
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;let p=&self.p;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         let total=p.total_bytes.load(Relaxed);let b=p.bytes.load(Relaxed);let files=p.files.load(Relaxed);let tf=p.total_files.load(Relaxed);
@@ -62,7 +76,16 @@ impl App for Transfer{
         match id{HIDE=>cx.close_window(),CANCEL if !self.p.finalizing.load(Relaxed)=>{self.p.request_cancel();},PAUSE if !self.p.finalizing.load(Relaxed)&&self.p.pausable.load(Relaxed)=>{self.p.toggle_pause();},_=>{}}cx.invalidate();
     }
     fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
-    fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){if msg==TICK{if self.p.done.load(Relaxed){cx.close_window()}else{self.sample();cx.invalidate();}}}
+    fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){
+        if msg==TICK{
+            if self.p.done.load(Relaxed){cx.close_window()}
+            else {
+                self.sample(); // preserve speed history even while hidden
+                let hwnd=self.p.popup_hwnd.load(Relaxed);
+                if hwnd!=0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _)!=0 } {cx.invalidate();}
+            }
+        }
+    }
 }
 
 const CONFIRM:Id=21;

@@ -917,6 +917,12 @@ fn a_job_shows_in_the_status_line_and_escape_cancels_it() {
     *t.fake.job.lock().unwrap() = Some(JobView { label: "x".into(), frac: Some(0.5) });
     t.message(MSG_TICK);
     assert_eq!(t.fm.job.as_ref().and_then(|j| j.frac), Some(0.5));
+    t.click(ID_JOB_SHOW, Button::Left);
+    assert_eq!(t.calls(), ["JobShow"], "the progress indicator reopens the running operation");
+    t.click(ID_JOB_SHOW, Button::Left);
+    assert_eq!(t.calls(), ["JobShow"], "repeated clicks request the same popup, never start another job");
+    t.click(ID_JOB_SHOW, Button::Right);
+    assert!(t.calls().is_empty(), "only an intentional left click opens it");
     t.press(VK_ESCAPE);
     assert_eq!(t.calls(), ["JobCancel"], "Esc stops the job before it clears anything");
     t.click(ID_JOB_CANCEL, Button::Left);
@@ -925,6 +931,8 @@ fn a_job_shows_in_the_status_line_and_escape_cancels_it() {
     *t.fake.job.lock().unwrap() = None;
     t.message(MSG_RELOAD);
     assert!(t.fm.job.is_none());
+    t.click(ID_JOB_SHOW, Button::Left);
+    assert!(t.calls().is_empty(), "a completed job cannot be reopened");
 }
 
 #[test]

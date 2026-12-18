@@ -440,6 +440,38 @@ impl App for RestoreMarker {
     }
 }
 
+/// A transfer-like popup is hidden, not destroyed, while its operation lives.
+struct RetainedMarker(std::rc::Rc<std::cell::Cell<bool>>);
+impl App for RetainedMarker {
+    fn title(&self) -> String { "Retained progress test".into() }
+    fn popup(&self) -> bool { true }
+    fn keep_popup_on_close(&self) -> bool { !self.0.get() }
+    fn draw(&mut self, c: &mut crate::gfx::Canvas<'_>, f: &mut crate::frame::Frame<'_>) {
+        c.fill(crate::gfx::Rect::new(0.0, 0.0, f.size.0, f.size.1), 0.0, crate::gfx::Rgba::css(32, 180, 100, 1.0));
+    }
+}
+
+fn check_retained_popup(rep: &mut Report, composed: bool, at: (i32, i32)) {
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let options = Options { class: "winrust_retained_progress_test", size: (640.0, 440.0), icon: 0, place_file: None };
+    let Some(hwnd) = create(Box::new(RetainedMarker(done.clone())), &options, composed, Some(at)) else {
+        rep.check(false, "create retained popup"); return;
+    };
+    unsafe { crate::window::show_initial(hwnd, SW_SHOWNOACTIVATE); }
+    for _ in 0..2 {
+        unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0); }
+        rep.check(unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) == 0 }, "hide retains the same progress popup");
+        crate::window::reveal_popup(hwnd as isize);
+        pump(120);
+        rep.check(unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 }
+            && with(hwnd, |h| h.presentation_ready()) == Some(true), "reveal restores the same popup and current frame");
+    }
+    unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0); }
+    done.set(true);
+    unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0); }
+    rep.check(unsafe { IsWindow(hwnd) == 0 }, "completed job releases even a hidden popup");
+}
+
 /// Test real Win32 show/minimize/restore/hide cycles in both backends. The visual
 /// variant must be run on an unlocked interactive desktop: it samples the actual
 /// screen after each transition, rather than treating a valid surface as proof.
@@ -548,6 +580,8 @@ fn restore_ab(visual: bool, demo: Option<fn(&str) -> Box<dyn App>>) -> i32 {
             check(&mut rep, "show after hide", n);
         }
         unsafe { DestroyWindow(hwnd); }
+        pump(50);
+        check_retained_popup(&mut rep, composed, at);
         pump(50);
     }
     unsafe { DestroyWindow(bar); }

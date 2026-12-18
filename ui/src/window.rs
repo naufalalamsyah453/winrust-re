@@ -97,6 +97,10 @@ pub const WM_PRESENT_REFRESH: u32 = WM_APP + 121;
 /// acknowledges only after submitting and synchronizing its new frame.
 pub const WM_TASKBAR_RESTORE: u32 = WM_APP + 122;
 pub const WM_TASKBAR_RESTORED: u32 = WM_APP + 123;
+// Only the owner thread may reveal a retained popup. Epoch-tag outside
+// dismissals so a click on its opener cannot close the just-revealed popup.
+const WM_POPUP_REVEAL: u32 = WM_APP + 124;
+const WM_POPUP_DISMISS: u32 = WM_APP + 125;
 const RESTORE_CAP: &str = "WinRust.RestoreProtocol.1";
 const RESTORE_TOKEN: &str = "WinRust.RestoreToken";
 const RESTORE_TARGET: &str = "WinRust.RestoreTarget";
@@ -209,6 +213,7 @@ pub(crate) struct Host {
     /// committed frame, the separate shadow must remain hidden too.
     presentation_blocked: bool,
     popup_buttons: u8,
+    popup_epoch: usize,
     // A minimized DComp host may retain a stale compositor target. Rebuild once
     // after the next restore, not on every focus change or repaint.
     restore_rebuild: bool,
@@ -277,6 +282,11 @@ fn popup_outside(hwnd: HWND) -> bool {
         let mut r: RECT = std::mem::zeroed();
         if GetCursorPos(&mut p)==0 || GetWindowRect(hwnd,&mut r)==0 { return false; }
         p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom
+    }
+}
+fn dismiss_popup(hwnd: HWND) {
+    if let Some(epoch) = with(hwnd, |h| h.popup_epoch) {
+        unsafe { PostMessageW(hwnd, WM_POPUP_DISMISS, epoch, 0); }
     }
 }
 fn popup_rect(work: RECT, size: (i32,i32)) -> (i32,i32,i32,i32) {
@@ -970,6 +980,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     if msg == WM_TASKBAR_RESTORE {
         return isize::from(unsafe { restore_from_taskbar(hwnd, lp as HWND, wp) });
     }
+    if msg == WM_POPUP_REVEAL {
+        let allowed = with(hwnd, |h| {
+            if !h.core.app.popup() || !h.core.app.keep_popup_on_close() { return false; }
+            h.popup_epoch = h.popup_epoch.wrapping_add(1);
+            h.popup_buttons = popup_mouse();
+            true
+        }) == Some(true);
+        if allowed {
+            unsafe {
+                if IsWindowVisible(hwnd) == 0 { let _ = show_initial(hwnd, SW_SHOW); }
+                SetForegroundWindow(hwnd);
+                SetTimer(hwnd, T_POPUP, 30, None);
+            }
+        }
+        return 0;
+    }
+    if msg == WM_POPUP_DISMISS {
+        if with(hwnd, |h| h.core.app.popup() && h.popup_epoch == wp) == Some(true)
+            && unsafe { IsWindowVisible(hwnd) != 0 } {
+            unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0); }
+        }
+        return 0;
+    }
     if msg == WM_PRESENT_REFRESH {
         // This message never activates, shows or moves a window.
         if unsafe { GetForegroundWindow() == hwnd } {
@@ -1052,8 +1085,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ACTIVATE => {
             // For ordinary activating clicks, catch even presses shorter than
             // the popup timer. Do not dismiss on keyboard focus or UAC alone.
-            if with(hwnd,|h|h.core.app.popup())==Some(true) && popup_mouse()!=0 && popup_outside(hwnd) {
-                unsafe { PostMessageW(hwnd,WM_CLOSE,0,0) };
+            if with(hwnd,|h|h.core.app.popup())==Some(true) && unsafe { IsWindowVisible(hwnd) != 0 }
+                && popup_mouse()!=0 && popup_outside(hwnd) {
+                dismiss_popup(hwnd);
             }
         }
         WM_NCPAINT | WM_ERASEBKGND => return 1,
@@ -1410,7 +1444,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let previous=std::mem::replace(&mut h.popup_buttons,buttons);
                     h.core.app.popup() && outside && (buttons & !previous)!=0
                 })==Some(true);
-                if dismiss { unsafe { PostMessageW(hwnd,WM_CLOSE,0,0) }; }
+                if dismiss && unsafe { IsWindowVisible(hwnd) != 0 } { dismiss_popup(hwnd); }
             } else if id == T_WAKE {
                 unsafe { KillTimer(hwnd, T_WAKE) };
                 event(hwnd, |h| {
@@ -1483,8 +1517,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let later = with(hwnd, Host::settle).unwrap_or_default();
             run_deferred(hwnd, later);
             if ok != Some(false) {
-                // SAFETY: our own window.
-                unsafe { DestroyWindow(hwnd) };
+                if with(hwnd, |h| h.core.app.popup() && h.core.app.keep_popup_on_close()) == Some(true) {
+                    // A running job keeps its window, controls and graph state.
+                    // Hide outside a host borrow; the worker continues unchanged.
+                    unsafe {
+                        KillTimer(hwnd, T_POPUP);
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                } else {
+                    // SAFETY: our own window.
+                    unsafe { DestroyWindow(hwnd) };
+                }
             }
             return 0;
         }
@@ -1690,6 +1733,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             resize_tiled: None,
             presentation_blocked: false,
             popup_buttons: popup_mouse(),
+            popup_epoch: 0,
             restore_rebuild: false,
             restore_in_progress: false,
             restore_rebuilds: 0,
@@ -1757,7 +1801,7 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
         fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } }
     }
     let popup=app.popup();
-    let _lock=if popup {
+    let _lock=if popup && !app.keep_popup_on_close() {
         use windows_sys::Win32::{Foundation::{GetLastError,ERROR_ALREADY_EXISTS},System::Threading::CreateMutexW};
         let name=wide(&format!(r"Local\WinRust.Popup.{}.{}",o.class,winrust_common::proc::elevated()));
         let h=unsafe { CreateMutexW(null(),0,name.as_ptr()) };
@@ -1812,6 +1856,12 @@ pub fn quit(code: u32) -> ! {
     // SAFETY: ends this process.
     unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code) };
     std::process::exit(code as i32)
+}
+
+/// Reveal a job-owned transient window without creating another window or
+/// entering its window procedure from the caller's thread.
+pub fn reveal_popup(hwnd: isize) {
+    unsafe { PostMessageW(hwnd as HWND, WM_POPUP_REVEAL, 0, 0); }
 }
 
 /// Posts a message to a window from a worker thread (`WM_APP + 1 ..= WM_APP + 99`); `App::message` gets it.

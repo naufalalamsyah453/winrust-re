@@ -524,8 +524,8 @@ impl App for Fm {
                     cx.toast(winrust_common::t!("Извлечение скоро появится: пока используйте значок в области уведомлений", "Eject is coming soon: use the tray icon for now", ja: "取り出しは近日対応: 今は通知領域のアイコンを使ってください", pt: "Ejetar em breve: use o ícone da bandeja por enquanto", zh: "弹出功能即将推出：请先使用托盘图标"), None);
                 }
             }
-            ID_JOB_CANCEL => self.be.run(self.hwnd, Do::JobCancel),
-            ID_JOB_SHOW => self.be.run(self.hwnd, Do::JobShow),
+            ID_JOB_CANCEL if b == Button::Left && self.job.is_some() => self.be.run(self.hwnd, Do::JobCancel),
+            ID_JOB_SHOW if b == Button::Left && self.job.is_some() => self.be.run(self.hwnd, Do::JobShow),
             ID_PV_OPEN => {
                 if self.at_bin() {
                     // the preview's button of an item in the bin puts it back

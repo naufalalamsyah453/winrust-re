@@ -21,6 +21,10 @@ pub trait App {
     fn title(&self) -> String;
     /// A transient, non-taskbar window. Outside mouse presses dismiss it.
     fn popup(&self) -> bool { false }
+    /// A job-owned popup may hide on Close and be revealed with the same HWND
+    /// while its independent operation runs. It owns its own singleton guard;
+    /// ordinary transient dialogs still close and use the session-wide guard.
+    fn keep_popup_on_close(&self) -> bool { false }
     fn min_size(&self) -> (f32, f32) {
         (560.0, 380.0)
     }

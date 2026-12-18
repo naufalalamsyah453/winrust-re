@@ -942,13 +942,21 @@ impl Fm {
             c.text(t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消"), cb, SMALL, T2, Align::Center);
             right = cb.x - 10.0;
             let track = Rect::new(right - 120.0, r.cy() - 2.0, 120.0, 4.0);
-            f.item(ID_JOB_SHOW, track.inset(-5.0));f.hand();f.tip("Show transfer progress");
-            c.fill(track, 2.0, ink(0.10));
-            let frac = f.tween(ID_JOB_CANCEL, 1, j.frac.unwrap_or(0.0), 200, winrust_ui::anim::LINEAR);
-            c.clipped(track, |c| c.fill(Rect::new(track.x, track.y, track.w * frac, 4.0), 2.0, accent()));
             right = track.x - 10.0;
             let lw = (c.measure(&j.label, SMALL.tabular()).ceil() + 2.0).min(right - r.x - 200.0).max(40.0);
-            c.text_fit(&j.label, Rect::new(right - lw, r.y, lw, r.h), SMALL.tabular(), T2, Align::End);
+            let label = Rect::new(right - lw, r.y, lw, r.h);
+            // The full label and track are a single comfortable hit target,
+            // independent of progress (including zero or unknown size).
+            let hit = Rect::new(label.x - 5.0, r.cy() - 12.0, track.x + track.w - label.x + 10.0, 24.0);
+            let hot = f.focusable(ID_JOB_SHOW, hit);
+            f.hand();
+            f.tip(t!("Показать ход операции", "Show operation progress", ja: "操作の進行状況を表示", pt: "Mostrar progresso da operação", zh: "显示操作进度"));
+            c.fill(hit, 6.0, ink(0.08 * hot.hover + 0.04 * hot.press));
+            if hot.focus { c.ring(hit, 6.0, 1.0, accent()); }
+            c.fill(track, 2.0, ink(0.10));
+            let frac = f.tween(ID_JOB_SHOW, 2, j.frac.unwrap_or(0.0), 200, winrust_ui::anim::LINEAR);
+            c.clipped(track, |c| c.fill(Rect::new(track.x, track.y, track.w * frac, 4.0), 2.0, accent()));
+            c.text_fit(&j.label, label, SMALL.tabular(), if hot.hover > 0.01 { T1 } else { T2 }, Align::End);
             right -= lw + 12.0;
         }
         self.launch_shown = self.launch.starting(f.now);

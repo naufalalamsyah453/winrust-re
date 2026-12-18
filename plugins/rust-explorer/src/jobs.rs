@@ -68,7 +68,10 @@ pub fn progress() -> Option<(String, Option<f32>)> {
     Some((label, frac))
 }
 
-pub fn show_progress() { if let Some(p)=JOB.lock().unwrap().clone() { crate::transfer_popup::show(p); } }
+pub fn show_progress() {
+    let p=JOB.lock().unwrap().clone();
+    if let Some(p)=p { crate::transfer_popup::show(p); }
+}
 
 pub fn busy() -> bool {
     RUNNING.load(Relaxed)
@@ -90,7 +93,7 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<(), String>
     let p = Progress::new(what);
     *JOB.lock().unwrap() = Some(p.clone());
     let delayed=p.clone();
-    std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(450)); if !delayed.done.load(Relaxed) { crate::transfer_popup::show(delayed); } });
+    std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(450)); if !delayed.done.load(Relaxed) { crate::transfer_popup::show_automatically(delayed); } });
     let ticker = std::thread::spawn({
         let p = p.clone();
         move || {
