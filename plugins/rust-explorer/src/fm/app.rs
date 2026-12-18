@@ -520,6 +520,7 @@ impl App for Fm {
             i if (ID_EJECT..ID_EJECT + 40).contains(&i) && b==Button::Left => {
                 if let Some(d) = self.places.drives.get((i - ID_EJECT) as usize).filter(|d|d.removable).map(|d| d.root.clone()) {
                     self.be.run(self.hwnd, Do::Eject(d));
+                    cx.toast(winrust_common::t!("Проверка устройства перед безопасным извлечением…", "Checking device for safe removal…", ja: "安全な取り外しのためにデバイスを確認しています…", pt: "Verificando dispositivo para remoção segura…", zh: "正在检查设备是否可安全移除…"), None);
                 }
             }
             ID_JOB_CANCEL if b == Button::Left && self.job.is_some() => self.be.run(self.hwnd, Do::JobCancel),

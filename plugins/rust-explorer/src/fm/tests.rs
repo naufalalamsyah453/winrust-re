@@ -1135,6 +1135,24 @@ fn eject_is_asked_of_the_machine_and_the_user_is_told_what_happens() {
     t.click(ID_EJECT + k as Id, Button::Left);
     assert_eq!(t.calls(), [r#"Eject("E:\\")"#]);
     assert_eq!(t.toasts.len(), 1);
+    // This is a pending notification, never a premature success.
+    assert_eq!(t.toasts[0], "Проверка устройства перед безопасным извлечением…");
+    let mut cx=t.cx(false);
+    let veto="Files, apps or services are still using the device.".to_owned();
+    t.fm.message(super::live::MSG_SAY,Box::into_raw(Box::new(veto.clone())) as usize,0,&mut cx);
+    t.settle(cx);
+    assert_eq!(t.toasts.last(),Some(&veto));
+}
+
+#[test]
+fn eject_never_runs_for_a_fixed_disk_or_right_click() {
+    let mut t=T::new("folder");
+    let fixed=t.fm.places.drives.iter().position(|d|!d.removable).unwrap();
+    let removable=t.fm.places.drives.iter().position(|d|d.removable).unwrap();
+    t.click(ID_EJECT+fixed as Id,Button::Left);
+    t.click(ID_EJECT+removable as Id,Button::Right);
+    assert!(t.calls().is_empty());
+    assert!(t.toasts.is_empty());
 }
 
 #[test]
