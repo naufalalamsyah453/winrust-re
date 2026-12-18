@@ -143,6 +143,7 @@ pub enum Do {
     Eject(PathBuf),
     JobCancel,
     JobShow,
+    RecoveryManager(PathBuf),
     /// The folder shown changed: other programs that ask the shell what this window shows are told, and the folder is watched.
     Navigated(PathBuf),
     /// Nothing is watched (This PC, search results).

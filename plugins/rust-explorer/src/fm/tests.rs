@@ -785,6 +785,22 @@ fn the_folders_menu_changes_the_view_the_sort_and_the_grouping() {
 }
 
 #[test]
+fn recovery_manager_is_a_folder_command_not_a_virtual_location_command(){
+    let mut t=T::new("folder");
+    t.click(ID_MORE,Button::Left);
+    let (_,items)=t.menu.take().unwrap();
+    assert!(items.iter().any(|m|m.value==Some(F_RECOVERY)));
+    t.fm.folder_command(F_RECOVERY,&mut Cx::default());
+    assert!(t.calls().contains(&r#"RecoveryManager("C:\\")"#.to_owned()));
+    let mut t=T::new("this-pc");
+    t.click(ID_MORE,Button::Left);
+    let (_,items)=t.menu.take().unwrap();
+    assert!(!items.iter().any(|m|m.value==Some(F_RECOVERY)));
+    t.fm.folder_command(F_RECOVERY,&mut Cx::default());
+    assert!(!t.calls().iter().any(|c|c.starts_with("RecoveryManager")));
+}
+
+#[test]
 fn paste_is_greyed_out_when_the_clipboard_has_nothing_to_paste() {
     let mut t = T::new("folder");
     let paste_off = |t: &mut T| {

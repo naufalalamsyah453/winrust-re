@@ -91,6 +91,19 @@ replace the signed latest release until all required acceptance gates pass.
   50,000-file physical-volume benchmark.
   Test duplicate roots, a late arrival, same folder, cancel, and mixed-volume
   moves on Windows.
+- [ ] Recovery Manager: first increment is available from the folder's More
+  or background menu, in a recovery folder or its immediate parent.
+  Enumerate actual previous/incoming files and retained-original slots on
+  ordinary fixed disks, including interrupted staging with no plan. Bounded
+  searchable inspection shows plan-derived original-path hints only; the
+  plan is not a trusted manifest or proof of completion. A selected file
+  can be copied to an explicitly entered new full path outside recovery
+  folders; hold non-reparse ancestor and source handles, recheck identities,
+  create only a new file, flush and compare primary-stream bytes. The backup
+  is never removed. No automatic restoration of original paths, overwrite,
+  metadata/ADS restoration, global index, or backup purge yet. Incomplete
+  copies may leave a partial new file, clearly reported. Verify real UI
+  rendering and eventual explicit cleanup separately.
 - [ ] Transfer progress parity: real bytes/time, pause/resume, safely queue
   jobs and reopen via status bar; distinguish system estimates from true speed.
   Serial queue now accepts up to 16 waiting local file COPY requests (at most
@@ -190,6 +203,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Same-volume nested folder Cut/Move | Repeat nested merge with Cut, verify original file identities and streams survive rename, previous destinations are backed up, and unique/new/empty folders move. A full move removes only verified empty source directories; a skipped conflict remains in source and the cut clipboard is retained. Test all-empty matching trees, cancellation, late source/destination arrivals, busy directory, replaced source directory, reverse rollback and recovery map. Verify partial/uncertain status rather than false success when cleanup is blocked. |
 | Cross-volume file Cut/Move replacement | Use two actual fixed volumes and scratch files from one directory, with conflicting and nonconflicting names. Verify dialog explains source disk space is not freed; choose Move (keep both backups), compare primary stream bytes and retained source object identities, inspect both recovery maps and previous destination files. Test an equal-length corrupted staging file, cancelled verification, out-of-space, locked files, late source name or recovery slot, changed destination, source and destination rollback and clipboard retention on partial results. Verify normal Windows review remains available and multiple source directories do not offer the bounded file replacement. |
 | Cross-volume nested folder Cut/Move merge | Use two actual fixed volumes; one matching folder with repeated leaf names across subfolders, mixed Replace/Skip choices, new and empty directories. Verify both recovery maps and original file identities, byte comparison, prior destinations and empty-directory cleanup. Full completion removes the old empty tree but source volume retains original files in recovery; a skip leaves its original source and retains clipboard. Test all-empty trees, cancelled verification, late destination, recreated nested source, late source directory contents, rollback and cleanup veto. Unsupported roots, type collisions, reparse points and over-limit trees use explicit Windows review. |
+| Recovery Manager | From More in the parent or recovery folder, inspect previous/incoming and retained-original slots, search hints, copy plan path, recover a file to an explicit unused path. Verify original and recovered bytes, refusal of an existing output, changed/replaced source, links, missing/partial plan, virtual folders and a failed copy. Backup remains untouched; no automated purge. |
 | Large folder merge | Use scratch trees around 1,024, 10,000 and 42,807 files including many subfolders, large files, duplicate leaf names, matching folders, and mixed conflicts. Record scan/staging/verification/finalization times and peak memory, search for paths, test filtered Keep/Replace and page navigation, and verify byte/item counts and recovery maps. Test changed siblings and ancestors, late arrivals, cancellation during staging, rollback and cap/path-budget refusal. No publishing until physical-volume and real desktop checks pass. |
 | Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count and clear-queue. Modify a waiting source or replace its destination directory: it must be skipped. Confirm cut/delete are not silently queued. |
 | Properties | Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. |

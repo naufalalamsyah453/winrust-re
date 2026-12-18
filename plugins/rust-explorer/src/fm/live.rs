@@ -414,6 +414,7 @@ pub fn run(owner: isize, d: Do) {
         }
         Do::JobCancel => crate::jobs::cancel(),
         Do::JobShow => crate::jobs::show_progress(),
+        Do::RecoveryManager(dir) => crate::jobs::recovery::show(owner,dir),
         Do::Navigated(dir) => {
             crate::shellwin::navigated(&dir);
             // the same folder listed again is watched already

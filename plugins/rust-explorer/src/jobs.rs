@@ -13,6 +13,8 @@ use std::{
 };
 use winrust_common::{t, tf};
 
+pub(crate) mod recovery;
+
 pub struct Progress {
     pub what: String, // "Copying", "Packing x.zip"...
     pub files: AtomicU64,
@@ -529,9 +531,14 @@ struct ReplaceStamp {
     attributes: u32,
 }
 fn replace_stamp(path: &Path) -> Option<ReplaceStamp> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let f=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    replace_stamp_handle(&f)
+}
+fn replace_stamp_handle(f:&fs::File)->Option<ReplaceStamp>{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
     let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
     if unsafe { GetFileInformationByHandle(f.as_raw_handle(),&mut i) }==0{return None}
     let index=(u64::from(i.nFileIndexHigh)<<32)|u64::from(i.nFileIndexLow);
