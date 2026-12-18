@@ -203,6 +203,8 @@ pub(crate) struct Host {
     /// What the shadow was last painted for: its picture's size (device pixels), the window's, and the scale.
     shadow_key: (i32, i32, i32, i32, u32),
     shadow_shown: bool,
+    // Freeze tile decoration only during a native edge resize; settle once on release.
+    resize_tiled: Option<bool>,
     /// While an initial show or a taskbar restore is awaiting its first
     /// committed frame, the separate shadow must remain hidden too.
     presentation_blocked: bool,
@@ -300,13 +302,15 @@ pub(crate) fn client_origin(hwnd: HWND) -> (i32, i32) {
     (p.x, p.y)
 }
 
-/// A half-screen tile is based on actual client pixels, not the invisible resize frame.
+/// A side tile may have a resized divider, not just an exact 50/50 split.
+/// Use visible client pixels, not the invisible resize frame.
 fn half_tile(client: RECT, work: RECT) -> bool {
-    let mid = work.left + (work.right - work.left) / 2;
     let near = |a: i32, b: i32| (a - b).abs() <= 1;
+    let left = near(client.left, work.left);
+    let right = near(client.right, work.right);
     near(client.top, work.top) && near(client.bottom, work.bottom)
-        && ((near(client.left, work.left) && near(client.right, mid))
-            || (near(client.left, mid) && near(client.right, work.right)))
+        && ((left && !right && client.right > work.left && client.right < work.right)
+            || (right && !left && client.left > work.left && client.left < work.right))
 }
 
 fn monitor_work(hwnd: HWND) -> Option<RECT> {
@@ -416,6 +420,11 @@ fn is_zoomed(hwnd: HWND) -> bool {
 }
 
 impl Host {
+    fn tile_decoration(&self) -> bool {
+        !is_zoomed(self.hwnd) && self.stand == Stand::Normal
+            && self.resize_tiled.unwrap_or_else(|| tiled(self.hwnd))
+    }
+
     /// What a frame draws: the window's content, then (composed) the shadow window if its look changed.
     pub(crate) fn frame(&mut self) {
         if self.restore_in_progress { return; }
@@ -462,12 +471,12 @@ impl Host {
         self.core.size = (w as f32 / s, h as f32 / s);
         // full screen is drawn as a maximized window is: square, no ring, no shadow
         self.core.maximized = is_zoomed(self.hwnd) || self.stand == Stand::Full;
-        self.core.tiled = !self.core.maximized && self.stand == Stand::Normal && tiled(self.hwnd);
+        self.core.tiled = self.tile_decoration();
         let now = anim::now_ms();
         let t0 = std::time::Instant::now();
         gfx::bench_start();
         let core = &mut self.core;
-        let r = self.gfx.paint(&mut self.surf, w, h, |c| core.draw(c, now));
+        let r = self.gfx.paint_window(&mut self.surf, w, h, |c| core.draw(c, now));
         let end = gfx::bench_end();
         let drawn = t0.elapsed();
         self.frames += 1;
@@ -476,14 +485,15 @@ impl Host {
         }
         let t1 = std::time::Instant::now();
         if self.composed {
-            if !self.surf.show(whwnd(self.hwnd)) {
+            // Never bind an unpainted replacement surface after a GPU error.
+            if r.is_ok() && !self.surf.show(whwnd(self.hwnd)) {
                 self.lost = true;
             }
-            gfx::commit();
             if !self.surf.is_current() {
                 self.lost = true;
             }
-            // Publish a shadow only after the main frame has been submitted.
+            // Main content and shadow are submitted in ONE compositor transaction.
+            // In particular do not expose a new size with the previous shadow ring.
             self.sync_shadow();
             gfx::commit();
         } else {
@@ -543,7 +553,7 @@ impl Host {
         // SAFETY: plain queries on our own windows.
         let show = !self.presentation_blocked && !self.restore_in_progress && !self.restore_rebuild && self.presentation_ready()
             && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 && IsZoomed(self.hwnd) == 0 }
-            && self.stand != Stand::Full && !tiled(self.hwnd);
+            && self.stand != Stand::Full && !self.tile_decoration();
         if !show {
             if self.shadow_shown {
                 // SAFETY: hiding our own window.
@@ -567,7 +577,11 @@ impl Host {
         let key = (up(nw), up(nh), w, h, s.to_bits());
         if key != self.shadow_key || !self.shadow_surf.is_current() {
             let (dw, dh) = (w as f32 / s, h as f32 / s);
-            let _ = self.gfx.paint(&mut self.shadow_surf, key.0, key.1, |c| paint_shadow(c, dw, dh));
+            if self.gfx.paint(&mut self.shadow_surf, key.0, key.1, |c| paint_shadow(c, dw, dh)).is_err() {
+                unsafe { ShowWindow(self.shadow, SW_HIDE); }
+                self.shadow_shown = false;
+                return;
+            }
             self.shadow_key = key;
         }
         if !self.shadow_surf.present(whwnd(self.shadow), x - pad, y - pad, 255) {
@@ -1083,11 +1097,32 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
         }
+        WM_ENTERSIZEMOVE => {
+            // No activation refresh/rebind in the middle of native live resize.
+            unsafe { KillTimer(hwnd, T_RESHOW); }
+        }
+        WM_SIZING => {
+            with(hwnd, |h| {
+                if h.resize_tiled.is_none() {
+                    h.resize_tiled = Some(h.core.tiled);
+                }
+            });
+        }
+        WM_EXITSIZEMOVE => {
+            event(hwnd, |h| {
+                if h.resize_tiled.take().is_some()
+                    && (h.core.tiled != h.tile_decoration() || !h.presentation_ready()) {
+                    h.frame();
+                }
+                None
+            });
+        }
         WM_SIZE => {
             let minimized = wp as u32 == SIZE_MINIMIZED;
             event(hwnd, |h| {
                 if minimized {
                     h.restore_rebuild = h.composed;
+                    h.resize_tiled = None;
                     unsafe { KillTimer(hwnd, T_RESHOW) };
                     if h.shadow_shown {
                         // SAFETY: hiding our own window.
@@ -1095,29 +1130,34 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         h.shadow_shown = false;
                     }
                 } else {
+                    let restoring = h.restore_rebuild && !h.restore_in_progress;
                     h.frame();
-                    unsafe { SetTimer(hwnd, T_RESHOW, 40, None) };
+                    // A resize is already painted. Only a real restore needs
+                    // the extra delayed rebind (which otherwise fights the drag).
+                    if restoring { unsafe { SetTimer(hwnd, T_RESHOW, 40, None); } }
                 }
                 None
             });
             return 0;
         }
         WM_WINDOWPOSCHANGED => {
-            // Moving alone can change the tiled state, without a WM_SIZE.
-            let changed = with(hwnd, |h| {
-                if h.core.size.0 > 0.0 {
-                    let changed = h.core.tiled != (!is_zoomed(hwnd) && h.stand == Stand::Normal && tiled(hwnd));
+            // DefWindowProc synchronously sends WM_SIZE/WM_MOVE. Let WM_SIZE
+            // paint the new client first; querying presentation_ready before
+            // this point would hide the shadow on every pixel of a live resize.
+            let before = with(hwnd, |h| h.frames);
+            let result = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            with(hwnd, |h| {
+                if h.restore_in_progress || unsafe { IsIconic(hwnd) != 0 } { return; }
+                if Some(h.frames) != before { return; } // WM_SIZE already presented
+                if !h.presentation_ready() || h.core.tiled != h.tile_decoration() {
+                    h.frame();
+                } else {
+                    // Pure move/z-order: follow the client with no repaint.
                     h.sync_shadow();
                     gfx::commit();
-                    changed
-                } else { false }
-            }).unwrap_or(false);
-            if changed {
-                event(hwnd, |h| {
-                    h.frame();
-                    None
-                });
-            }
+                }
+            });
+            return result;
         }
         WM_SHOWWINDOW => {
             if wp != 0 {
@@ -1362,7 +1402,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             // SAFETY: these timers are one-shot.
             if id == T_RESHOW {
                 unsafe { KillTimer(hwnd, T_RESHOW) };
-                event(hwnd, |h| { h.reshow(); None });
+                event(hwnd, |h| { if h.resize_tiled.is_none() { h.reshow(); } None });
             } else if id == T_POPUP {
                 let buttons=popup_mouse();
                 let outside=popup_outside(hwnd);
@@ -1647,6 +1687,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             dpi: real,
             shadow_key: (0, 0, 0, 0, 0),
             shadow_shown: false,
+            resize_tiled: None,
             presentation_blocked: false,
             popup_buttons: popup_mouse(),
             restore_rebuild: false,
@@ -1931,6 +1972,9 @@ mod half_tile_tests {
         assert!(half_tile(RECT { left: -961, top: 40, right: 0, bottom: 1040 }, work));
         assert!(!half_tile(RECT { left: -1913, top: 40, right: -900, bottom: 1032 }, work));
         assert!(!half_tile(RECT { left: -1921, top: 60, right: -961, bottom: 1040 }, work));
+        assert!(half_tile(RECT { left: -1921, top: 40, right: -700, bottom: 1040 }, work));
+        assert!(half_tile(RECT { left: -700, top: 40, right: 0, bottom: 1040 }, work));
+        assert!(!half_tile(work, work));
     }
 }
 

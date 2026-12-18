@@ -31,6 +31,8 @@ pub(super) struct Comp {
     pub(super) surf: IDCompositionSurface,
     pub(super) w: i32,
     pub(super) h: i32,
+    // Actual painted viewport, independent of the reserved allocation.
+    pub(super) frame_size: (i32, i32),
     pub(super) epoch: u32,
     pub(super) bound: Cell<Option<isize>>,
 }
@@ -63,7 +65,7 @@ impl Surface {
     /// Size in device pixels.
     #[must_use]
     pub fn size(&self) -> (i32, i32) {
-        self.comp.as_ref().map_or((self.w, self.h), |c| (c.w, c.h))
+        self.comp.as_ref().map_or((self.w, self.h), |c| c.frame_size)
     }
 
     pub(super) fn ensure(&mut self, w: i32, h: i32) -> bool {

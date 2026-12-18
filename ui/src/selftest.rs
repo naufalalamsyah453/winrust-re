@@ -505,6 +505,23 @@ fn restore_ab(visual: bool, demo: Option<fn(&str) -> Box<dyn App>>) -> i32 {
         let initial_ready=unsafe { crate::window::show_initial(hwnd, SW_SHOWNOACTIVATE) };
         rep.check(initial_ready, &format!("{mode}: initial show committed"));
         check(&mut rep, "show", n);
+        // Native resize modal sequence: move the top edge in small increments
+        // and return it. The backing store must follow the actual viewport on
+        // every synchronous WM_SIZE, not only after the deferred restore timer.
+        let initial = window_rect(hwnd);
+        let mut all_ready = true;
+        unsafe { SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0); }
+        for dy in [6, 12, 18, 24, 18, 12, 6, 0] {
+            let mut rect = RECT { left: initial.left, top: initial.top + dy, right: initial.right, bottom: initial.bottom };
+            unsafe {
+                SendMessageW(hwnd, WM_SIZING, WMSZ_TOP as usize, (&raw mut rect) as isize);
+                let ok = SetWindowPos(hwnd, std::ptr::null_mut(), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                all_ready &= ok != 0;
+            }
+            all_ready &= with(hwnd, |h| h.presentation_ready()).unwrap_or(false);
+        }
+        unsafe { SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0); }
+        rep.check(all_ready, &format!("{mode}: every interactive top-edge resize has a matching backing store"));
         for _ in 0..3 {
             unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE); }
             pump(100);

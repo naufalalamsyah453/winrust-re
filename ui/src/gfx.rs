@@ -329,7 +329,7 @@ impl Gfx {
         if w <= 0 || h <= 0 {
             return Ok(());
         }
-        let r = if surf.composed { self.paint_comp(surf, w, h, draw) } else { self.paint_dib(surf, w, h, draw) };
+        let r = if surf.composed { self.paint_comp(surf, w, h, false, draw) } else { self.paint_dib(surf, w, h, draw) };
         if let Err(e) = &r
             && device_gone(e)
         {
@@ -338,15 +338,29 @@ impl Gfx {
         r
     }
 
+    /// Application client drawing: reserve a small GPU allocation bucket while
+    /// live resizing, but always clear and paint the exact current viewport.
+    /// Other surfaces (panels, taskbar, shadows) retain exact-size semantics.
+    pub(crate) fn paint_window(&mut self, surf: &mut Surface, w: i32, h: i32, draw: impl FnOnce(&mut Canvas<'_>)) -> Result<()> {
+        if !surf.composed || w <= 0 || h <= 0 {
+            return self.paint(surf, w, h, draw);
+        }
+        let r = self.paint_comp(surf, w, h, true, draw);
+        if let Err(e) = &r && device_gone(e) { lose_device(); }
+        r
+    }
+
     /// A frame into the surface's DirectComposition texture: no copy at all.
-    fn paint_comp(&mut self, surf: &mut Surface, w: i32, h: i32, draw: impl FnOnce(&mut Canvas<'_>)) -> Result<()> {
+    fn paint_comp(&mut self, surf: &mut Surface, w: i32, h: i32, bucket: bool, draw: impl FnOnce(&mut Canvas<'_>)) -> Result<()> {
         let d = dev()?;
         let epoch = self.device()?.epoch;
         let dc = d.dcomp.as_ref().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-        if surf.comp.as_ref().is_none_or(|c| c.w != w || c.h != h || c.epoch != epoch) {
+        let up = |n: i32| if bucket { n.checked_add(127).map_or(n, |v| v / 128 * 128) } else { n };
+        let (aw, ah) = (up(w), up(h));
+        if surf.comp.as_ref().is_none_or(|c| c.w != aw || c.h != ah || c.epoch != epoch) {
             // SAFETY: surface creation on the composition device.
-            let s = unsafe { dc.CreateSurface(w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)? };
-            if let Some(old) = surf.comp.replace(Comp { surf: s, w, h, epoch, bound: Cell::new(None) }) {
+            let s = unsafe { dc.CreateSurface(aw as u32, ah as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)? };
+            if let Some(old) = surf.comp.replace(Comp { surf: s, w: aw, h: ah, frame_size: (0, 0), epoch, bound: Cell::new(None) }) {
                 old.bound.set(None); // the window keeps showing it until the new one is presented
             }
         }
@@ -362,8 +376,12 @@ impl Gfx {
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             ctx.SetTransform(&base);
-            ctx.PushAxisAlignedClip(&D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32 / s, bottom: h as f32 / s }, D2D1_ANTIALIAS_MODE_ALIASED);
+            // Clear even the unused capacity: it must not expose an old frame
+            // when the native client grows before the next composition commit.
+            ctx.PushAxisAlignedClip(&D2D_RECT_F { left: 0.0, top: 0.0, right: aw as f32 / s, bottom: ah as f32 / s }, D2D1_ANTIALIAS_MODE_ALIASED);
             ctx.Clear(Some(&Rgba::TRANSPARENT.d2d()));
+            ctx.PopAxisAlignedClip();
+            ctx.PushAxisAlignedClip(&D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32 / s, bottom: h as f32 / s }, D2D1_ANTIALIAS_MODE_ALIASED);
         }
         {
             let dv = self.dev.as_mut().expect("device was just made");
@@ -383,6 +401,9 @@ impl Gfx {
         let dv = self.dev.as_mut().expect("device was just made");
         dv.cur = dv.ctx.clone();
         dv.base = Matrix3x2::identity();
+        if end.is_ok() {
+            if let Some(comp) = surf.comp.as_mut() { comp.frame_size = (w, h); }
+        }
         end
     }
 
