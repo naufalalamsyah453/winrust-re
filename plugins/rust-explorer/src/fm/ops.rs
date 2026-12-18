@@ -47,7 +47,8 @@ pub const I_PROPS: usize = 12;
 pub const I_SHOW_IN_FOLDER: usize = 13;
 pub const I_RUNAS: usize = 14;
 pub const I_OPEN_HERE: usize = 15;
-pub const I_CHOOSE_APP: usize = 16;
+// 16 belongs to I_BIN_RESTORE; shared item dispatch needs distinct IDs.
+pub const I_CHOOSE_APP: usize = 17;
 
 /// The menu icons, as the mockup's `I` writes them.
 mod ic {

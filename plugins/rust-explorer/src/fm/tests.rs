@@ -619,6 +619,20 @@ fn the_status_line_counts_folders_files_and_what_is_picked() {
 }
 
 #[test]
+fn choose_another_app_dispatches_to_chooser_not_recycle_bin_restore() {
+    let mut t = T::new("folder");
+    t.fm.list.sel.clear();
+    let i = t.row("config.toml");
+    t.click(row_id(ID_LIST, i), Button::Right);
+    let (tag, items) = t.menu.take().expect("an item menu");
+    assert_eq!(tag, TAG_ITEM);
+    assert_ne!(I_CHOOSE_APP, I_BIN_RESTORE);
+    assert!(items.iter().any(|m| m.value == Some(I_CHOOSE_APP)));
+    t.fm.item_command(I_CHOOSE_APP, &mut Cx::default());
+    assert_eq!(t.calls(), [r#"ChooseApp("C:\\config.toml")"#]);
+}
+
+#[test]
 fn a_right_click_on_a_row_without_the_bar_shows_the_windows_own_menu_and_its_rows_ask_the_machine() {
     let mut t = T::new("folder");
     t.fm.list.sel.clear();

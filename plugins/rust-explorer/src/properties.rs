@@ -430,7 +430,7 @@ impl App for Props{
             if vk==0x1b{self.time_edit=None;cx.invalidate();return true}
             if cx.focus==Some(TIME_FIELD){
                 let ev=field::key(&mut self.time_edit.as_mut().unwrap().field,cx,vk,mods,winrust_ui::anim::now_ms());
-                if ev==Ev::Enter{self.save_modified(cx);}cx.invalidate();return ev.used();
+                if ev==Ev::Enter{self.save_timestamp(cx);}cx.invalidate();return ev.used();
             }
             return false
         }
