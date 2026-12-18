@@ -55,7 +55,7 @@ impl App for Transfer{
         let(w,h)=f.size;let p=&self.p;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         let total=p.total_bytes.load(Relaxed);let b=p.bytes.load(Relaxed);let files=p.files.load(Relaxed);let tf=p.total_files.load(Relaxed);
         let frac=p.fraction();let system=p.system_assisted.load(Relaxed);
-        let title=if p.finalizing.load(Relaxed){"Finishing move…"}else if p.cancel.load(Relaxed){"Cancelling…"}else if p.paused.load(Relaxed){"Paused"}else{p.what.as_str()};
+        let title=if p.finalizing.load(Relaxed){"Finishing operation…"}else if p.cancel.load(Relaxed){"Cancelling…"}else if p.paused.load(Relaxed){"Paused"}else{p.what.as_str()};
         c.text_fit(title,Rect::new(20.0,14.0,w-40.0,38.0),Font::new(24.0,600),look::T1,Align::Start);
         c.text_fit(&p.route.lock().unwrap(),Rect::new(20.0,53.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         let percent=frac.map_or(if system {"Working…".into()}else{"Preparing…".into()},|n|format!("{:.0}%",n*100.0));
@@ -103,22 +103,23 @@ impl App for Transfer{
 /// Choices refer to top-level selected items, not every nested file. Folder
 /// replacement/merge is deliberately not an unattended destructive operation.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum ConflictChoice { Cancel, KeepBoth, Skip, SystemReview }
+pub(crate) enum ConflictChoice { Cancel, KeepBoth, Skip, SystemReview, ReplaceBackup }
 
 const KEEP_BOTH:Id=31;
 const SKIP_CONFLICTS:Id=32;
 const REVIEW_SYSTEM:Id=33;
 const CANCEL_CONFLICT:Id=34;
+const REPLACE_BACKUP:Id=35;
 
 /// Runs on the file job's worker, never the file manager's UI thread.
 /// Closing it, clicking outside, Esc, a creation failure, or a cancelled
 /// progress job all leave the default answer at Cancel.
-pub(crate) fn ask_conflict(p:Arc<Progress>,count:usize,total:usize,to:std::path::PathBuf)->ConflictChoice {
+pub(crate) fn ask_conflict(p:Arc<Progress>,count:usize,total:usize,to:std::path::PathBuf,replace:bool)->ConflictChoice {
     if p.cancelled(){return ConflictChoice::Cancel}
     p.waiting_conflict.store(true,Relaxed);
     let answer=Arc::new(std::sync::Mutex::new(ConflictChoice::Cancel));
-    let _=run(Box::new(ConflictPrompt{p:p.clone(),answer:answer.clone(),count,total,to}),Options{
-        class:"WinRustFileConflict",size:(560.0,285.0),icon:0,place_file:None
+    let _=run(Box::new(ConflictPrompt{p:p.clone(),answer:answer.clone(),count,total,to,replace}),Options{
+        class:"WinRustFileConflict",size:(560.0,if replace {330.0}else{285.0}),icon:0,place_file:None
     });
     p.conflict_hwnd.store(0,Relaxed);
     p.waiting_conflict.store(false,Relaxed);
@@ -133,12 +134,13 @@ struct ConflictPrompt {
     count:usize,
     total:usize,
     to:std::path::PathBuf,
+    replace:bool,
 }
 impl App for ConflictPrompt {
     fn title(&self)->String{"File name conflict".into()}
     fn popup(&self)->bool{true}
     fn caption_height(&self)->f32{0.0}
-    fn min_size(&self)->(f32,f32){(520.0,285.0)}
+    fn min_size(&self)->(f32,f32){(520.0,if self.replace {330.0}else{285.0})}
     fn start(&mut self,h:isize){
         self.p.conflict_hwnd.store(h,Relaxed);
         winrust_ui::window::post(h,TICK,0,0);
@@ -152,9 +154,16 @@ impl App for ConflictPrompt {
         c.text_fit("Keep both uses a new name; Skip leaves existing items as they are.",Rect::new(20.0,122.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         c.text_fit("Review replacement opens Windows' confirmation for individual items.",Rect::new(20.0,151.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         let bw=(w-50.0)/2.0;
-        button(c,f,KEEP_BOTH,Rect::new(20.0,h-88.0,bw,32.0),"Keep both",Kind::Accent);
-        button(c,f,SKIP_CONFLICTS,Rect::new(30.0+bw,h-88.0,bw,32.0),"Skip conflicts",Kind::Quiet);
-        button(c,f,REVIEW_SYSTEM,Rect::new(20.0,h-46.0,bw,32.0),"Review replacement…",Kind::Quiet);
+        let first=if self.replace {h-132.0}else{h-88.0};
+        button(c,f,KEEP_BOTH,Rect::new(20.0,first,bw,32.0),"Keep both",Kind::Accent);
+        button(c,f,SKIP_CONFLICTS,Rect::new(30.0+bw,first,bw,32.0),"Skip conflicts",Kind::Quiet);
+        if self.replace {
+            button(c,f,REPLACE_BACKUP,Rect::new(20.0,h-88.0,bw,32.0),"Replace (keep backup)",Kind::Quiet);
+            button(c,f,REVIEW_SYSTEM,Rect::new(30.0+bw,h-88.0,bw,32.0),"Windows review…",Kind::Quiet);
+            c.text_fit("Original saved in a recovery folder.",Rect::new(20.0,h-46.0,bw,32.0),look::BODY,look::T2,Align::Start);
+        }else{
+            button(c,f,REVIEW_SYSTEM,Rect::new(20.0,h-46.0,bw,32.0),"Review replacement…",Kind::Quiet);
+        }
         button(c,f,CANCEL_CONFLICT,Rect::new(30.0+bw,h-46.0,bw,32.0),"Cancel",Kind::Quiet);
     }
     fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
@@ -162,6 +171,7 @@ impl App for ConflictPrompt {
             KEEP_BOTH=>ConflictChoice::KeepBoth,
             SKIP_CONFLICTS=>ConflictChoice::Skip,
             REVIEW_SYSTEM=>ConflictChoice::SystemReview,
+            REPLACE_BACKUP if self.replace=>ConflictChoice::ReplaceBackup,
             CANCEL_CONFLICT=>ConflictChoice::Cancel,
             _=>return,
         };

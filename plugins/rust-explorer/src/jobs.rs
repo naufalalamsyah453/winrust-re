@@ -474,6 +474,108 @@ fn move_resolved(from: &[PathBuf], to: &Path, keep_both: bool, p: &Progress) -> 
     Ok(())
 }
 
+/// A handle-derived identity, not a guessed pathname or timestamp alone.
+/// Refuse reparse points, protected attributes and multi-link names.
+#[derive(Debug, PartialEq, Eq)]
+struct ReplaceStamp {
+    volume: u32,
+    index: u64,
+    size: u64,
+    write: u64,
+    attributes: u32,
+}
+fn replace_stamp(path: &Path) -> Option<ReplaceStamp> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT};
+    let f=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(),&mut i) }==0{return None}
+    let index=(u64::from(i.nFileIndexHigh)<<32)|u64::from(i.nFileIndexLow);
+    // Read-only, system, directory, reparse point, offline: use system review
+    // instead. Do not infer identity on a provider returning zero.
+    if index==0 || i.nNumberOfLinks!=1 || i.dwFileAttributes&(1|4|16|0x400|0x1000)!=0{return None}
+    Some(ReplaceStamp{
+        volume:i.dwVolumeSerialNumber,index,
+        size:(u64::from(i.nFileSizeHigh)<<32)|u64::from(i.nFileSizeLow),
+        write:(u64::from(i.ftLastWriteTime.dwHighDateTime)<<32)|u64::from(i.ftLastWriteTime.dwLowDateTime),
+        attributes:i.dwFileAttributes,
+    })
+}
+struct ReplacePlan {
+    source: PathBuf,
+    target: PathBuf,
+    source_stamp: ReplaceStamp,
+    target_stamp: ReplaceStamp,
+    parent: PathBuf,
+}
+impl ReplacePlan {
+    fn new(from:&[PathBuf],to:&Path,moving:bool)->Option<Self>{
+        // Replacement is deliberately scoped to a single local ordinary
+        // file copy. Folder merges, cut, and providers without reliable ID
+        // stay on the explicit system-review path.
+        if moving || from.len()!=1 || drive_slot(&from[0]).is_none() || drive_slot(to).is_none(){return None}
+        let fixed=|p:&Path| {
+            let Some(i)=drive_slot(p) else{return false};
+            let root=crate::w(&format!("{}:\\",(b'A'+i as u8) as char));
+            unsafe {windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr())==3}
+        };
+        if !fixed(&from[0]) || !fixed(to){return None}
+        let source=from[0].clone();
+        let target=to.join(source.file_name()?);
+        let source_stamp=replace_stamp(&source)?;
+        let target_stamp=replace_stamp(&target)?;
+        if (source_stamp.volume,source_stamp.index)==(target_stamp.volume,target_stamp.index){return None}
+        Some(Self{source,target,source_stamp,target_stamp,parent:fs::canonicalize(to).ok()?})
+    }
+    fn unchanged(&self)->bool{
+        replace_stamp(&self.source).as_ref()==Some(&self.source_stamp)
+            && replace_stamp(&self.target).as_ref()==Some(&self.target_stamp)
+            && self.target.parent().and_then(|p|fs::canonicalize(p).ok()).as_ref()==Some(&self.parent)
+    }
+}
+/// Never overwrite at either rename: a competing arrival fails, keeping both
+/// the recovered old file and the staged new copy. If rollback cannot restore
+/// the original name, report the recovery folder explicitly.
+fn rename_without_replace(from:&Path,to:&Path)->std::io::Result<()>{
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    if unsafe{MoveFileExW(crate::longpath::wide(from).as_ptr(),crate::longpath::wide(to).as_ptr(),0)}==0{
+        Err(std::io::Error::last_os_error())
+    }else{Ok(())}
+}
+fn replace_copy(plan:&ReplacePlan,p:&Progress)->Result<PathBuf,String>{
+    if !p.wait_copy() || !plan.unchanged(){return Err("Replacement cancelled or file changed. No destination file was changed.".into())}
+    let target_dir=plan.target.parent().ok_or("Missing destination parent.")?;
+    let recovery=create_free_dir(&target_dir.join("WinRust replacement backup")).map_err(|e|format!("Could not reserve recovery folder: {e}"))?;
+    let previous_dir=recovery.join("previous");
+    fs::create_dir(&previous_dir).map_err(|e|format!("Could not create backup folder {}: {e}",recovery.display()))?;
+    let previous=previous_dir.join(plan.target.file_name().ok_or("Missing file name.")?);
+    let incoming=recovery.join("incoming");
+    p.total_files.store(1,Relaxed);
+    p.total_bytes.store(plan.source_stamp.size,Relaxed);
+    *p.current.lock().unwrap()=plan.source.display().to_string();
+    copy_file(&plan.source,&incoming,plan.source_stamp.size,p)
+        .map_err(|e|format!("Staging failed: {e}. Existing file untouched; work folder: {}",recovery.display()))?;
+    if !plan.unchanged() || !replace_stamp(&incoming).is_some_and(|s|s.size==plan.source_stamp.size) || !p.begin_finalize(){
+        return Err(format!("Replacement cancelled or files changed. Original destination untouched; staged copy: {}",incoming.display()))
+    }
+    rename_without_replace(&plan.target,&previous).map_err(|e|format!("Could not preserve original: {e}. Staged copy: {}",incoming.display()))?;
+    // Check the file actually moved to backup. A change at the original name
+    // between the last check and rename is kept, never discarded.
+    let installed=if replace_stamp(&previous).as_ref()!=Some(&plan.target_stamp){
+        Err("Existing destination changed during replacement".to_owned())
+    }else{
+        rename_without_replace(&incoming,&plan.target).map_err(|e|format!("Could not install staged copy: {e}"))
+    };
+    if let Err(e)=installed{
+        return match rename_without_replace(&previous,&plan.target){
+            Ok(())=>Err(format!("{e}. Original restored. Staged copy: {}",incoming.display())),
+            Err(rollback)=>Err(format!("{e}. Could not restore original name: {rollback}. Previous file preserved at {}; staged file at {}.",previous.display(),incoming.display())),
+        }
+    }
+    p.files.store(1,Relaxed);
+    Ok(previous)
+}
+
 /// All filesystem moves and copies use the same job/popup. Plain writable
 /// destinations get WinRust conflict choices before anything is copied.
 /// Protected or non-filesystem operations retain system confirmation.
@@ -490,7 +592,15 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
         let conflict_count = if native { from.len()-can_copy.len() } else { 0 };
         if conflict_count>0 {
             use crate::transfer_popup::ConflictChoice;
-            let action=crate::transfer_popup::ask_conflict(p.clone(),conflict_count,from.len(),to.clone());
+            let replacement=ReplacePlan::new(&from,&to,moving);
+            let action=crate::transfer_popup::ask_conflict(p.clone(),conflict_count,from.len(),to.clone(),replacement.is_some());
+            if action==ConflictChoice::ReplaceBackup {
+                let plan=replacement.ok_or("Native replacement is unavailable for this selection.")?;
+                p.pausable.store(true,Relaxed);
+                let backup=replace_copy(&plan,p)?;
+                crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("File replaced. Previous file: {}",backup.display()));
+                return Ok(())
+            }
             if p.cancelled() || action==ConflictChoice::Cancel {return Err("File operation cancelled; no items changed.".into())}
             if action!=ConflictChoice::SystemReview {
                 let keep=action==ConflictChoice::KeepBoth;
@@ -868,6 +978,38 @@ mod tests {
         assert_eq!(fs::read(to.join("x.txt")).unwrap(),b"existing");
         assert_eq!(fs::read(to.join("x (2).txt")).unwrap(),b"source");
         let _=fs::remove_dir_all(&d);
+    }
+
+
+    #[test]
+    fn native_replace_preserves_original_and_source() {
+        let d=tmp("native-replace");
+        fs::create_dir(d.join("out")).unwrap();
+        let src=d.join("x.txt");let dst=d.join("out/x.txt");
+        fs::write(&src,b"new").unwrap();fs::write(&dst,b"old").unwrap();
+        let plan=ReplacePlan::new(std::slice::from_ref(&src),&d.join("out"),false).unwrap();
+        let backup=replace_copy(&plan,&Progress::new("Copy".into())).unwrap();
+        assert_eq!(fs::read(&src).unwrap(),b"new");
+        assert_eq!(fs::read(&dst).unwrap(),b"new");
+        assert_eq!(fs::read(&backup).unwrap(),b"old");
+        let _=fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn replace_rejects_same_file_cut_late_change_and_cancel() {
+        let d=tmp("replace-guards");fs::create_dir(d.join("out")).unwrap();
+        let src=d.join("x.txt");let dst=d.join("out/x.txt");
+        fs::write(&src,b"new").unwrap();fs::write(&dst,b"old").unwrap();
+        assert!(ReplacePlan::new(std::slice::from_ref(&src),&d,false).is_none());
+        assert!(ReplacePlan::new(std::slice::from_ref(&src),&d.join("out"),true).is_none());
+        let plan=ReplacePlan::new(std::slice::from_ref(&src),&d.join("out"),false).unwrap();
+        let p=Progress::new("Copy".into());p.request_cancel();
+        assert!(replace_copy(&plan,&p).is_err());assert_eq!(fs::read(&dst).unwrap(),b"old");
+        fs::write(&dst,b"changed content").unwrap();
+        assert!(replace_copy(&plan,&Progress::new("Copy".into())).is_err());
+        assert_eq!(fs::read(&dst).unwrap(),b"changed content");
+        assert_eq!(fs::read(&src).unwrap(),b"new");
+        let _=fs::remove_dir_all(d);
     }
 
     #[test]

@@ -11,20 +11,26 @@ replace the signed latest release until all required acceptance gates pass.
   inspect real frames on Windows with custom and native renderer, no ghost/black
   frame, no dropped animation or abrupt geometry change.
 - [ ] File conflict UI: first increment handles Keep both, Skip and Cancel
-  for writable filesystem paths. Native, recoverable replacement and nested
-  folder conflict review still required; protected/virtual operations continue
+  for writable filesystem paths. Native replacement now stages a single ordinary local COPY, keeps the old file
+  in a uniquely named recovery folder, checks identity before replacement and
+  never overwrites on final rename/rollback. Folder merges, multi-item and cut
+  replacement still require native recovery and nested conflict review; protected/virtual operations continue
   to use Windows confirmations. A same-volume resolved rename has no Explorer
   undo entry. Test duplicate roots, a late arrival, same folder, cancel, and
   mixed-volume moves on Windows.
 - [ ] Transfer progress parity: real bytes/time, pause/resume, safely queue
   jobs and reopen via status bar; distinguish system estimates from true speed.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
-  versions and sharing with capability/permission checks.
+  versions and sharing with capability/permission checks. General now edits
+  Hidden, file Read-only, Archive and System without changing the other flags;
+  ACL/timestamps, snapshot enumeration and share management are not complete.
 - [ ] MTP/PTP browsing and transfer (requires physical phone).
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;
-  alternate credentials use the opt-in system wizard. Discovery, unmapping UI
-  and real authenticated SMB testing remain outstanding.
+  alternate credentials use the opt-in system wizard. Explicit Discover uses
+  Windows network providers (connected, remembered and available disk shares),
+  with bounded enumeration on a background thread. Unmapping UI and real
+  authenticated SMB testing remain outstanding; discovery may be incomplete.
 - [ ] Safe removal: first increment uses Configuration Manager with an exact
   removable-disk match, refuses the Windows disk, multi-letter devices and
   active transfers, displays PnP rejection; never force removal or disable

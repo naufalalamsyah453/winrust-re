@@ -18,6 +18,14 @@ const PAGE: usize = 9;
 const NAME: Id = 20;
 const APPLY: Id = 21;
 const DEFAULT_APPS: Id = 22;
+const ARCHIVE:Id=23;
+const SYSTEM:Id=24;
+const EDITABLE_FLAGS:u32=0x27;
+fn attribute_change(current:u32,original:u32,desired:u32,dir:bool)->u32{
+    let mask=(original^desired)&(if dir{EDITABLE_FLAGS&!1}else{EDITABLE_FLAGS});
+    let a=(current&0x3127&!mask)|(desired&mask);
+    if a==0{0x80}else{a}
+}
 fn row(k: &str, v: impl Into<String>) -> (String,String) {(k.into(),v.into())}
 fn bytes(n: u64) -> String {format!("{} ({} bytes)",crate::size_text(n),n)}
 fn label(p: &Path)->String {p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()}
@@ -161,7 +169,7 @@ impl Props{
     fn refresh(&mut self){
         self.meta=std::fs::symlink_metadata(&self.path).ok();
         self.name.set_text(&label(&self.path));self.extension_confirm=None;
-        self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&3);self.flags=self.original_flags;
+        self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&EDITABLE_FLAGS);self.flags=self.original_flags;
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.allocation=self.meta.as_ref().filter(|m|m.is_file()&&m.file_attributes()&0x400==0).and_then(|_|allocated(&self.path));
         self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=security(&self.path);self.sharing=sharing(&self.path);
@@ -177,7 +185,7 @@ impl Props{
                 row("Size",if dir{self.scan.as_ref().map_or(if self.scanning{"Calculating…".into()}else{"Not calculated".into()},|s|format!("{}{}",bytes(s.bytes),if s.skipped>0{" (partial)"}else{""}))}else{bytes(m.len())}),
                 row("Size on disk",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|format!("{}{}",bytes(s.allocated),if s.unknown>0||s.skipped>0{" (partial)"}else{""}))}else{self.allocation.map_or("Unavailable".into(),bytes)}),
                 row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time())),
-                row("Attributes",if dir{"Folder read-only flag is not a permission".into()}else{attrs((a&!3)|self.flags)})],
+                row("Attributes",attrs((a&!EDITABLE_FLAGS)|self.flags))],
             1=>{let mut r=vec![row("Full path",self.path.display().to_string()),row("Name",label(&self.path)),row("Extension",self.path.extension().map_or("—".into(),|s|s.to_string_lossy().into_owned())),row("Logical bytes",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|s.bytes.to_string())}else{m.len().to_string()}),row("Attributes",attrs(a)),row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time()))];r.extend(self.details.clone());r},
             2=>self.security.clone(),
             3=>self.sharing.clone(),
@@ -218,10 +226,9 @@ impl Props{
         if flags!=original{
             let Some(m)=std::fs::symlink_metadata(&self.path).ok()else{cx.toast("File no longer available.",None);return};
             if m.file_attributes()&0x400!=0{cx.toast("Reparse point attributes are not edited.",None);return}
-            // Preserve supported flags not controlled by this UI, especially
-            // system/archive, and preserve directory read-only semantics.
-            let mask=if m.is_dir(){2}else{3};
-            let mut a=(m.file_attributes()&0x3127&!mask)|(flags&mask);if a==0{a=0x80}
+            // Apply only explicitly changed flags; do not revert unrelated
+            // external updates or directory read-only semantics.
+            let a=attribute_change(m.file_attributes(),original,flags,m.is_dir());
             if unsafe{SetFileAttributesW(wide_os(&self.path).as_ptr(),a)}==0{
                 cx.toast(format!("Attributes not saved: {}",std::io::Error::last_os_error()),None);return
             }
@@ -257,10 +264,12 @@ impl App for Props{
             if reserve>0.0{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
         }
         if self.tab==0&&self.editable(){
-            let y=346.0;let bw=(w-35.0)/2.0;
+            let y=346.0;let bw=(w-30.0)/4.0;
             if !self.folder(){button(c,f,READONLY,Rect::new(12.0,y,bw,28.0),if self.flags&1!=0{"☑ Read-only"}else{"☐ Read-only"},Kind::Quiet);}
-            else{button(c,f,CALC,Rect::new(12.0,y,bw,28.0),if self.scanning{"Calculating…"}else{"Recalculate size"},Kind::Quiet);}
-            button(c,f,HIDDEN,Rect::new(17.0+bw,y,bw,28.0),if self.flags&2!=0{"☑ Hidden"}else{"☐ Hidden"},Kind::Quiet);
+            else{button(c,f,CALC,Rect::new(12.0,y,bw,28.0),if self.scanning{"Counting…"}else{"Recalculate"},Kind::Quiet);}
+            button(c,f,HIDDEN,Rect::new(14.0+bw,y,bw,28.0),if self.flags&2!=0{"☑ Hidden"}else{"☐ Hidden"},Kind::Quiet);
+            button(c,f,ARCHIVE,Rect::new(16.0+2.0*bw,y,bw,28.0),if self.flags&32!=0{"☑ Archive"}else{"☐ Archive"},Kind::Quiet);
+            button(c,f,SYSTEM,Rect::new(18.0+3.0*bw,y,bw,28.0),if self.flags&4!=0{"☑ System"}else{"☐ System"},Kind::Quiet);
         }else if pages>1{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
             c.text_fit(&format!("{} / {} · Read-only",self.page+1,pages),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
@@ -280,7 +289,7 @@ impl App for Props{
             REFRESH=>{self.refresh();self.start_scan();},
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT=>self.page=(self.page+1).min(self.rows().len().div_ceil(PAGE).max(1)-1),
-            READONLY=>self.toggle(1),HIDDEN=>self.toggle(2),
+            READONLY=>self.toggle(1),HIDDEN=>self.toggle(2),ARCHIVE=>self.toggle(32),SYSTEM=>self.toggle(4),
             CALC if !self.scanning=>self.start_scan(),
             APPLY=>self.apply(cx),
             DEFAULT_APPS=>{
@@ -315,3 +324,11 @@ mod tests{use super::*;#[test]fn flags_are_not_guessed(){assert_eq!(attrs(3),"Re
 #[cfg(test)]
 #[test]
 fn property_rename_rejects_path_components(){for n in ["", ".", "..", "a/b", "a\\b", "a:", "a.", "a "]{assert!(!valid_name(n),"{n}");}assert!(valid_name("New name.txt"));}
+
+#[cfg(test)]
+#[test]fn attribute_edits_preserve_other_flags(){
+    assert_eq!(attribute_change(0x2020,0,2,false),0x2022);
+    assert_eq!(attribute_change(1,1,0,true),1);
+    assert_eq!(attribute_change(32,32,0,false),0x80);
+    assert_eq!(attribute_change(2,0,4,false),6);
+}
