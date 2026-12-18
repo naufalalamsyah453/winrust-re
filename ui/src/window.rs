@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, GCS_RESULTREADSTR, GCS_RESULTSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -209,6 +209,8 @@ pub(crate) struct Host {
     shadow_shown: bool,
     // Freeze tile decoration only during a native edge resize; settle once on release.
     resize_tiled: Option<bool>,
+    // Our vertical drag on a side tile starts before Win32 can unsnap it.
+    vertical_resize: Option<VerticalResize>,
     /// While an initial show or a taskbar restore is awaiting its first
     /// committed frame, the separate shadow must remain hidden too.
     presentation_blocked: bool,
@@ -323,6 +325,47 @@ fn half_tile(client: RECT, work: RECT) -> bool {
             || (right && !left && client.left > work.left && client.left < work.right))
 }
 
+/// Single-axis resize from the actual outer rectangle, in physical screen
+/// pixels. The visible opposite edge is preserved by keeping its outer edge
+/// fixed; the normal custom non-client insets stay unchanged.
+#[derive(Clone, Copy)]
+struct VerticalResize {
+    start: RECT,
+    cursor_y: i32,
+    top: bool,
+    min_height: i32,
+    limit: i32,
+}
+
+impl VerticalResize {
+    fn rect(self, y: i32) -> RECT {
+        let mut r = self.start;
+        let dy = y.saturating_sub(self.cursor_y);
+        if self.top {
+            r.top = r.top.saturating_add(dy)
+                .max(self.limit).min(r.bottom - self.min_height);
+        } else {
+            r.bottom = r.bottom.saturating_add(dy)
+                .min(self.limit).max(r.top + self.min_height);
+        }
+        r
+    }
+}
+
+/// Do not take over normal floating windows or the horizontal snap divider.
+/// Also handle the next drag of a vertically shortened side tile, where only
+/// the opposite vertical edge is still flush with the work area.
+fn side_anchored_vertical(client: RECT, work: RECT, top: bool) -> bool {
+    let near = |a: i32, b: i32| (a - b).abs() <= 1;
+    let left = near(client.left, work.left) && client.right > work.left && client.right < work.right;
+    let right = near(client.right, work.right) && client.left > work.left && client.left < work.right;
+    (left || right) && if top {
+        near(client.bottom, work.bottom) && client.top >= work.top - 1
+    } else {
+        near(client.top, work.top) && client.bottom <= work.bottom + 1
+    }
+}
+
 fn monitor_work(hwnd: HWND) -> Option<RECT> {
     let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
     mi.cbSize = size_of::<MONITORINFO>() as u32;
@@ -334,6 +377,65 @@ fn tiled(hwnd: HWND) -> bool {
     let (x, y) = client_origin(hwnd);
     let (w, h) = client_px(hwnd);
     half_tile(RECT { left: x, top: y, right: x + w, bottom: y + h }, work)
+}
+
+/// Build the drag before invoking DefWindowProc's snap/restore sizing loop.
+/// The work-area limit uses the measured client-to-outer inset, rather than a
+/// hard-coded frame size, including the invisible bottom resize border.
+pub(crate) fn start_vertical_resize(hwnd: HWND, top: bool, cursor_y: i32) -> bool {
+    let Some(work) = monitor_work(hwnd) else { return false };
+    let (x, y) = client_origin(hwnd);
+    let (w, height) = client_px(hwnd);
+    let client = RECT { left: x, top: y, right: x + w, bottom: y + height };
+    if !side_anchored_vertical(client, work, top) { return false; }
+    let mut outer: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut outer) } == 0 { return false; }
+    let started = with(hwnd, |h| {
+        if h.stand != Stand::Normal || h.core.app.fixed_size().is_some()
+            || h.core.app.popup() || h.vertical_resize.is_some() || is_zoomed(hwnd)
+            || unsafe { IsIconic(hwnd) != 0 } || w <= 0 || height <= 0 {
+            return false;
+        }
+        let (_, min_client) = responsive_min_px(h.core.app.min_size(), h.dpi.max(1) as f32 / 96.0, Some(work));
+        let outer_height = outer.bottom - outer.top;
+        let inset = (outer_height - height).max(0);
+        // Never jump to a larger minimum than the already visible tile.
+        let min_height = (min_client + inset).min(outer_height).max(1);
+        let limit = if top {
+            (work.top + outer.top - client.top).min(outer.top)
+        } else {
+            (work.bottom + outer.bottom - client.bottom).max(outer.bottom)
+        };
+        h.resize_tiled = None;
+        h.vertical_resize = Some(VerticalResize { start: outer, cursor_y, top, min_height, limit });
+        true
+    }) == Some(true);
+    if started { unsafe { KillTimer(hwnd, T_RESHOW); } }
+    started
+}
+
+fn position_vertical_resize(hwnd: HWND, r: RECT) -> bool {
+    let mut current: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut current) } == 0 { return false; }
+    if (r.left, r.top, r.right, r.bottom) == (current.left, current.top, current.right, current.bottom) {
+        return true;
+    }
+    // No Host borrow across SetWindowPos; WM_SIZE paints the new viewport.
+    unsafe { SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+        SWP_NOZORDER | SWP_NOACTIVATE) != 0 }
+}
+
+pub(crate) fn move_vertical_resize(hwnd: HWND, y: i32) -> bool {
+    let Some(drag) = with(hwnd, |h| h.vertical_resize).flatten() else { return false };
+    position_vertical_resize(hwnd, drag.rect(y))
+}
+
+pub(crate) fn finish_vertical_resize(hwnd: HWND, cancel: bool) -> bool {
+    let Some(drag) = with(hwnd, |h| h.vertical_resize.take()).flatten() else { return false };
+    if cancel { let _ = position_vertical_resize(hwnd, drag.start); }
+    // Clear first; ReleaseCapture synchronously sends WM_CAPTURECHANGED.
+    unsafe { if GetCapture() == hwnd { ReleaseCapture(); } }
+    true
 }
 
 /// Minimum physical client size must never forbid the smaller of a monitor's two half-screen tiles.
@@ -1006,7 +1108,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     if msg == WM_PRESENT_REFRESH {
         // This message never activates, shows or moves a window.
         if unsafe { GetForegroundWindow() == hwnd } {
-            event(hwnd, |h| { h.reshow(); None });
+            event(hwnd, |h| {
+                if h.resize_tiled.is_none() && h.vertical_resize.is_none() { h.reshow(); }
+                None
+            });
         }
         return 0;
     }
@@ -1153,6 +1258,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SIZE => {
             let minimized = wp as u32 == SIZE_MINIMIZED;
+            if minimized { finish_vertical_resize(hwnd, false); }
             event(hwnd, |h| {
                 if minimized {
                     h.restore_rebuild = h.composed;
@@ -1194,6 +1300,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return result;
         }
         WM_SHOWWINDOW => {
+            if wp == 0 { finish_vertical_resize(hwnd, false); }
             if wp != 0 {
                 unsafe { SetTimer(hwnd, T_RESHOW, 40, None) };
             } else {
@@ -1209,12 +1316,41 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_DPICHANGED => {
+            finish_vertical_resize(hwnd, false);
             // SAFETY: lParam points to the rectangle Windows suggests for the new DPI.
             let r = unsafe { *(lp as *const RECT) };
             let dpi = (wp & 0xffff) as u32;
             with(hwnd, |h| h.set_dpi(dpi));
             // SAFETY: our own window, made with no borrow of the host held (it sends WM_SIZE, which draws the frame).
             unsafe { SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+            return 0;
+        }
+        WM_MOUSEMOVE if with(hwnd, |h| h.vertical_resize.is_some()) == Some(true) => {
+            // Physical screen coordinates are independent of the moving client
+            // origin. Coalesced mouse messages use the latest cursor position.
+            let mut p: POINT = unsafe { std::mem::zeroed() };
+            unsafe {
+                if GetCursorPos(&mut p) != 0 { move_vertical_resize(hwnd, p.y); }
+                SetCursor(cursor_handle(Cursor::SizeNS));
+            }
+            return 0;
+        }
+        WM_LBUTTONUP if with(hwnd, |h| h.vertical_resize.is_some()) == Some(true) => {
+            let mut p: POINT = unsafe { std::mem::zeroed() };
+            if unsafe { GetCursorPos(&mut p) } != 0 { move_vertical_resize(hwnd, p.y); }
+            finish_vertical_resize(hwnd, false);
+            return 0;
+        }
+        WM_RBUTTONDOWN if with(hwnd, |h| h.vertical_resize.is_some()) == Some(true) => {
+            finish_vertical_resize(hwnd, true);
+            return 0;
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            finish_vertical_resize(hwnd, false);
+        }
+        WM_KEYDOWN if wp as u32 == u32::from(VK_ESCAPE)
+            && with(hwnd, |h| h.vertical_resize.is_some()) == Some(true) => {
+            finish_vertical_resize(hwnd, true);
             return 0;
         }
         WM_MOUSEMOVE => {
@@ -1283,6 +1419,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // the maximize button belongs to Windows' hit test, so its press and release arrive as non-client messages; the system's
         // own handling would draw its old button and run a modal loop, so both are ours
+        WM_NCLBUTTONDOWN if wp as u32 == HTTOP || wp as u32 == HTBOTTOM => {
+            let (_, y) = xy(lp);
+            if start_vertical_resize(hwnd, wp as u32 == HTTOP, y) {
+                unsafe { SetCapture(hwnd); }
+                if unsafe { GetCapture() } == hwnd {
+                    unsafe { SetCursor(cursor_handle(Cursor::SizeNS)); }
+                    return 0;
+                }
+                finish_vertical_resize(hwnd, false);
+            }
+            // Floating windows, corners and the horizontal divider remain
+            // under the ordinary Win32 sizing and snap machinery.
+        }
         WM_NCLBUTTONDOWN if wp as u32 == HTMAXBUTTON => {
             event(hwnd, |h| {
                 h.core.set_press(Some(WIN_MAX));
@@ -1408,6 +1557,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 None
             });
         }
+        WM_SETCURSOR if with(hwnd, |h| h.vertical_resize.is_some()) == Some(true) => {
+            unsafe { SetCursor(cursor_handle(Cursor::SizeNS)); }
+            return 1;
+        }
         WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
             if let Some(c) = with(hwnd, |h| {
                 let c = h.core.cursor();
@@ -1436,7 +1589,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             // SAFETY: these timers are one-shot.
             if id == T_RESHOW {
                 unsafe { KillTimer(hwnd, T_RESHOW) };
-                event(hwnd, |h| { if h.resize_tiled.is_none() { h.reshow(); } None });
+                event(hwnd, |h| { if h.resize_tiled.is_none() && h.vertical_resize.is_none() { h.reshow(); } None });
             } else if id == T_POPUP {
                 let buttons=popup_mouse();
                 let outside=popup_outside(hwnd);
@@ -1537,6 +1690,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT::from(ok);
         }
         WM_DESTROY => {
+            finish_vertical_resize(hwnd, false);
             // SAFETY: the marker belongs to this window.
             unsafe {
                 RemovePropW(hwnd, wide("WinRust.ClientFrame").as_ptr());
@@ -1731,6 +1885,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             shadow_key: (0, 0, 0, 0, 0),
             shadow_shown: false,
             resize_tiled: None,
+            vertical_resize: None,
             presentation_blocked: false,
             popup_buttons: popup_mouse(),
             popup_epoch: 0,
@@ -2064,5 +2219,50 @@ mod popup_tests {
         let r=RECT{left:-1920,top:0,right:0,bottom:1100};
         assert_eq!(popup_rect(r,(1000,800)),(-1460,150,1000,800));
         assert_eq!(popup_rect(r,(4000,3000)),(-1908,12,1896,1076));
+    }
+}
+
+#[cfg(test)]
+mod vertical_resize_tests {
+    use super::*;
+
+    fn tuple(r: RECT) -> (i32, i32, i32, i32) { (r.left, r.top, r.right, r.bottom) }
+
+    #[test]
+    fn top_and_bottom_keep_the_other_three_outer_edges() {
+        // Negative monitor origin, taskbar at top, 12 px invisible bottom inset.
+        let start = RECT { left: -1933, top: 40, right: -948, bottom: 1052 };
+        let top = VerticalResize { start, cursor_y: 43, top: true, min_height: 480, limit: 40 };
+        for dy in [1, 38, 100, 40, 0] {
+            assert_eq!(tuple(top.rect(43 + dy)), (-1933, 40 + dy, -948, 1052));
+        }
+        assert_eq!(tuple(top.rect(-500)), tuple(start));
+        assert_eq!(tuple(top.rect(5000)), (-1933, 572, -948, 1052));
+        let bottom = VerticalResize { start, cursor_y: 1039, top: false, min_height: 480, limit: 1052 };
+        for dy in [-1, -38, -100, -40, 0] {
+            assert_eq!(tuple(bottom.rect(1039 + dy)), (-1933, 40, -948, 1052 + dy));
+        }
+        assert_eq!(tuple(bottom.rect(3000)), tuple(start));
+        assert_eq!(tuple(bottom.rect(-5000)), (-1933, 40, -948, 520));
+    }
+
+    #[test]
+    fn only_side_tiles_and_their_shortened_anchored_descendants_use_the_path() {
+        let work = RECT { left: -1921, top: 40, right: 0, bottom: 1040 };
+        let left = RECT { left: -1921, top: 40, right: -700, bottom: 1040 };
+        let right = RECT { left: -700, top: 40, right: 0, bottom: 1040 };
+        for tile in [left, right] {
+            assert!(side_anchored_vertical(tile, work, true));
+            assert!(side_anchored_vertical(tile, work, false));
+            let shortened_top = RECT { top: 140, ..tile };
+            assert!(side_anchored_vertical(shortened_top, work, true));
+            assert!(!side_anchored_vertical(shortened_top, work, false));
+            let shortened_bottom = RECT { bottom: 940, ..tile };
+            assert!(side_anchored_vertical(shortened_bottom, work, false));
+            assert!(!side_anchored_vertical(shortened_bottom, work, true));
+        }
+        assert!(!side_anchored_vertical(work, work, true));
+        assert!(!side_anchored_vertical(RECT { left: -1900, ..left }, work, true));
+        assert!(!side_anchored_vertical(RECT { top: 60, bottom: 900, ..left }, work, true));
     }
 }

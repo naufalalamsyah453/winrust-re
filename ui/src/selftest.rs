@@ -472,6 +472,80 @@ fn check_retained_popup(rep: &mut Report, composed: bool, at: (i32, i32)) {
     rep.check(unsafe { IsWindow(hwnd) == 0 }, "completed job releases even a hidden popup");
 }
 
+/// Drive the same anchored-resize helpers the non-client mouse path uses, on
+/// an actual HWND, without moving the desktop's global mouse cursor in CI.
+fn check_anchored_tile(rep: &mut Report, hwnd: HWND, mode: &str) {
+    use crate::window::{start_vertical_resize, move_vertical_resize, finish_vertical_resize};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) } == 0 {
+        rep.check(false, "query monitor for anchored tile"); return;
+    }
+    let work = mi.rcWork;
+    let original = window_rect(hwnd);
+    let (x, y) = client_origin(hwnd);
+    let (w, h) = client_size(hwnd);
+    let tuple = |r: RECT| (r.left, r.top, r.right, r.bottom);
+    let place = |r: RECT| unsafe {
+        SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right-r.left, r.bottom-r.top, SWP_NOZORDER | SWP_NOACTIVATE) != 0
+    };
+    let visible = || {
+        let (x,y) = client_origin(hwnd);
+        let (w,h) = client_size(hwnd);
+        (x,y,x+w,y+h)
+    };
+    let mid = work.left + (work.right - work.left)/2;
+    let tile = RECT {
+        left: work.left + original.left - x,
+        top: work.top + original.top - y,
+        right: mid + original.right - (x+w),
+        bottom: work.bottom + original.bottom - (y+h),
+    };
+    let placed = place(tile);
+    let initial = window_rect(hwnd);
+    let initial_client = visible();
+    let is_tile = with(hwnd, |h| h.core.tiled && h.presentation_ready()) == Some(true);
+    rep.check(placed && initial_client == (work.left,work.top,mid,work.bottom) && is_tile,
+        &format!("{mode}: anchored resize initial tile flush with work area"));
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(1) as f32 / 96.0;
+    let min = with(hwnd, |h| h.core.app.min_size().1 * dpi).unwrap_or(380.0);
+    let delta = ((work.bottom-work.top) - min.ceil() as i32).min(48).max(0);
+    if delta < 4 {
+        println!("SKIP {mode}: monitor too short for a meaningful vertical shrink");
+        place(original);
+        return;
+    }
+    // Top drag: verify BOTH outer and visible bottom, with no delayed snap.
+    let down_y = work.top + 2;
+    let started = start_vertical_resize(hwnd, true, down_y);
+    let moved = move_vertical_resize(hwnd, down_y + delta);
+    let shrunk = window_rect(hwnd);
+    rep.check(started && moved && tuple(shrunk) == (initial.left,initial.top+delta,initial.right,initial.bottom)
+        && visible() == (initial_client.0,initial_client.1+delta,initial_client.2,initial_client.3)
+        && with(hwnd, |h| !h.core.tiled && h.presentation_ready()) == Some(true),
+        &format!("{mode}: top drag keeps bottom and other edges fixed, draws immediately"));
+    finish_vertical_resize(hwnd, false);
+    // Release at the smaller height, then re-grab and return to exact tile.
+    rep.check(start_vertical_resize(hwnd, true, down_y+delta)
+        && move_vertical_resize(hwnd, down_y)
+        && tuple(window_rect(hwnd)) == tuple(initial)
+        && visible() == initial_client && with(hwnd, |h| h.core.tiled && h.presentation_ready()) == Some(true),
+        &format!("{mode}: re-grab returns flush, square tile with no bottom gap"));
+    finish_vertical_resize(hwnd, false);
+    // Bottom drag and Escape cancel: top and width never change.
+    let down_y = work.bottom-2;
+    rep.check(start_vertical_resize(hwnd,false,down_y) && move_vertical_resize(hwnd,down_y-delta)
+        && tuple(window_rect(hwnd)) == (initial.left,initial.top,initial.right,initial.bottom-delta)
+        && visible() == (initial_client.0,initial_client.1,initial_client.2,initial_client.3-delta),
+        &format!("{mode}: bottom drag keeps top anchored"));
+    unsafe { SendMessageW(hwnd, WM_KEYDOWN, 0x1b, 0); }
+    rep.check(tuple(window_rect(hwnd)) == tuple(initial) && !move_vertical_resize(hwnd, down_y),
+        &format!("{mode}: Escape restores exact starting geometry and ends drag"));
+    finish_vertical_resize(hwnd, false);
+    place(original);
+}
+
 /// Test real Win32 show/minimize/restore/hide cycles in both backends. The visual
 /// variant must be run on an unlocked interactive desktop: it samples the actual
 /// screen after each transition, rather than treating a valid surface as proof.
@@ -554,6 +628,7 @@ fn restore_ab(visual: bool, demo: Option<fn(&str) -> Box<dyn App>>) -> i32 {
         }
         unsafe { SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0); }
         rep.check(all_ready, &format!("{mode}: every interactive top-edge resize has a matching backing store"));
+        if demo.is_none() { check_anchored_tile(&mut rep, hwnd, mode); }
         for _ in 0..3 {
             unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE); }
             pump(100);
