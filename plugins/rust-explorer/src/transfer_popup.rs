@@ -116,11 +116,11 @@ const REPLACE_BACKUP:Id=35;
 /// Runs on the file job's worker, never the file manager's UI thread.
 /// Closing it, clicking outside, Esc, a creation failure, or a cancelled
 /// progress job all leave the default answer at Cancel.
-pub(crate) fn ask_conflict(p:Arc<Progress>,count:usize,total:usize,to:std::path::PathBuf,replace:bool)->ConflictChoice {
+pub(crate) fn ask_conflict(p:Arc<Progress>,count:usize,total:usize,to:std::path::PathBuf,replace:bool,cross_volume:bool)->ConflictChoice {
     if p.cancelled(){return ConflictChoice::Cancel}
     p.waiting_conflict.store(true,Relaxed);
     let answer=Arc::new(std::sync::Mutex::new(ConflictChoice::Cancel));
-    let _=run(Box::new(ConflictPrompt{p:p.clone(),answer:answer.clone(),count,total,to,replace}),Options{
+    let _=run(Box::new(ConflictPrompt{p:p.clone(),answer:answer.clone(),count,total,to,replace,cross_volume}),Options{
         class:"WinRustFileConflict",size:(560.0,if replace {330.0}else{285.0}),icon:0,place_file:None
     });
     p.conflict_hwnd.store(0,Relaxed);
@@ -137,6 +137,7 @@ struct ConflictPrompt {
     total:usize,
     to:std::path::PathBuf,
     replace:bool,
+    cross_volume:bool,
 }
 impl App for ConflictPrompt {
     fn title(&self)->String{"File name conflict".into()}
@@ -153,16 +154,16 @@ impl App for ConflictPrompt {
         c.text_fit("Items have the same name",Rect::new(20.0,14.0,w-40.0,37.0),Font::new(23.0,600),look::T1,Align::Start);
         c.text_fit(&format!("{} of {} selected items have a conflicting name.",self.count,self.total),Rect::new(20.0,56.0,w-40.0,27.0),look::BODY,look::T1,Align::Start);
         c.text_fit(&self.to.display().to_string(),Rect::new(20.0,84.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("Keep both uses a new name; Skip leaves existing items as they are.",Rect::new(20.0,122.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("Windows review opens system confirmation for individual items.",Rect::new(20.0,151.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(if self.cross_volume{"Cross-volume replacement keeps originals on the source drive."}else{"Keep both uses a new name; Skip leaves existing items as they are."},Rect::new(20.0,122.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(if self.cross_volume{"Source space is not freed. Use Windows review for a normal move."}else{"Windows review opens system confirmation for individual items."},Rect::new(20.0,151.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         let bw=(w-50.0)/2.0;
         let first=if self.replace {h-132.0}else{h-88.0};
         button(c,f,KEEP_BOTH,Rect::new(20.0,first,bw,32.0),"Keep both",Kind::Accent);
         button(c,f,SKIP_CONFLICTS,Rect::new(30.0+bw,first,bw,32.0),"Skip conflicts",Kind::Quiet);
         if self.replace {
-            button(c,f,REPLACE_BACKUP,Rect::new(20.0,h-88.0,bw,32.0),"Replace (keep backups)",Kind::Quiet);
+            button(c,f,REPLACE_BACKUP,Rect::new(20.0,h-88.0,bw,32.0),if self.cross_volume{"Move (keep both backups)"}else{"Replace (keep backups)"},Kind::Quiet);
             button(c,f,REVIEW_SYSTEM,Rect::new(30.0+bw,h-88.0,bw,32.0),"Windows review…",Kind::Quiet);
-            c.text_fit("Previous destinations kept in recovery.",Rect::new(20.0,h-46.0,bw,32.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(if self.cross_volume{"Both drives keep recovery files."}else{"Previous destinations kept in recovery."},Rect::new(20.0,h-46.0,bw,32.0),look::BODY,look::T2,Align::Start);
         }else{
             button(c,f,REVIEW_SYSTEM,Rect::new(20.0,h-46.0,bw,32.0),"Review replacement…",Kind::Quiet);
         }

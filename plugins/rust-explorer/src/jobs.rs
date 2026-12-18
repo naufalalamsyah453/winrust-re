@@ -1130,6 +1130,221 @@ fn replace_files(plan:&ReplacePlan,p:&Progress)->Result<PathBuf,String>{
     Ok(batch.previous_dir)
 }
 
+/// The first native cross-volume conflict replacement is intentionally
+/// bounded to files from one verified source directory on a fixed volume.
+/// Reuse the Copy plan for staging/install/rollback; never ask the same-
+/// volume rename path to move a staged copy back across volumes.
+struct CrossVolumePlan{
+    copy:ReplacePlan,
+    source_parent:PathBuf,
+    source_id:QueueDir,
+}
+impl CrossVolumePlan{
+    fn new(from:&[PathBuf],to:&Path)->Option<Self>{
+        let mut copy=ReplacePlan::new(from,to,false)?;
+        let source_parent=from.first()?.parent()?.to_owned();
+        let source_id=queue_dir(&source_parent)?;
+        if source_id.volume==copy.parent.volume{return None}
+        for entry in &mut copy.entries{
+            let dir=queue_dir(entry.source.parent()?)?;
+            if dir!=source_id||entry.source_stamp.volume!=source_id.volume{return None}
+            entry.source_parent=Some(dir);
+        }
+        let plan=Self{copy,source_parent,source_id};
+        if !plan.unchanged(){return None}
+        Some(plan)
+    }
+    fn source_parent_unchanged(&self)->bool{
+        queue_dir(&self.source_parent).as_ref()==Some(&self.source_id)
+    }
+    fn unchanged(&self)->bool{
+        self.source_parent_unchanged()&&self.copy.unchanged()
+    }
+}
+struct CrossSourceRecovery{
+    folder:PathBuf,
+    identity:QueueDir,
+    slots:Vec<PathBuf>,
+    moved:Vec<bool>,
+}
+impl CrossSourceRecovery{
+    fn unchanged(&self,plan:&CrossVolumePlan)->bool{
+        plan.source_parent_unchanged()&&queue_dir(&self.folder).as_ref()==Some(&self.identity)
+    }
+}
+fn reserve_source_recovery(plan:&CrossVolumePlan)->Result<CrossSourceRecovery,String>{
+    for n in 1..=10_000{
+        if !plan.unchanged(){return Err("Source or destination changed before source recovery preparation.".into())}
+        let name=if n==1{"WinRust cross-volume source backup".to_owned()}else{format!("WinRust cross-volume source backup ({n})")};
+        let folder=plan.source_parent.join(name);
+        match fs::create_dir(&folder){
+            Ok(())=>{
+                let identity=queue_dir(&folder).filter(|d|d.volume==plan.source_id.volume)
+                    .ok_or_else(||format!("Cannot verify source recovery folder: {}",folder.display()))?;
+                let slots=(0..plan.copy.entries.len()).map(|i|folder.join(format!("{:04}.file",i+1))).collect();
+                let recovery=CrossSourceRecovery{folder,identity,slots,moved:vec![false;plan.copy.entries.len()]};
+                if !recovery.unchanged(plan){return Err("Source recovery folder changed.".into())}
+                return Ok(recovery)
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(format!("Cannot reserve source recovery: {e}")),
+        }
+    }
+    Err("No available source recovery folder name.".into())
+}
+/// Before installing any destination or moving any original source, compare
+/// the primary data streams, flush the staged copy and guard against writes
+/// during comparison. Alternate streams/security metadata are not claimed
+/// as verified; the source object remains in recovery for that reason too.
+fn verify_cross_copy(entry:&ReplaceEntry,staged:&StagedEntry,p:&Progress)->Result<(),String>{
+    use std::{io::Read,os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    if !p.wait_copy()||!entry.unchanged()||replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp){
+        return Err("Cross-volume verification cancelled or an item changed.".into())
+    }
+    *p.current.lock().unwrap()=format!("Verifying {}",entry.source.display());
+    let mut source=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&entry.source)
+        .map_err(|e|format!("Cannot lock source for verification: {e}"))?;
+    let mut dest=fs::OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ).open(&staged.incoming)
+        .map_err(|e|format!("Cannot lock staged copy for verification: {e}"))?;
+    dest.sync_all().map_err(|e|format!("Cannot flush staged copy: {e}"))?;
+    let mut a=vec![0u8;256*1024];
+    let mut b=vec![0u8;256*1024];
+    let mut left=entry.source_stamp.size;
+    while left>0{
+        if !p.wait_copy(){return Err("Cross-volume verification cancelled.".into())}
+        let n=left.min(a.len() as u64) as usize;
+        source.read_exact(&mut a[..n]).map_err(|e|format!("Cannot verify source: {e}"))?;
+        dest.read_exact(&mut b[..n]).map_err(|e|format!("Cannot verify staged file: {e}"))?;
+        if a[..n]!=b[..n]{return Err(format!("Staged file differs from source: {}",entry.source.display()))}
+        left-=n as u64;
+    }
+    if source.read(&mut a[..1]).map_err(|e|e.to_string())?!=0||dest.read(&mut b[..1]).map_err(|e|e.to_string())?!=0{
+        return Err("File length changed during verification.".into())
+    }
+    drop(source);drop(dest);
+    if !p.wait_copy()||!entry.unchanged()||replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp){
+        return Err("File changed after verification or operation cancelled.".into())
+    }
+    Ok(())
+}
+fn write_cross_recovery_map(plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&CrossSourceRecovery)->Result<(),String>{
+    use std::io::Write;
+    let mut map=Vec::new();
+    let format_map=(||->std::io::Result<()>{
+        writeln!(map,"WinRust cross-volume move with retained originals. Planned locations, NOT a record of completed changes.")?;
+        writeln!(map,"The source recovery files are ORIGINAL file objects. Source volume space is not freed. The destination copies were checked for primary stream bytes; other streams and metadata are not independently verified.")?;
+        writeln!(map,"Do not delete recovery files before checking actual data. Restore only into a free name.")?;
+        writeln!(map,"Destination recovery: {}\nSource recovery: {}\n",batch.recovery.display(),recovery.folder.display())?;
+        for (i,entry) in plan.copy.entries.iter().enumerate(){
+            writeln!(map,"Original source: {}\nRetained original: {}\nDestination: {}\nPrevious destination: {}\nStaged copy: {}\n",
+                entry.source.display(),recovery.slots[i].display(),entry.target.display(),
+                if entry.target_stamp.is_some(){batch.entries[i].previous.display().to_string()}else{"(none at confirmation)".into()},
+                batch.entries[i].incoming.display())?;
+        }
+        Ok(())
+    })();
+    format_map.map_err(|e|e.to_string())?;
+    for folder in [&batch.recovery,&recovery.folder]{
+        if !batch.directories_unchanged(&plan.copy)||!recovery.unchanged(plan)||!plan.unchanged(){
+            return Err("A recovery location or reviewed item changed before finalization.".into())
+        }
+        let path=folder.join("Cross-volume move plan.txt");
+        let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&path)
+            .map_err(|e|format!("Cannot create {}: {e}",path.display()))?;
+        f.write_all(&map).and_then(|_|f.sync_all()).map_err(|e|format!("Cannot flush {}: {e}",path.display()))?;
+    }
+    Ok(())
+}
+fn cross_destinations_installed(plan:&CrossVolumePlan,batch:&StagedBatch)->bool{
+    batch.directories_unchanged(&plan.copy)&&plan.copy.entries.iter().zip(&batch.entries).all(|(entry,staged)|
+        staged.installed&&replace_stamp(&entry.target).as_ref()==Some(&staged.stamp)
+            &&entry.target_stamp.as_ref().is_none_or(|old|staged.saved_old&&replace_stamp(&staged.previous).as_ref()==Some(old)))
+}
+fn quarantine_cross_source(plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&mut CrossSourceRecovery,i:usize)->Result<(),String>{
+    let entry=&plan.copy.entries[i];
+    if !cross_destinations_installed(plan,batch)||!recovery.unchanged(plan)
+        ||!entry.source_unchanged()||!destination_free(&recovery.slots[i]){
+        return Err(format!("Source or destination changed before retaining original: {}",entry.source.display()))
+    }
+    // A same-volume no-overwrite rename only. Never delete original data.
+    rename_without_replace(&entry.source,&recovery.slots[i])
+        .map_err(|e|format!("Cannot preserve original {}: {e}",entry.source.display()))?;
+    recovery.moved[i]=true;
+    if replace_stamp(&recovery.slots[i]).as_ref()!=Some(&entry.source_stamp)||!destination_free(&entry.source){
+        return Err(format!("Original or source name changed during retention: {}",entry.source.display()))
+    }
+    Ok(())
+}
+fn rollback_cross_sources(plan:&CrossVolumePlan,recovery:&mut CrossSourceRecovery)->usize{
+    let mut unresolved=0;
+    for i in (0..recovery.moved.len()).rev(){
+        if !recovery.moved[i]{continue}
+        let entry=&plan.copy.entries[i];
+        if !recovery.unchanged(plan)||!entry.source_parent_unchanged()
+            ||replace_stamp(&recovery.slots[i]).as_ref()!=Some(&entry.source_stamp)
+            ||!destination_free(&entry.source)
+            ||rename_without_replace(&recovery.slots[i],&entry.source).is_err(){
+            unresolved+=1;continue
+        }
+        recovery.moved[i]=false;
+        if !entry.source_unchanged(){unresolved+=1}
+    }
+    unresolved
+}
+fn cross_move_failure(plan:&CrossVolumePlan,batch:&mut StagedBatch,recovery:&mut CrossSourceRecovery,reason:&str)->String{
+    let unresolved=rollback_cross_sources(plan,recovery);
+    // Do not remove any installed copy while an original is unverified or
+    // cannot be returned to its exact source name. Both volumes retain data.
+    let result=if unresolved==0&&plan.copy.entries.iter().all(ReplaceEntry::source_unchanged){
+        let dest_unresolved=rollback_staged(&plan.copy,batch);
+        if dest_unresolved==0{"Completed changes rolled back.".into()}else{format!("{dest_unresolved} destination item(s) require review.")}
+    }else{
+        format!("Source restoration uncertain ({unresolved} unresolved rename(s)); installed destination copies kept for review.")
+    };
+    format!("{reason}. {result} Destination recovery: {}. Source recovery: {}",batch.recovery.display(),recovery.folder.display())
+}
+fn replace_cross_volume(plan:&CrossVolumePlan,p:&Progress)->Result<(PathBuf,PathBuf),String>{
+    let mut batch=stage_replacement(&plan.copy,p)?;
+    for (entry,staged) in plan.copy.entries.iter().zip(&batch.entries){
+        if !batch.directories_unchanged(&plan.copy){
+            return Err(format!("Destination recovery changed: {}",batch.recovery.display()))
+        }
+        verify_cross_copy(entry,staged,p)
+            .map_err(|e|format!("{e}. Originals untouched by WinRust. Destination recovery: {}",batch.recovery.display()))?;
+    }
+    if !p.wait_copy()||!plan.unchanged(){
+        return Err(format!("Operation cancelled or files changed. Originals untouched by WinRust. Destination recovery: {}",batch.recovery.display()))
+    }
+    let mut recovery=reserve_source_recovery(plan)
+        .map_err(|e|format!("{e}. Originals untouched by WinRust. Destination recovery: {}",batch.recovery.display()))?;
+    write_cross_recovery_map(plan,&batch,&recovery)
+        .map_err(|e|format!("{e}. Originals untouched by WinRust. Recovery: {} and {}",batch.recovery.display(),recovery.folder.display()))?;
+    if !plan.unchanged()||!batch.directories_unchanged(&plan.copy)||!recovery.unchanged(plan)||!p.begin_finalize(){
+        return Err(format!("Operation cancelled or items changed before finalization. Originals untouched by WinRust. Recovery: {} and {}",batch.recovery.display(),recovery.folder.display()))
+    }
+    for i in 0..plan.copy.entries.len(){
+        *p.current.lock().unwrap()=format!("Installing {}",plan.copy.entries[i].target.display());
+        if let Err(e)=install_staged(&plan.copy,&mut batch,i){
+            return Err(cross_move_failure(plan,&mut batch,&mut recovery,&e))
+        }
+    }
+    for i in 0..plan.copy.entries.len(){
+        *p.current.lock().unwrap()=format!("Retaining original {}",plan.copy.entries[i].source.display());
+        if let Err(e)=quarantine_cross_source(plan,&batch,&mut recovery,i){
+            p.files.store(0,Relaxed);
+            return Err(cross_move_failure(plan,&mut batch,&mut recovery,&e))
+        }
+        p.files.fetch_add(1,Relaxed);
+    }
+    if !cross_destinations_installed(plan,&batch)||!recovery.unchanged(plan)||plan.copy.entries.iter().enumerate().any(|(i,entry)|
+        !entry.source_parent_unchanged()||!destination_free(&entry.source)||replace_stamp(&recovery.slots[i]).as_ref()!=Some(&entry.source_stamp)){
+        p.files.store(0,Relaxed);
+        return Err(cross_move_failure(plan,&mut batch,&mut recovery,"Source or destination changed after cross-volume move"))
+    }
+    Ok((batch.recovery,recovery.folder))
+}
+
 /// All filesystem moves and copies use the same job/popup. Plain writable
 /// destinations get WinRust conflict choices before anything is copied.
 /// Protected or non-filesystem operations retain system confirmation.
@@ -1155,6 +1370,7 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
         if conflict_count>0 {
             use crate::transfer_popup::ConflictChoice;
             let replacement=ReplacePlan::new(&from,&to,moving).filter(|plan|plan.conflicts()==conflict_count);
+            let cross=if moving&&replacement.is_none(){CrossVolumePlan::new(&from,&to).filter(|p|p.copy.conflicts()==conflict_count)}else{None};
             let merge=if from.len()==1{ReplacePlan::for_merge_operation(&from[0],&to,moving,p)}else{None};
             let action=if let Some(mut plan)=merge{
                 use crate::transfer_popup::MergeChoice;
@@ -1177,8 +1393,14 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
                     MergeChoice::SystemReview=>ConflictChoice::SystemReview,
                     MergeChoice::Cancel=>ConflictChoice::Cancel,
                 }
-            }else{crate::transfer_popup::ask_conflict(p.clone(),conflict_count,from.len(),to.clone(),replacement.is_some())};
+            }else{crate::transfer_popup::ask_conflict(p.clone(),conflict_count,from.len(),to.clone(),replacement.is_some()||cross.is_some(),cross.is_some())};
             if action==ConflictChoice::ReplaceBackup {
+                if let Some(plan)=cross{
+                    p.pausable.store(true,Relaxed);
+                    let (dest,src)=replace_cross_volume(&plan,p)?;
+                    crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("Move completed. Original source retained (space not freed): {}. Previous destination: {}",src.display(),dest.display()));
+                    return Ok(())
+                }
                 let plan=replacement.ok_or("Native replacement is unavailable for this selection.")?;
                 p.pausable.store(!plan.moving,Relaxed);
                 let backup=replace_files(&plan,p)?;
@@ -1697,6 +1919,175 @@ mod tests {
         assert_eq!(fs::read(&from[0]).unwrap(),b"source");
         assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old");
         drop(lock);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    // Run the actual staging, install, quarantine and recovery protocol
+    // on a single Windows test volume. The production constructor separately
+    // requires distinct actual volume serials and one shared source parent.
+    fn cross_protocol_fixture(from:&[PathBuf],to:&Path)->CrossVolumePlan{
+        let mut copy=ReplacePlan::new(from,to,false).unwrap();
+        let source_parent=from[0].parent().unwrap().to_owned();
+        let source_id=queue_dir(&source_parent).unwrap();
+        for e in &mut copy.entries{e.source_parent=Some(queue_dir(e.source.parent().unwrap()).unwrap());}
+        CrossVolumePlan{copy,source_parent,source_id}
+    }
+
+    #[test]
+    fn cross_volume_move_protocol_preserves_originals_and_previous_destination(){
+        let d=tmp("cross-full");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a"),src.join("b")];
+        fs::write(&from[0],b"new a").unwrap();fs::write(&from[1],b"new b").unwrap();
+        fs::write(dst.join("a"),b"old a").unwrap();fs::write(dst.join("unrelated"),b"keep").unwrap();
+        assert!(CrossVolumePlan::new(&from,&dst).is_none(),"same volume must use direct rename");
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let (destination,source)=replace_cross_volume(&plan,&p).unwrap();
+        for (i,entry) in plan.copy.entries.iter().enumerate(){
+            assert!(destination_free(&entry.source));
+            let slot=source.join(format!("{:04}.file",i+1));
+            assert_eq!(replace_stamp(&slot).as_ref(),Some(&entry.source_stamp));
+            assert_eq!(fs::read(&slot).unwrap(),fs::read(&entry.target).unwrap());
+        }
+        assert_eq!(fs::read(destination.join("previous/a")).unwrap(),b"old a");
+        assert_eq!(fs::read(dst.join("unrelated")).unwrap(),b"keep");
+        assert_eq!(p.total_files.load(Relaxed),2);assert_eq!(p.files.load(Relaxed),2);
+        assert_eq!(p.total_bytes.load(Relaxed),10);assert_eq!(p.bytes.load(Relaxed),10);
+        let map=fs::read(destination.join("Cross-volume move plan.txt")).unwrap();
+        assert_eq!(map,fs::read(source.join("Cross-volume move plan.txt")).unwrap());
+        assert!(String::from_utf8(map).unwrap().contains("Source volume space is not freed"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_verification_detects_equal_length_corruption(){
+        let d=tmp("cross-corrupt");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a")];
+        fs::write(&from[0],b"good").unwrap();fs::write(dst.join("a"),b"old").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        fs::write(&batch.entries[0].incoming,b"evil").unwrap();
+        // Even if the recorded staging stamp agrees, bytes must agree.
+        batch.entries[0].stamp=replace_stamp(&batch.entries[0].incoming).unwrap();
+        assert!(verify_cross_copy(&plan.copy.entries[0],&batch.entries[0],&p).unwrap_err().contains("differs"));
+        assert_eq!(fs::read(&from[0]).unwrap(),b"good");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_cancelled_verification_does_not_move_original(){
+        let d=tmp("cross-cancel");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a")];
+        fs::write(&from[0],b"new").unwrap();fs::write(dst.join("a"),b"old").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let batch=stage_replacement(&plan.copy,&p).unwrap();
+        p.cancel.store(true,Relaxed);
+        assert!(verify_cross_copy(&plan.copy.entries[0],&batch.entries[0],&p).is_err());
+        assert!(replace_cross_volume(&plan,&p).is_err());
+        assert_eq!(fs::read(&from[0]).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"old");
+        assert_eq!(fs::read_dir(&src).unwrap().count(),1);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_late_recovery_slot_rolls_back_both_volumes(){
+        let d=tmp("cross-rollback");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a"),src.join("b")];
+        fs::write(&from[0],b"new a").unwrap();fs::write(&from[1],b"new b").unwrap();
+        fs::write(dst.join("a"),b"old a").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        write_cross_recovery_map(&plan,&batch,&recovery).unwrap();
+        for i in 0..2{install_staged(&plan.copy,&mut batch,i).unwrap();}
+        quarantine_cross_source(&plan,&batch,&mut recovery,0).unwrap();
+        fs::write(&recovery.slots[1],b"arrival").unwrap();
+        let e=quarantine_cross_source(&plan,&batch,&mut recovery,1).unwrap_err();
+        let result=cross_move_failure(&plan,&mut batch,&mut recovery,&e);
+        assert!(result.contains("Completed changes rolled back"));
+        assert_eq!(replace_stamp(&from[0]).as_ref(),Some(&plan.copy.entries[0].source_stamp));
+        assert_eq!(fs::read(&from[1]).unwrap(),b"new b");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"old a");
+        assert!(destination_free(&dst.join("b")));
+        assert_eq!(fs::read(&recovery.slots[1]).unwrap(),b"arrival");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_recreated_source_keeps_installed_copies_and_original_backup(){
+        let d=tmp("cross-recreated-source");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a"),src.join("b")];
+        fs::write(&from[0],b"new a").unwrap();fs::write(&from[1],b"new b").unwrap();
+        fs::write(dst.join("a"),b"old a").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        for i in 0..2{install_staged(&plan.copy,&mut batch,i).unwrap();}
+        quarantine_cross_source(&plan,&batch,&mut recovery,0).unwrap();
+        fs::write(&from[0],b"new arrival").unwrap();
+        let message=cross_move_failure(&plan,&mut batch,&mut recovery,"late arrival");
+        assert!(message.contains("installed destination copies kept"));
+        assert_eq!(fs::read(&from[0]).unwrap(),b"new arrival");
+        assert_eq!(fs::read(&recovery.slots[0]).unwrap(),b"new a");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"new a");
+        assert_eq!(fs::read(dst.join("b")).unwrap(),b"new b");
+        assert_eq!(fs::read(&batch.entries[0].previous).unwrap(),b"old a");
+        assert_eq!(fs::read(&from[1]).unwrap(),b"new b");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_changed_destination_stops_source_quarantine(){
+        let d=tmp("cross-destination-changed");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a")];
+        fs::write(&from[0],b"new").unwrap();fs::write(dst.join("a"),b"old").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        install_staged(&plan.copy,&mut batch,0).unwrap();
+        fs::write(dst.join("a"),b"changed by another process").unwrap();
+        assert!(quarantine_cross_source(&plan,&batch,&mut recovery,0).is_err());
+        let result=cross_move_failure(&plan,&mut batch,&mut recovery,"late destination");
+        assert!(result.contains("destination item(s) require review"));
+        assert_eq!(fs::read(&from[0]).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"changed by another process");
+        assert_eq!(fs::read(&batch.entries[0].previous).unwrap(),b"old");
+        assert!(destination_free(&recovery.slots[0]));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_recovery_folder_is_reserved_without_overwriting(){
+        let d=tmp("cross-reserve");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a")];
+        fs::write(&from[0],b"new").unwrap();fs::write(dst.join("a"),b"old").unwrap();
+        let existing=src.join("WinRust cross-volume source backup");
+        fs::create_dir(&existing).unwrap();fs::write(existing.join("keep"),b"keep").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let recovery=reserve_source_recovery(&plan).unwrap();
+        assert_eq!(recovery.folder,src.join("WinRust cross-volume source backup (2)"));
+        assert_eq!(fs::read(existing.join("keep")).unwrap(),b"keep");
         fs::remove_dir_all(d).unwrap();
     }
 
