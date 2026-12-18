@@ -209,12 +209,12 @@ const MERGE_REPLACE_ALL:Id=47;
 const MERGE_ROW:Id=50;
 const MERGE_ROWS:usize=5;
 
-pub(crate) fn ask_merge(p:Arc<Progress>,target:std::path::PathBuf,files:usize,dirs:usize,conflicts:Vec<MergeConflict>)->MergeChoice{
+pub(crate) fn ask_merge(p:Arc<Progress>,target:std::path::PathBuf,files:usize,dirs:usize,conflicts:Vec<MergeConflict>,moving:bool)->MergeChoice{
     if p.cancelled(){return MergeChoice::Cancel}
     p.waiting_conflict.store(true,Relaxed);
     let answer=Arc::new(std::sync::Mutex::new(MergeChoice::Cancel));
     let replace=vec![false;conflicts.len()];
-    let _=run(Box::new(MergePrompt{p:p.clone(),answer:answer.clone(),target,files,dirs,conflicts,replace,page:0}),
+    let _=run(Box::new(MergePrompt{p:p.clone(),answer:answer.clone(),target,files,dirs,conflicts,replace,page:0,moving}),
         Options{class:"WinRustFolderMerge",size:(680.0,480.0),icon:0,place_file:None});
     p.conflict_hwnd.store(0,Relaxed);
     p.waiting_conflict.store(false,Relaxed);
@@ -232,6 +232,7 @@ struct MergePrompt{
     conflicts:Vec<MergeConflict>,
     replace:Vec<bool>,
     page:usize,
+    moving:bool,
 }
 impl MergePrompt{
     fn pages(&self)->usize{self.conflicts.len().div_ceil(MERGE_ROWS).max(1)}
@@ -241,7 +242,7 @@ impl MergePrompt{
     }
 }
 impl App for MergePrompt{
-    fn title(&self)->String{"Merge folders".into()}
+    fn title(&self)->String{if self.moving{"Move and merge folders"}else{"Copy and merge folders"}.into()}
     fn popup(&self)->bool{true}
     fn caption_height(&self)->f32{0.0}
     fn min_size(&self)->(f32,f32){(650.0,480.0)}
@@ -252,7 +253,7 @@ impl App for MergePrompt{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
-        c.text_fit("Merge folders",Rect::new(20.0,10.0,w-40.0,38.0),Font::new(23.0,600),look::T1,Align::Start);
+        c.text_fit(if self.moving{"Move and merge folders"}else{"Copy and merge folders"},Rect::new(20.0,10.0,w-40.0,38.0),Font::new(23.0,600),look::T1,Align::Start);
         c.text_fit(&self.target.display().to_string(),Rect::new(20.0,50.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&format!("{} new files · {} new folders · {} conflicting files",self.files.saturating_sub(self.conflicts.len()),self.dirs,self.conflicts.len()),
             Rect::new(20.0,75.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
@@ -278,9 +279,9 @@ impl App for MergePrompt{
             if self.page+1<self.pages(){button(c,f,MERGE_NEXT,Rect::new(w-114.0,y,94.0,28.0),"Next",Kind::Quiet);}
             c.text_fit(&format!("Page {} of {}",self.page+1,self.pages()),Rect::new(120.0,y,w-240.0,28.0),look::BODY,look::T2,Align::Center);
         }
-        c.text_fit("Replaced files are backed up. The source folder is not modified.",Rect::new(20.0,h-76.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(if self.moving{"Replaced files are backed up. Skipped files stay at the source."}else{"Replaced files are backed up. The source folder is not modified."},Rect::new(20.0,h-76.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         let bw=(w-70.0)/4.0;
-        for (i,(id,label,kind)) in [(MERGE_KEEP_FOLDER,"Keep both folders",Kind::Quiet),(MERGE_SYSTEM,"Windows review…",Kind::Quiet),(MERGE_CANCEL,"Cancel",Kind::Quiet),(MERGE_ACCEPT,"Merge selected",Kind::Accent)].into_iter().enumerate(){
+        for (i,(id,label,kind)) in [(MERGE_KEEP_FOLDER,"Keep both folders",Kind::Quiet),(MERGE_SYSTEM,"Windows review…",Kind::Quiet),(MERGE_CANCEL,"Cancel",Kind::Quiet),(MERGE_ACCEPT,if self.moving{"Move selected"}else{"Merge selected"},Kind::Accent)].into_iter().enumerate(){
             button(c,f,id,Rect::new(20.0+(bw+10.0)*i as f32,h-42.0,bw,32.0),label,kind);
         }
     }
