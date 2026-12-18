@@ -154,15 +154,15 @@ impl App for ConflictPrompt {
         c.text_fit(&format!("{} of {} selected items have a conflicting name.",self.count,self.total),Rect::new(20.0,56.0,w-40.0,27.0),look::BODY,look::T1,Align::Start);
         c.text_fit(&self.to.display().to_string(),Rect::new(20.0,84.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
         c.text_fit("Keep both uses a new name; Skip leaves existing items as they are.",Rect::new(20.0,122.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("Review replacement opens Windows' confirmation for individual items.",Rect::new(20.0,151.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Windows review opens system confirmation for individual items.",Rect::new(20.0,151.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         let bw=(w-50.0)/2.0;
         let first=if self.replace {h-132.0}else{h-88.0};
         button(c,f,KEEP_BOTH,Rect::new(20.0,first,bw,32.0),"Keep both",Kind::Accent);
         button(c,f,SKIP_CONFLICTS,Rect::new(30.0+bw,first,bw,32.0),"Skip conflicts",Kind::Quiet);
         if self.replace {
-            button(c,f,REPLACE_BACKUP,Rect::new(20.0,h-88.0,bw,32.0),"Replace (keep backup)",Kind::Quiet);
+            button(c,f,REPLACE_BACKUP,Rect::new(20.0,h-88.0,bw,32.0),"Replace (keep backups)",Kind::Quiet);
             button(c,f,REVIEW_SYSTEM,Rect::new(30.0+bw,h-88.0,bw,32.0),"Windows review…",Kind::Quiet);
-            c.text_fit("Original saved in a recovery folder.",Rect::new(20.0,h-46.0,bw,32.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Originals saved in a recovery folder.",Rect::new(20.0,h-46.0,bw,32.0),look::BODY,look::T2,Align::Start);
         }else{
             button(c,f,REVIEW_SYSTEM,Rect::new(20.0,h-46.0,bw,32.0),"Review replacement…",Kind::Quiet);
         }

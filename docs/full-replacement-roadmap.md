@@ -11,9 +11,12 @@ replace the signed latest release until all required acceptance gates pass.
   inspect real frames on Windows with custom and native renderer, no ghost/black
   frame, no dropped animation or abrupt geometry change.
 - [ ] File conflict UI: first increment handles Keep both, Skip and Cancel
-  for writable filesystem paths. Native replacement now stages a single ordinary local COPY, keeps the old file
-  in a uniquely named recovery folder, checks identity before replacement and
-  never overwrites on final rename/rollback. Folder merges, multi-item and cut
+  for writable filesystem paths. Native replacement now stages bounded batches
+  (up to 64 ordinary local COPY files, including non-conflicting names), keeps
+  old files in a uniquely named recovery folder, rechecks source/destination
+  identities and stamps, and never overwrites on final rename/rollback. A failed
+  installation attempts reverse-order recovery; competing changes or rollback
+  vetoes leave recovery files for manual review. Folder merges and cut
   replacement still require native recovery and nested conflict review; protected/virtual operations continue
   to use Windows confirmations. A same-volume resolved rename has no Explorer
   undo entry. Test duplicate roots, a late arrival, same folder, cancel, and
@@ -27,9 +30,10 @@ replace the signed latest release until all required acceptance gates pass.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
   versions and sharing with capability/permission checks. General now edits
   Hidden, file Read-only, Archive and System without changing the other flags;
-  Last-modified timestamp is editable explicitly in UTC with a handle identity
-  and last-write check. Creation/access times, ACL editing, snapshot enumeration
-  and share management are not complete.
+  Created, Modified and Accessed timestamps are individually editable in UTC
+  with a handle identity and relevant timestamp checks; other timestamps are
+  not explicitly changed and filesystem-managed access time may still update.
+  ACL editing, snapshot enumeration and share management are not complete.
 - [ ] MTP/PTP browsing and transfer (requires physical phone).
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;
@@ -84,9 +88,9 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Opening, taskbar restore/minimize | Record at the highest practical frame rate; inspect initial, moving and final frames. No black rectangle, transparent border around the animation, duplicate window, stale snapshot, missing animation or size jump. Test every transition type, including disabled, both renderers and app launch from icon/desktop. |
 | Native drag-resize and tiling | Test normal, maximized, left/right tile, repeated resize, mixed DPI and rapid restore. Content and shadow must agree each frame; no flashing old geometry. |
 | Transfer progress | Copy a large test file, pause/resume, hide the popup, click the explorer status progress to reopen. Repeat for cut, recycle and permanent delete (scratch only). The same operation stays visible; no duplicate popup or fake throughput. |
-| Replacement conflict | Copy one ordinary local file onto a same-name file; choose Replace (keep backup), compare the new destination and preserved backup byte-for-byte. Also test cancel, Keep both, Skip, same-file source, late-arrival and destination changed while waiting. |
+| Replacement conflict | Copy a single file and a mixed batch (conflicting and new names); choose Replace (keep backups), compare the new destinations and preserved backups byte-for-byte. Also test cancel during staging, Keep both, Skip, duplicate names, same-file source, late arrival, and partial installation failure/rollback. |
 | Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count and clear-queue. Modify a waiting source or replace its destination directory: it must be skipped. Confirm cut/delete are not silently queued. |
-| Properties | Rename a scratch file, change only selected attributes, edit Modified explicitly in UTC, verify the creation time/content are unchanged. Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. |
+| Properties | Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. |
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
 | USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
 | Install/upgrade/rollback | Clean VM and previous v0.8.34 installation, install/upgrade, reboot and uninstall; verify settings, registration, startup, and restoration of any shell integrations. |
