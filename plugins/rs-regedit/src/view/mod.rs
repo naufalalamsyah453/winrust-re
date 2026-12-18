@@ -19,6 +19,8 @@ use winrust_ui::core::App;
 use winrust_ui::frame::{Button, Cx, Frame, Id, Mods};
 use winrust_ui::gfx::{Canvas, Rect};
 use winrust_ui::widgets::field;
+use winrust_ui::widgets::picker::{Choice as PickChoice, Picker};
+use winrust_common::guarded_save::SaveTarget;
 use winrust_ui::widgets::field_model::{Ev, TextField};
 use winrust_ui::widgets::overlay::MenuItem;
 use winrust_ui::widgets::scroll;
@@ -136,6 +138,10 @@ enum Msg {
     Nothing,
 }
 
+enum PickPurpose { Import, Export(String) }
+
+struct PickerFlow { picker: Picker, purpose: PickPurpose }
+
 pub struct View {
     reg: Arc<dyn Registry>,
     bk: Backups,
@@ -171,6 +177,7 @@ pub struct View {
     find_opts: [bool; 3],
     favs: Vec<String>,
     dlg: Option<Dlg>,
+    picker: Option<PickerFlow>,
     dlg_scroll: Scroll,
     /// The backups listed in a render (none are read from the disk there).
     demo_baks: Option<Vec<ops::Bak>>,
@@ -249,6 +256,7 @@ impl View {
             find_opts: s.find,
             favs: s.favs,
             dlg: None,
+            picker: None,
             dlg_scroll: Scroll::default(),
             demo_baks: None,
             last_backup: None,
@@ -598,12 +606,60 @@ impl View {
         });
     }
 
+    fn open_import(&mut self, cx: &mut Cx) {
+        if let Some(f) = &mut self.find { f.waiting = false; }
+        self.picker = Some(PickerFlow {
+            picker: Picker::open_filtered(None, texts::import(), texts::reg_files(), &["reg"], cx),
+            purpose: PickPurpose::Import,
+        });
+        cx.invalidate();
+    }
+
     fn export(&mut self, cx: &mut Cx) {
-        if let Some(file) = shell::save_reg(cx.hwnd, leaf(&self.key)) {
-            match ops::export(&*self.reg, &self.key, &file) {
-                Ok(()) => toast(cx, texts::exported(&shell::file_name(&file))),
-                Err(e) => toast(cx, texts::refused(&Refused::Failed(e))),
+        if let Some(f) = &mut self.find { f.waiting = false; }
+        let name = shell::export_name(leaf(&self.key));
+        self.picker = Some(PickerFlow {
+            picker: Picker::save_filtered(None, Some(Path::new(&name)), texts::export(), texts::reg_files(), &["reg"], "reg", cx),
+            purpose: PickPurpose::Export(self.key.clone()),
+        });
+        cx.invalidate();
+    }
+
+    fn picker_choice(&mut self, choice: PickChoice, cx: &mut Cx) {
+        let Some(flow) = self.picker.take() else { return };
+        cx.focus(if self.on_vals { ID_VALS } else { ID_TREE });
+        match (flow.purpose, choice) {
+            (PickPurpose::Import, PickChoice::Open(files)) => {
+                if let Some(file) = files.first() { self.ask_import(file); }
             }
+            (PickPurpose::Import, PickChoice::System) => {
+                if let Some(file) = shell::open_reg(cx.hwnd) { self.ask_import(&file); }
+            }
+            (PickPurpose::Export(key), PickChoice::Save(file)) => self.prepare_export(key, file, cx),
+            (PickPurpose::Export(key), PickChoice::System) => {
+                if let Some(file) = shell::save_reg(cx.hwnd, leaf(&key)) { self.prepare_export(key, file, cx); }
+            }
+            _ => {}
+        }
+        if matches!(self.dlg, Some(Dlg::Import { .. } | Dlg::ExportOverwrite { .. })) { cx.focus(dialog::ID_CANCEL); }
+        cx.invalidate();
+    }
+
+    fn prepare_export(&mut self, key: String, file: PathBuf, cx: &mut Cx) {
+        match SaveTarget::capture(&file) {
+            Ok(target @ SaveTarget::Existing(_)) => {
+                self.dlg = Some(Dlg::ExportOverwrite { key, file, target });
+                cx.focus(dialog::ID_CANCEL);
+            }
+            Ok(target) => self.write_export(&key, &file, target, cx),
+            Err(e) => toast(cx, texts::refused(&Refused::Failed(e.to_string()))),
+        }
+    }
+
+    fn write_export(&self, key: &str, file: &Path, target: SaveTarget, cx: &mut Cx) {
+        match ops::export_guarded(&*self.reg, key, file, target) {
+            Ok(()) => toast(cx, texts::exported(&shell::file_name(file))),
+            Err(e) => toast(cx, texts::refused(&Refused::Failed(e))),
         }
     }
 
@@ -641,15 +697,23 @@ impl View {
     }
 
     fn elevate(&mut self, cx: &mut Cx) {
-        if cx.hwnd == 0 {
-            return;
-        }
+        if self.admin || self.picker.is_some() || self.dlg.is_some() { return; }
+        if let Some(f) = &mut self.find { f.waiting = false; }
+        self.dlg = Some(Dlg::Elevation);
+        cx.focus(dialog::ID_CANCEL);
+        cx.invalidate();
+    }
+
+    fn request_elevation(&mut self, cx: &mut Cx) {
+        if self.admin || cx.hwnd == 0 { return; }
         self.save_settings();
-        if shell::restart_elevated(cx.hwnd) {
-            cx.close_window();
-        } else {
-            toast(cx, texts::not_elevated());
-        }
+        // This requests the real Windows consent/credential flow. The
+        // WinRust dialog never grants privileges or collects credentials.
+        match shell::restart_elevated(cx.hwnd) {
+            Ok(()) => cx.close_window(),
+            Err(e) if e.raw_os_error() == Some(1223) => toast(cx, texts::elevation_cancelled()),
+            Err(e) => toast(cx, format!("{}: {e}", texts::not_elevated())),
+        };
     }
 
     fn submit_addr(&mut self, cx: &mut Cx) {

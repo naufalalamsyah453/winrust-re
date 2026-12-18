@@ -60,7 +60,14 @@ replace the signed latest release until all required acceptance gates pass.
   and Select Folder modes (Ctrl+O and Ctrl+Shift+O), with supported image type
   filters and a single selected image. Its explicit system fallback opens an
   image rather than returning a bare directory (equivalent viewer navigation).
-  Other applications and third-party dialogs still need coverage. Native picker
+  Registry Editor now opens and exports .reg files through the shared picker,
+  with an explicit system fallback, unchanged import review/backup rules and
+  an export confirmation tied to the selected target identity. Notepad and
+  Registry Editor share the guarded save implementation. A late arrival or
+  modified target is refused; unsupported existing files (reparse, multi-link,
+  >50 MiB) must use a new file name for interactive registry export. The
+  explicit CLI /e behavior is unchanged. Other applications and third-party
+  dialogs still need coverage. Native picker
   does not yet create folders or browse virtual namespaces. Real visual/keyboard
   checks remain.
 
@@ -70,6 +77,15 @@ replace the signed latest release until all required acceptance gates pass.
 - [ ] Snap Assist and tiling settings, custom shortcuts.
 - [ ] Touchpad/gestures, accounts, accessibility.
 - [ ] Default-app coverage within Windows' association protections.
+- [ ] Administrator requests / UAC integration: preserve the Windows-owned
+  consent/credential prompt and existing secure-desktop policy, including
+  cancellation and standard-user credentials. Never emulate the consent UI,
+  collect credentials, intercept approval, alter UAC policy, or bypass
+  elevation. First increment: Registry Editor presents a themed preflight
+  explaining the actual Windows prompt, defaults to Cancel, and invokes
+  Windows runas only when the user proceeds; cancellation or launch failure
+  leaves the original non-elevated window open. Audit other WinRust launch
+  surfaces and test administrator/standard-user cases on Windows.
 - [ ] Search on non-NTFS volumes.
 
 ## P2 — administration
@@ -107,6 +123,8 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
 | USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
 | Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. |
+| Registry picker / export | Open a scratch .reg using the native picker; preview before any registry changes and cancel. Export a throwaway HKCU key to a new file, select an existing export and cancel, then approve replacement. Verify a late arrival or modified file is refused and the exported contents parse; use explicit system fallback. |
+| Administrator / UAC | From non-elevated Registry Editor cancel WinRust's preflight, then proceed and deny the real Windows prompt. Both leave the original non-elevated window and registry unchanged. Approve via Windows and check the new process token. Repeat with standard-user credentials, existing administrator and differing policy, without changing policy or capturing credentials. No simulated UAC on the normal desktop. |
 | Install/upgrade/rollback | Clean VM and previous v0.8.34 installation, install/upgrade, reboot and uninstall; verify settings, registration, startup, and restoration of any shell integrations. |
 
 Passing CI alone is not manual visual or physical-device acceptance. Keep every

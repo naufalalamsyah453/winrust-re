@@ -62,10 +62,10 @@ fn valid_leaf(name: &str) -> bool {
         && !["COM", "LPT"].iter().any(|p| stem.strip_prefix(*p).is_some_and(|s|
             matches!(s, "1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")))
 }
-fn leaf(name: &str, txt: bool) -> Option<PathBuf> {
+fn leaf(name: &str, default_ext: Option<&str>) -> Option<PathBuf> {
     if !valid_leaf(name) { return None; }
     let mut path = PathBuf::from(name);
-    if txt && path.extension().is_none() { path.set_extension("txt"); }
+    if let Some(ext) = default_ext.filter(|_| path.extension().is_none()) { path.set_extension(ext); }
     Some(path)
 }
 #[cfg(test)]
@@ -103,6 +103,8 @@ pub struct Picker {
     chosen: Vec<usize>,
     txt: bool,
     filter_name: &'static str,
+    title: &'static str,
+    default_ext: &'static str,
     extensions: &'static [&'static str],
     multiple: bool,
     page: usize,
@@ -120,20 +122,25 @@ impl Picker {
         if let Some(n) = suggested.and_then(Path::file_name) { name.set_text(&n.to_string_lossy()); }
         let mut s = Self { mode, dir: dir.clone(), address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
-            filter_name: "Text (*.txt)", extensions: &["txt"], multiple: true,
+            filter_name: "Text (*.txt)", title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }, default_ext: "txt", extensions: &["txt"], multiple: true,
             page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new() };
         s.navigate(dir, cx);
         cx.focus(if mode == Mode::Save { NAME } else { ADDRESS });
         s
     }
     pub fn open_images(near:Option<&Path>,extensions:&'static [&'static str],cx:&mut Cx)->Self{
-        let mut s=Self::new(Mode::Open,near,None,cx);
-        s.filter_name="Pictures";s.extensions=extensions;s.txt=true;s.multiple=false;s.refilter();s
+        Self::open_filtered(near, "Open picture", "Pictures", extensions, cx)
+    }
+    pub fn open_filtered(near: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], cx: &mut Cx) -> Self {
+        let mut s = Self::new(Mode::Open, near, None, cx);
+        s.title=title; s.filter_name=label; s.extensions=extensions; s.txt=true; s.multiple=false; s.refilter(); s
+    }
+    pub fn save_filtered(near: Option<&Path>, suggested: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], default_ext: &'static str, cx: &mut Cx) -> Self {
+        let mut s = Self::new(Mode::Save, near, suggested, cx);
+        s.title=title; s.filter_name=label; s.extensions=extensions; s.default_ext=default_ext; s.txt=true; s.multiple=false; s.refilter(); s
     }
     pub fn mode(&self)->Mode{self.mode}
-    pub fn title(&self) -> &'static str {
-        match self.mode { Mode::Open if !self.multiple=>"Open picture",Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }
-    }
+    pub fn title(&self) -> &'static str { self.title }
     fn navigate(&mut self, dir: PathBuf, cx: &mut Cx) {
         if self.pending.is_some() { return; } // one bounded background scan at a time
         if !drive_path(&dir) {
@@ -211,7 +218,7 @@ impl Picker {
                 Mode::Folder => unreachable!(),
             });
         }
-        let Some(name) = leaf(&self.name.text, self.mode == Mode::Save && self.txt) else {
+        let Some(name) = leaf(&self.name.text, (self.mode == Mode::Save && self.txt).then_some(self.default_ext)) else {
             self.error = "Enter a valid file name (not a path).".into(); return None;
         };
         let path = self.dir.join(name);
@@ -348,9 +355,10 @@ mod tests {
         for n in ["", ".", "..", "x:y", "a\\b", "a/b", "a.", "a ", "NUL.txt", "COM1", "LPT².txt", "CON .txt"] {
             assert!(!valid_leaf(n), "{n}");
         }
-        assert_eq!(leaf("Hello",true),Some(PathBuf::from("Hello.txt")));
-        assert_eq!(leaf("Makefile",false),Some(PathBuf::from("Makefile")));
-        assert_eq!(leaf("hello.log",true),Some(PathBuf::from("hello.log")));
+        assert_eq!(leaf("Hello",Some("txt")),Some(PathBuf::from("Hello.txt")));
+        assert_eq!(leaf("Makefile",None),Some(PathBuf::from("Makefile")));
+        assert_eq!(leaf("hello.log",Some("txt")),Some(PathBuf::from("hello.log")));
+        assert_eq!(leaf("backup",Some("reg")),Some(PathBuf::from("backup.reg")));
     }
     #[test]
     fn listing_directories_before_files_and_preserves_unicode() {
@@ -383,6 +391,27 @@ mod tests {
         assert_eq!(p.visible.len(),2);
         p.select(0,false,&mut cx);p.select(1,true,&mut cx);
         assert_eq!(p.accept(),Some(Choice::Open(vec![dir.join("b.png")])));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn registry_picker_filters_and_defaults_to_reg_extension() {
+        let dir=std::env::temp_dir().join(format!("wr-picker-registry-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for n in ["a.REG","b.txt"] { fs::write(dir.join(n),b"x").unwrap(); }
+        let near=dir.join("a.REG");
+        let mut cx=Cx::default();
+        let mut p=Picker::save_filtered(Some(&near),Some(Path::new("backup")),"Export","Registry files",&["reg"],"reg",&mut cx);
+        for _ in 0..200 {
+            p.poll(&mut cx);
+            if !p.loading(){break}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(p.ready);
+        assert_eq!(p.title(),"Export");
+        assert_eq!(p.visible.len(),1);
+        assert_eq!(p.accept(),Some(Choice::Save(dir.join("backup.reg"))));
+        assert_eq!(p.click(CANCEL,Button::Left,&mut cx),Some(Choice::Cancel));
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]

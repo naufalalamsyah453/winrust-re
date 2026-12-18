@@ -541,3 +541,30 @@ mod tests {
         assert_eq!(import_text(3, 11, 0, "HKEY_CURRENT_USER\\Software\\WinRust").rsplit(". ").next().unwrap(), "В файле: 3 раздела и 11 значений в HKEY_CURRENT_USER\\Software\\WinRust.");
     }
 }
+
+pub fn export_replace_title() -> &'static str {
+    l("Заменить файл экспорта?", "Replace export file?", "エクスポートファイルを置き換えますか？", "Substituir arquivo exportado?", "替换导出文件？")
+}
+pub fn export_replace_note() -> &'static str {
+    l("Будет заменён только выбранный файл. Если он изменится, запись будет отклонена.",
+      "Only the selected file will be replaced. If it changes, the export will be refused.",
+      "選択したファイルのみ置き換えます。ファイルが変更された場合はエクスポートを中止します。",
+      "Somente o arquivo selecionado será substituído. Se ele mudar, a exportação será recusada.",
+      "仅替换选中的文件。如果文件已更改，将拒绝导出。")
+}
+pub fn export_replace_ok() -> &'static str {
+    l("Заменить", "Replace", "置き換える", "Substituir", "替换")
+}
+pub fn elevation_note() -> &'static str {
+    l("Редактор запросит у Windows права администратора. Подтверждение или ввод учётных данных выполняется только в системном окне Windows.",
+      "Registry Editor will request administrator access from Windows. Confirm or enter credentials only in the Windows security prompt.",
+      "レジストリ エディターは Windows に管理者権限を要求します。確認や資格情報の入力は Windows のセキュリティ画面でのみ行ってください。",
+      "O Editor do Registro solicitará acesso de administrador ao Windows. Confirme ou insira credenciais somente na janela de segurança do Windows.",
+      "注册表编辑器将向 Windows 请求管理员权限。请仅在 Windows 安全提示中确认或输入凭据。")
+}
+pub fn elevation_continue() -> &'static str {
+    l("Перейти к Windows", "Continue to Windows", "Windows へ進む", "Continuar no Windows", "继续前往 Windows")
+}
+pub fn elevation_cancelled() -> &'static str {
+    l("Запрос прав отменён", "Administrator request cancelled", "管理者権限の要求がキャンセルされました", "Solicitação de administrador cancelada", "已取消管理员权限请求")
+}

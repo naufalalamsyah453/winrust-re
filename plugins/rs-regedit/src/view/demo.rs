@@ -6,11 +6,11 @@ use crate::model::REG_NONE;
 use crate::reg::{Ace, Fake};
 use crate::regfile::Summary;
 
-pub const STATES: [&str; 33] = [
+pub const STATES: [&str; 34] = [
     "key", "tree-focus", "read-only", "no-such-key", "edit-string", "edit-hex", "edit-decimal", "edit-error", "edit-multi", "edit-binary", "delete-key", "delete-value", "protected", "rename-key", "name-taken", "find-options", "find-searching", "find-found",
     "find-no-more", "menu-file", "menu-edit", "menu-fav", "menu-key", "menu-value", "import", "permissions", "backups", "admin", "maximized",
     // not in the mockup: the menu of New, a type that is shown and not edited, an empty key, nothing found
-    "menu-new", "unknown-type", "empty-key", "find-nothing",
+    "menu-new", "unknown-type", "empty-key", "find-nothing", "elevation",
 ];
 
 /// The window of a state, and whether it fills the stage.
@@ -189,6 +189,7 @@ pub fn demo(state: &str) -> Box<dyn App> {
             let sum = Summary { keys: 3, values: 11, removes: 0, under: "HKEY_CURRENT_USER\\Software\\WinRust".into() };
             v.dlg = Some(Dlg::Import { sum, file: PathBuf::from("D:\\Downloads\\winrust-settings.reg"), ops: Vec::new() });
         }
+        "elevation" => v.dlg = Some(Dlg::Elevation),
         "permissions" => v.dlg = Some(Dlg::Perms(v.reg.access(&v.key))),
         "backups" => v.dlg = Some(Dlg::Backups),
         _ => {}
@@ -202,4 +203,33 @@ pub fn demo(state: &str) -> Box<dyn App> {
         v.clicks.clear();
     }
     Box::new(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_picker_or_admin_preflight_preserves_registry_and_selection() {
+        let r = registry();
+        let mut v = View::new(Env { reg: Arc::new(r), backups: std::env::temp_dir().join("rs-regedit-cancel-never-written"), settings: None, admin: false });
+        v.go(BAR, Some("Opacity".into()));
+        let mut cx = Cx::default();
+        let before = v.reg.values(BAR).unwrap();
+        v.open_import(&mut cx);
+        assert!(v.picker.is_some());
+        v.picker_choice(PickChoice::Cancel, &mut cx);
+        assert!(v.picker.is_none() && v.dlg.is_none());
+        assert_eq!(v.key, BAR);
+        v.export(&mut cx);
+        v.picker_choice(PickChoice::Cancel, &mut cx);
+        assert!(v.picker.is_none() && v.dlg.is_none());
+        v.elevate(&mut cx);
+        assert!(matches!(v.dlg, Some(Dlg::Elevation)));
+        assert_eq!(cx.focus, Some(dialog::ID_CANCEL));
+        assert!(v.key(0x1b, Mods::default(), &mut cx));
+        assert!(v.dlg.is_none());
+        assert!(!v.admin);
+        assert_eq!(v.reg.values(BAR).unwrap(), before);
+    }
 }

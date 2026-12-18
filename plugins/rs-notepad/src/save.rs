@@ -14,22 +14,7 @@ use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, ReplaceFileW};
 use winrust_common::wide_os;
 
-/// Files up to this size are opened.
-pub const LIMIT: u64 = 50 << 20;
-
-/// What a file looked like when it was read or written; another one means another program changed it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    pub size: u64,
-    /// The last write, in Windows' units of 100 ns.
-    pub time: u64,
-}
-
-impl Stamp {
-    pub fn of(p: &Path) -> Option<Stamp> {
-        std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| Stamp { size: m.file_size(), time: m.last_write_time() })
-    }
-}
+pub use winrust_common::guarded_save::{LIMIT, SaveTarget, Stamp};
 
 #[derive(Debug)]
 pub enum OpenError {
@@ -57,112 +42,6 @@ pub fn read(p: &Path) -> Result<(Vec<u8>, Stamp), OpenError> {
         return Err(OpenError::TooLarge(v.len() as u64));
     }
     Ok((v, stamp))
-}
-
-/// The explicit state seen by the native Save As picker. A new file must
-/// not clobber a later arrival; an existing file must keep its identity and
-/// write stamp through confirmation and any encoding question.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SaveTarget { New(ParentStamp), Existing(TargetStamp) }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ParentStamp { volume:u32, index:u64, created:u64 }
-fn parent_stamp(path:&Path)->io::Result<ParentStamp>{
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES};
-    let file=OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-    let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
-    if unsafe{GetFileInformationByHandle(file.as_raw_handle().cast(),&mut i)}==0{return Err(io::Error::last_os_error())}
-    let index=(u64::from(i.nFileIndexHigh)<<32)|u64::from(i.nFileIndexLow);
-    if index==0||i.dwFileAttributes&16==0||i.dwFileAttributes&0x400!=0{return Err(io::Error::other("Choose an ordinary destination folder."))}
-    Ok(ParentStamp{volume:i.dwVolumeSerialNumber,index,created:(u64::from(i.ftCreationTime.dwHighDateTime)<<32)|u64::from(i.ftCreationTime.dwLowDateTime)})
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TargetStamp { volume: u32, index: u64, size: u64, write: u64, created: u64 }
-
-fn target_stamp(file: &File) -> io::Result<TargetStamp> {
-    let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut i) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let index = (u64::from(i.nFileIndexHigh)<<32)|u64::from(i.nFileIndexLow);
-    // Do not write through a reparse point, special object or sparse
-    // provider reporting no stable identity. Large targets use the system
-    // fallback rather than a potentially unbounded rollback buffer.
-    let size=(u64::from(i.nFileSizeHigh)<<32)|u64::from(i.nFileSizeLow);
-    if index==0 || i.nNumberOfLinks!=1 || i.dwFileAttributes&(16|0x400|0x1000)!=0 || size>LIMIT {
-        return Err(io::Error::other("Target is not a supported ordinary file (maximum 50 MiB)."));
-    }
-    Ok(TargetStamp { volume:i.dwVolumeSerialNumber,index,size,
-        write:(u64::from(i.ftLastWriteTime.dwHighDateTime)<<32)|u64::from(i.ftLastWriteTime.dwLowDateTime),
-        created:(u64::from(i.ftCreationTime.dwHighDateTime)<<32)|u64::from(i.ftCreationTime.dwLowDateTime) })
-}
-impl SaveTarget {
-    pub fn capture(path:&Path)->io::Result<Self>{
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES};
-        match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind()==io::ErrorKind::NotFound => Ok(Self::New(parent_stamp(path.parent().ok_or_else(||io::Error::other("No parent folder"))?)?)),
-            Err(e)=>Err(e),
-            Ok(m) if m.is_file() && m.file_attributes()&(0x400|0x1000)==0 => {
-                let file=OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-                Ok(Self::Existing(target_stamp(&file)?))
-            }
-            Ok(_)=>Err(io::Error::other("Select an ordinary file, not a folder or link.")),
-        }
-    }
-    pub fn write(self,path:&Path,data:&[u8])->io::Result<Stamp>{
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,MoveFileExW};
-        match self {
-            Self::New(expected) => {
-                // A flushed temporary sibling is installed with no replacement
-                // or cross-volume fallback. A late arrival survives intact.
-                let parent=path.parent().ok_or_else(||io::Error::other("No parent folder"))?;
-                let leaf=path.file_name().ok_or_else(||io::Error::other("No filename"))?;
-                if parent_stamp(parent)?!=expected{return Err(io::Error::other("Destination folder changed after selection."))}
-                let canonical=std::fs::canonicalize(parent)?;
-                if parent_stamp(&canonical)?!=expected{return Err(io::Error::other("Destination folder changed after selection."))}
-                let target=canonical.join(leaf);
-                let tmp=temporary(&target,data,Fail::Never)?;
-                if parent_stamp(parent).ok()!=Some(expected)||parent_stamp(&canonical).ok()!=Some(expected){
-                    return Err(io::Error::other(format!("Destination folder changed. Staged file retained: {}",tmp.display())))
-                }
-                if unsafe{MoveFileExW(wide_os(&tmp).as_ptr(),wide_os(&target).as_ptr(),0)}==0{
-                    let e=io::Error::last_os_error();let _=std::fs::remove_file(&tmp);return Err(e)
-                }
-                Stamp::of(&target).ok_or_else(||io::Error::from(io::ErrorKind::NotFound))
-            }
-            Self::Existing(expected)=>{
-                // Keep the confirmed object open without write/delete sharing.
-                // This is an in-place write with rollback, not a path-based
-                // replacement that could overwrite a newly substituted file.
-                let mut f=OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-                if target_stamp(&f)?!=expected{
-                    return Err(io::Error::other("Save target changed after selection. Choose Save As again."));
-                }
-                let mut old=Vec::new();
-                (&mut f).take(LIMIT+1).read_to_end(&mut old)?;
-                if old.len() as u64!=expected.size || target_stamp(&f)?!=expected{
-                    return Err(io::Error::other("Save target changed while preparing backup."));
-                }
-                f.rewind()?;
-                // Keep a flushed recovery copy until the guarded write succeeds.
-                // Refuse replacement instead of risking data if the backup cannot
-                // be created; on an error report the retained recovery path.
-                let backup=temporary(path,&old,Fail::Never)?;
-                if let Err(e)=write_existing(&mut f,&old,data,false){
-                    return Err(io::Error::other(format!("Save failed: {e}. Recovery copy: {}",backup.display())))
-                }
-                drop(f); // Windows commits the last-write time when the writing handle closes.
-                let _=std::fs::remove_file(&backup);
-                Stamp::of(path).ok_or_else(||io::Error::from(io::ErrorKind::NotFound))
-            }
-        }
-    }
 }
 
 /// Where a test makes a save fail.
