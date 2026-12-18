@@ -6,6 +6,7 @@ type Rows = Vec<(String,String)>;
 mod acl;
 mod shares;
 mod versions;
+mod size_scan;
 const TABS: [&str;5] = ["General","Details","Security","Sharing","Versions"];
 const TAB: Id = 30;
 const CLOSE: Id = 10;
@@ -77,27 +78,6 @@ fn valid_name(name:&str)->bool{
     !name.is_empty()&&name!="."&&name!=".."&&!name.ends_with(['.',' '])&&!name.chars().any(|c|c.is_control()||matches!(c,'\\'|'/'|':'|'*'|'?'|'"'|'<'|'>'|'|'))
 }
 
-fn allocated(p:&Path)->Option<u64>{
-    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileStandardInfo,FILE_STANDARD_INFO};
-    let f=std::fs::File::open(p).ok()?;
-    let mut i:FILE_STANDARD_INFO=unsafe{std::mem::zeroed()};
-    (unsafe{GetFileInformationByHandleEx(f.as_raw_handle(),FileStandardInfo,(&mut i as *mut FILE_STANDARD_INFO).cast(),size_of::<FILE_STANDARD_INFO>() as u32)}!=0).then_some(i.AllocationSize.max(0) as u64)
-}
-#[derive(Default)]
-struct Scan {files:u64,dirs:u64,bytes:u64,allocated:u64,unknown:u64,skipped:u64}
-fn scan(root:PathBuf)->Scan{
-    let mut s=Scan::default();let mut dirs=vec![root];
-    while let Some(p)=dirs.pop(){
-        let Ok(rd)=std::fs::read_dir(p) else {s.skipped+=1;continue};
-        for e in rd{
-            let Ok(e)=e else{s.skipped+=1;continue};
-            let Ok(m)=std::fs::symlink_metadata(e.path()) else{s.skipped+=1;continue};
-            if m.file_attributes()&0x400!=0{s.skipped+=1;continue}
-            if m.is_dir(){s.dirs+=1;dirs.push(e.path())}
-            else{s.files+=1;s.bytes=s.bytes.saturating_add(m.len());if let Some(n)=allocated(&e.path()){s.allocated=s.allocated.saturating_add(n)}else{s.unknown+=1}}
-        }
-    }s
-}
 fn attrs(a:u32)->String{
     [(1,"Read-only"),(2,"Hidden"),(4,"System"),(32,"Archive"),(0x200,"Sparse"),(0x400,"Reparse point"),(0x800,"Compressed"),(0x1000,"Offline"),(0x4000,"Encrypted")].iter().filter(|(b,_)|a&b!=0).map(|(_,n)|*n).collect::<Vec<_>>().join(", ")
 }
@@ -208,37 +188,37 @@ enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<Strin
 enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
 struct VersionEdit{version:versions::Version,name:TextField}
 enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>)}
-struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<Scan>,scanning:bool,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,allocation:Option<u64>,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool}
+struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<size_scan::View>,scan_worker:Option<std::sync::Arc<size_scan::Worker>>,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool}
 
 impl Props{
     fn new(path:PathBuf)->Self{
-        let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scanning:false,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,allocation:None,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false};
+        let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scan_worker:None,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false};
         p.refresh();p
     }
     fn refresh(&mut self){
+        self.stop_scan();self.scan=None;
         self.meta=std::fs::symlink_metadata(&self.path).ok();
         self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;self.acl_edit=None;
         self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&EDITABLE_FLAGS);self.flags=self.original_flags;
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
-        self.allocation=self.meta.as_ref().filter(|m|m.is_file()&&m.file_attributes()&0x400==0).and_then(|_|allocated(&self.path));
         self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=acl::inspect(&self.path);self.share_generation=self.share_generation.wrapping_add(1);self.sharing=ShareState::Idle;self.share_edit=None;
         self.version_generation=self.version_generation.wrapping_add(1);self.versions=VersionState::Idle;self.version_edit=None;
     }
     fn rows(&self)->Rows{
         let Some(m)=&self.meta else{return vec![row("Error","File or folder is unavailable.")]};
-        let a=m.file_attributes();let dir=m.is_dir();
+        let a=m.file_attributes();let dir=m.is_dir();let no_size=if a&0x400!=0{"Reparse point · not measured"}else{"Not measured"};
         match self.tab{
             0=>vec![
                 row("Type",self.file_type.clone()),
-                row(if dir{"Contains"}else{"Opens with"},if dir{self.scan.as_ref().map_or(if self.scanning{"Counting…".into()}else{"Unavailable".into()},|s|format!("{} files, {} folders{}",s.files,s.dirs,if s.skipped>0{" (partial)"}else{""}))}else{self.opens_with.clone()}),
+                row(if dir{"Contains"}else{"Opens with"},if dir{self.scan.as_ref().map_or(no_size.into(),size_scan::View::contains)}else{self.opens_with.clone()}),
                 row("Location",self.path.parent().unwrap_or(&self.path).display().to_string()),
-                row("Size",if dir{self.scan.as_ref().map_or(if self.scanning{"Calculating…".into()}else{"Not calculated".into()},|s|format!("{}{}",bytes(s.bytes),if s.skipped>0{" (partial)"}else{""}))}else{bytes(m.len())}),
-                row("Size on disk",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|format!("{}{}",bytes(s.allocated),if s.unknown>0||s.skipped>0{" (partial)"}else{""}))}else{self.allocation.map_or("Unavailable".into(),bytes)}),
+                row("Size",if dir{self.scan.as_ref().map_or(no_size.into(),size_scan::View::size)}else{bytes(m.len())}),
+                row("Size on disk",self.scan.as_ref().map_or(no_size.into(),|s|s.disk(dir))),
                 row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time())),
                 row("Attributes",attrs((a&!EDITABLE_FLAGS)|self.flags))],
-            1=>{let mut r=vec![row("Full path",self.path.display().to_string()),row("Name",label(&self.path)),row("Extension",self.path.extension().map_or("—".into(),|s|s.to_string_lossy().into_owned())),row("Logical bytes",if dir{self.scan.as_ref().map_or("Not calculated".into(),|s|s.bytes.to_string())}else{m.len().to_string()}),row("Attributes",attrs(a)),row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time()))];r.extend(self.details.clone());r},
+            1=>{let mut r=vec![row("Full path",self.path.display().to_string()),row("Name",label(&self.path)),row("Extension",self.path.extension().map_or("—".into(),|s|s.to_string_lossy().into_owned())),row("Logical bytes",if dir{self.scan.as_ref().map_or(no_size.into(),size_scan::View::logical_bytes)}else{m.len().to_string()}),row("Attributes",attrs(a)),row("Created",date(m.creation_time())),row("Modified",date(m.last_write_time())),row("Accessed",date(m.last_access_time()))];r.extend(self.details.clone());r},
             2=>match &self.security{Ok(snapshot)=>snapshot.rows(),Err(e)=>vec![row("Permissions",e.clone())]},
             3=>match &self.sharing{
                 ShareState::Idle=>vec![row("Sharing","Select Refresh to query active SMB shares.")],
@@ -257,11 +237,18 @@ impl Props{
     fn folder(&self)->bool{self.meta.as_ref().is_some_and(|m|m.is_dir())}
     fn editable(&self)->bool{self.path.file_name().is_some()&&self.meta.as_ref().is_some_and(|m|m.file_attributes()&0x400==0)}
     fn dirty(&self)->bool{self.editable()&&(self.name.text!=label(&self.path)||self.flags!=self.original_flags)}
+    fn scanning(&self)->bool{self.scan.as_ref().is_some_and(size_scan::View::running)}
+    fn stop_scan(&mut self){
+        if let Some(worker)=self.scan_worker.take(){self.scan=Some(worker.stop());}
+    }
     fn start_scan(&mut self){
-        self.generation=self.generation.wrapping_add(1);self.scan=None;self.scanning=false;
-        if self.hwnd==0||!self.meta.as_ref().is_some_and(|m|m.is_dir()&&m.file_attributes()&0x400==0){return}
-        self.scanning=true;let p=self.path.clone();let hwnd=self.hwnd;let generation=self.generation;
-        std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,SCAN,(generation,scan(p))));
+        self.stop_scan();self.scan=None;
+        if self.hwnd==0{return}
+        let Some(m)=&self.meta else{return};
+        if m.file_attributes()&0x400!=0{return}
+        let kind=if m.is_dir(){size_scan::Kind::Folder}else if m.is_file(){size_scan::Kind::File(m.len())}else{return};
+        let worker=size_scan::launch(self.path.clone(),kind,self.hwnd,SCAN);
+        self.scan=Some(worker.peek());self.scan_worker=Some(worker);
     }
     fn start_shares(&mut self){
         if self.hwnd==0||self.tab!=3||!self.folder()||self.share_working{return}
@@ -417,10 +404,11 @@ impl Props{
                 cx.toast(format!("Attributes not saved: {}",std::io::Error::last_os_error()),None);return
             }
         }
-        self.refresh();self.start_shares();self.start_versions();cx.toast("Properties saved.",None);
+        self.refresh();self.start_scan();self.start_shares();self.start_versions();cx.toast("Properties saved.",None);
     }
 
 }
+impl Drop for Props{fn drop(&mut self){self.stop_scan();}}
 impl App for Props{
     fn title(&self)->String{format!("{} — Properties",label(&self.path))}
     fn min_size(&self)->(f32,f32){(424.0,432.0)}
@@ -546,10 +534,12 @@ impl App for Props{
         if self.tab==0&&self.editable(){
             let y=346.0;let bw=(w-30.0)/4.0;
             if !self.folder(){button(c,f,READONLY,Rect::new(12.0,y,bw,28.0),if self.flags&1!=0{"☑ Read-only"}else{"☐ Read-only"},Kind::Quiet);}
-            else{button(c,f,CALC,Rect::new(12.0,y,bw,28.0),if self.scanning{"Counting…"}else{"Recalculate"},Kind::Quiet);}
+            else{button(c,f,CALC,Rect::new(12.0,y,bw,28.0),if self.scanning(){"Stop scan"}else{"Recalculate"},Kind::Quiet);}
             button(c,f,HIDDEN,Rect::new(14.0+bw,y,bw,28.0),if self.flags&2!=0{"☑ Hidden"}else{"☐ Hidden"},Kind::Quiet);
             button(c,f,ARCHIVE,Rect::new(16.0+2.0*bw,y,bw,28.0),if self.flags&32!=0{"☑ Archive"}else{"☐ Archive"},Kind::Quiet);
             button(c,f,SYSTEM,Rect::new(18.0+3.0*bw,y,bw,28.0),if self.flags&4!=0{"☑ System"}else{"☐ System"},Kind::Quiet);
+        }else if self.tab==0&&self.folder()&&self.meta.as_ref().is_some_and(|m|m.file_attributes()&0x400==0){
+            button(c,f,CALC,Rect::new(12.0,346.0,120.0,28.0),if self.scanning(){"Stop scan"}else{"Recalculate"},Kind::Quiet);
         }else if pages>1{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
             c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · VSS versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
@@ -602,7 +592,7 @@ impl App for Props{
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT=>self.page=(self.page+1).min(self.rows().len().div_ceil(PAGE).max(1)-1),
             READONLY=>self.toggle(1),HIDDEN=>self.toggle(2),ARCHIVE=>self.toggle(32),SYSTEM=>self.toggle(4),
-            CALC if !self.scanning=>self.start_scan(),
+            CALC=>{if self.scanning(){self.stop_scan();}else{self.start_scan();}},
             APPLY=>self.apply(cx),
             DEFAULT_APPS=>{
                 // Use the already-installed Rust Settings association editor,
@@ -649,7 +639,15 @@ impl App for Props{
     }
     fn text(&mut self,s:&str,cx:&mut Cx){if self.share_working||self.version_working{return}if let Some(edit)=&mut self.version_edit{if cx.focus==Some(VERSION_NAME){field::text(&mut edit.name,s,winrust_ui::anim::now_ms());cx.invalidate();}return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field)=edit{if cx.focus==Some(SHARE_NAME){field::text(field,s,winrust_ui::anim::now_ms());cx.invalidate();}}return}if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
     fn message(&mut self,msg:u32,wp:usize,_:isize,cx:&mut Cx){
-        if msg==SCAN{let(generation,scan)=unsafe{*Box::from_raw(wp as *mut (u64,Scan))};if generation==self.generation{self.scan=Some(scan);self.scanning=false;cx.invalidate();}}
+        if msg==SCAN{
+            // Wake only: read the active worker's latest totals. A delayed
+            // wake from a stopped/replaced worker cannot restore stale data.
+            if let Some(worker)=&self.scan_worker{
+                let view=worker.latest();self.scan=Some(view);
+                if !view.running(){self.scan_worker=None;}
+                if self.tab==0||self.tab==1{cx.invalidate();}
+            }
+        }
         else if msg==SHARE_MESSAGE{
             let(generation,message)=unsafe{*Box::from_raw(wp as *mut (u64,ShareMessage))};
             if generation!=self.share_generation{return}
