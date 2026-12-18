@@ -5,6 +5,7 @@ use winrust_ui::{core::App, frame::{Button,Cx,Frame,Id,Mods}, gfx::{Align,Canvas
 type Rows = Vec<(String,String)>;
 mod acl;
 mod shares;
+mod versions;
 const TABS: [&str;5] = ["General","Details","Security","Sharing","Versions"];
 const TAB: Id = 30;
 const CLOSE: Id = 10;
@@ -39,6 +40,11 @@ const SHARE_NAME:Id=160;
 const SHARE_CONFIRM:Id=161;
 const SHARE_CANCEL:Id=162;
 const SHARE_MESSAGE:u32=0x8000+54;
+const VERSION_COPY:Id=170;
+const VERSION_NAME:Id=180;
+const VERSION_CONFIRM:Id=181;
+const VERSION_CANCEL:Id=182;
+const VERSION_MESSAGE:u32=0x8000+55;
 fn attribute_change(current:u32,original:u32,desired:u32,dir:bool)->u32{
     let mask=(original^desired)&(if dir{EDITABLE_FLAGS&!1}else{EDITABLE_FLAGS});
     let a=(current&0x3127&!mask)|(desired&mask);
@@ -199,13 +205,16 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
+enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
+struct VersionEdit{version:versions::Version,name:TextField}
+enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>)}
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<Scan>,scanning:bool,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,allocation:Option<u64>,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool}
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool}
 
 impl Props{
     fn new(path:PathBuf)->Self{
         let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scanning:false,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,allocation:None,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,share_edit:None,share_generation:0,share_working:false};
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false};
         p.refresh();p
     }
     fn refresh(&mut self){
@@ -215,6 +224,7 @@ impl Props{
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.allocation=self.meta.as_ref().filter(|m|m.is_file()&&m.file_attributes()&0x400==0).and_then(|_|allocated(&self.path));
         self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=acl::inspect(&self.path);self.share_generation=self.share_generation.wrapping_add(1);self.sharing=ShareState::Idle;self.share_edit=None;
+        self.version_generation=self.version_generation.wrapping_add(1);self.versions=VersionState::Idle;self.version_edit=None;
     }
     fn rows(&self)->Rows{
         let Some(m)=&self.meta else{return vec![row("Error","File or folder is unavailable.")]};
@@ -236,7 +246,12 @@ impl Props{
                 ShareState::Ready(info)=>info.rows(),
                 ShareState::Error(err)=>vec![row("Sharing","Live SMB information is unavailable."),row("Reason",err.clone())],
             },
-            _=>vec![row("Previous versions","Snapshot and File History enumeration is not implemented."),row("Note","This does not mean there are no backups.")],
+            _=>match &self.versions{
+                VersionState::Idle=>vec![row("Previous versions","Select Refresh to query local VSS snapshots.")],
+                VersionState::Loading=>vec![row("Previous versions","Checking local VSS snapshots…")],
+                VersionState::Ready(info)=>info.rows(),
+                VersionState::Error(err)=>vec![row("Previous versions","VSS information unavailable."),row("Reason",err.clone()),row("Note","This does not mean there are no backups.")],
+            },
         }
     }
     fn folder(&self)->bool{self.meta.as_ref().is_some_and(|m|m.is_dir())}
@@ -284,6 +299,39 @@ impl Props{
             let result=match action{Ok(name)=>shares::create(&path,&info,&name),Err(share)=>shares::remove(&path,&info,&share)};
             let latest=shares::inspect(&path);
             crate::fm::live::post_boxed(hwnd,SHARE_MESSAGE,(generation,ShareMessage::Done(result,latest)));
+        });cx.invalidate();
+    }
+    fn start_versions(&mut self){
+        if self.hwnd==0||self.tab!=4||self.meta.is_none()||self.version_working{return}
+        self.version_generation=self.version_generation.wrapping_add(1);self.versions=VersionState::Loading;
+        let generation=self.version_generation;let hwnd=self.hwnd;let path=self.path.clone();
+        std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,VERSION_MESSAGE,(generation,VersionMessage::Inspected(versions::inspect(&path)))));
+    }
+    fn version_row(&self,row:usize)->Option<usize>{
+        if self.tab!=4||self.version_working||self.dirty(){return None}
+        let VersionState::Ready(info)=&self.versions else{return None};
+        info.export_row(row)
+    }
+    fn open_version(&mut self,row:usize,cx:&mut Cx){
+        let Some(i)=self.version_row(row)else{return};
+        let VersionState::Ready(info)=&self.versions else{return};
+        let version=info.versions[i].clone();
+        let mut name=TextField::new();name.set_text(&version.suggested_name(&info.target.path));
+        self.version_edit=Some(VersionEdit{version,name});cx.invalidate();
+    }
+    fn confirm_version(&mut self,cx:&mut Cx){
+        if self.version_working||self.dirty(){return}
+        let Some(edit)=&self.version_edit else{return};
+        if !versions::valid_name(&edit.name.text){cx.toast("Choose a valid new file name (up to 180 characters).",None);return}
+        let VersionState::Ready(info)=&self.versions else{return};
+        let info=info.clone();let edit=self.version_edit.take().unwrap();
+        let version=edit.version;let name=edit.name.text;
+        self.version_working=true;self.version_generation=self.version_generation.wrapping_add(1);
+        let generation=self.version_generation;let hwnd=self.hwnd;let path=self.path.clone();
+        std::thread::spawn(move||{
+            let result=versions::export(&path,&info,&version,&name);
+            let latest=versions::inspect(&path);
+            crate::fm::live::post_boxed(hwnd,VERSION_MESSAGE,(generation,VersionMessage::Done(result,latest)));
         });cx.invalidate();
     }
     fn toggle(&mut self,mask:u32){
@@ -369,7 +417,7 @@ impl Props{
                 cx.toast(format!("Attributes not saved: {}",std::io::Error::last_os_error()),None);return
             }
         }
-        self.refresh();self.start_shares();cx.toast("Properties saved.",None);
+        self.refresh();self.start_shares();self.start_versions();cx.toast("Properties saved.",None);
     }
 
 }
@@ -382,6 +430,28 @@ impl App for Props{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        if self.version_working{
+            c.text_fit("Saving previous version…",Rect::new(16.0,14.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit("Copying and verifying the snapshot file.",Rect::new(16.0,65.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("The original will not be overwritten.",Rect::new(16.0,96.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
+            return
+        }
+        if let Some(edit)=&mut self.version_edit{
+            let VersionState::Ready(info)=&self.versions else{return};
+            c.text_fit("Save previous version as copy",Rect::new(16.0,12.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&edit.version.date(),Rect::new(16.0,56.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(&edit.version.size(),Rect::new(16.0,84.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Save in the original folder",Rect::new(16.0,116.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(&info.target.path.parent().unwrap_or(&info.target.path).display().to_string(),Rect::new(16.0,142.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("New file name",Rect::new(16.0,176.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            field::field(c,f,VERSION_NAME,Rect::new(16.0,203.0,w-32.0,34.0),&mut edit.name,"New name");
+            c.text_fit("Default data stream only; no original metadata restored.",Rect::new(16.0,248.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Copy inherits the destination folder permissions.",Rect::new(16.0,279.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Existing files are never overwritten.",Rect::new(16.0,310.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            button(c,f,VERSION_CANCEL,Rect::new(w-224.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            button(c,f,VERSION_CONFIRM,Rect::new(w-120.0,h-46.0,104.0,30.0),"Save copy",Kind::Accent);
+            return
+        }
         if self.share_working{
             c.text_fit("Updating SMB share…",Rect::new(16.0,14.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit("Waiting for Windows to complete and verify the request.",Rect::new(16.0,65.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
@@ -457,18 +527,21 @@ impl App for Props{
         let rows=self.rows();let pages=rows.len().div_ceil(PAGE).max(1);self.page=self.page.min(pages-1);
         let card=Rect::new(12.0,108.0,w-24.0,232.0);c.fill(card,8.0,look::CARD);
         for(i,(k,v))in rows.iter().skip(self.page*PAGE).take(PAGE).enumerate(){
-            let y=111.0+i as f32*25.0;let kw=(w*0.29).clamp(96.0,134.0);
+            let y=111.0+i as f32*25.0;let row_index=self.page*PAGE+i;
+            let kw=if self.tab==4&&row_index>=4{(w*0.46).clamp(178.0,210.0)}else{(w*0.29).clamp(96.0,134.0)};
             c.text_fit(k,Rect::new(20.0,y,kw-7.0,24.0),look::BODY,look::T2,Align::Start);
             let change_app=self.tab==0&&!self.folder()&&k=="Opens with";
             let edit_time=if self.tab==0&&self.editable(){TimeField::from_label(k)}else{None};
             let edit_acl=self.acl_row(self.page*PAGE+i).is_some();
             let remove_share=self.share_row(self.page*PAGE+i).is_some();
-            let reserve=if change_app||edit_time.is_some()||edit_acl||remove_share{70.0}else{0.0};
+            let copy_version=self.version_row(row_index).is_some();
+            let reserve=if change_app||edit_time.is_some()||edit_acl||remove_share||copy_version{70.0}else{0.0};
             c.text_fit(v,Rect::new(20.0+kw,y,w-40.0-kw-reserve,24.0),look::BODY,look::T1,Align::Start);
             if change_app{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if let Some(kind)=edit_time{button(c,f,kind.id(),Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
             if edit_acl{button(c,f,ACL_EDIT+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
             if remove_share{button(c,f,SHARE_REMOVE+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Remove…",Kind::Quiet);}
+            if copy_version{button(c,f,VERSION_COPY+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Copy…",Kind::Quiet);}
         }
         if self.tab==0&&self.editable(){
             let y=346.0;let bw=(w-30.0)/4.0;
@@ -479,9 +552,9 @@ impl App for Props{
             button(c,f,SYSTEM,Rect::new(18.0+3.0*bw,y,bw,28.0),if self.flags&4!=0{"☑ System"}else{"☐ System"},Kind::Quiet);
         }else if pages>1{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
-            c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
+            c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · VSS versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Exact local folder shares · not parent shares",4=>"Previous versions not implemented",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Exact local folder shares · not parent shares",4=>"Local VSS only · File History not included",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
@@ -491,7 +564,12 @@ impl App for Props{
         button(c,f,CLOSE,Rect::new(w-94.0,y,82.0,30.0),"Close",if self.dirty(){Kind::Quiet}else{Kind::Accent});
     }
     fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
-        if self.share_working{return}
+        if self.share_working||self.version_working{return}
+        if self.version_edit.is_some(){
+            if b!=Button::Left{return}
+            match id{VERSION_CONFIRM=>self.confirm_version(cx),VERSION_CANCEL=>{self.version_edit=None;cx.invalidate();},_=>{}}
+            return
+        }
         if self.share_edit.is_some(){
             if b!=Button::Left{return}
             match id{SHARE_CONFIRM=>self.confirm_share(cx),SHARE_CANCEL=>{self.share_edit=None;cx.invalidate();},_=>{}}
@@ -511,6 +589,7 @@ impl App for Props{
         }
         if self.time_edit.is_some(){match id{SAVE_TIME=>self.save_timestamp(cx),CANCEL_TIME=>{self.time_edit=None;cx.invalidate();},_=>{}}return}
         match id{
+            i if b==Button::Left&&(VERSION_COPY..VERSION_COPY+PAGE as Id).contains(&i)=>self.open_version(self.page*PAGE+(i-VERSION_COPY)as usize,cx),
             SHARE_CREATE if b==Button::Left=>self.new_share(cx),
             i if b==Button::Left&&(SHARE_REMOVE..SHARE_REMOVE+PAGE as Id).contains(&i)=>self.remove_share(self.page*PAGE+(i-SHARE_REMOVE)as usize,cx),
             i if b==Button::Left&&(ACL_EDIT..ACL_EDIT+PAGE as Id).contains(&i)=>self.open_acl(self.page*PAGE+(i-ACL_EDIT)as usize,cx),
@@ -519,7 +598,7 @@ impl App for Props{
             EDIT_ACCESSED=>self.edit_timestamp(TimeField::Accessed,cx),
             CLOSE=>cx.close_window(),
             COPY=>cx.set_clipboard_text(self.rows().iter().map(|(k,v)|format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n")),
-            REFRESH=>{self.refresh();self.start_scan();self.start_shares();},
+            REFRESH=>{self.refresh();self.start_scan();self.start_shares();self.start_versions();},
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT=>self.page=(self.page+1).min(self.rows().len().div_ceil(PAGE).max(1)-1),
             READONLY=>self.toggle(1),HIDDEN=>self.toggle(2),ARCHIVE=>self.toggle(32),SYSTEM=>self.toggle(4),
@@ -533,13 +612,18 @@ impl App for Props{
                     else{cx.toast("Select the file extension in Default apps, then Refresh.",None);}
                 }else{cx.toast("Rust Settings is not installed.",None);}
             }
-            i if i>=TAB&&i<TAB+TABS.len() as Id=>{self.tab=(i-TAB)as usize;self.page=0;if self.tab==3&&matches!(&self.sharing,ShareState::Idle){self.start_shares();}}
+            i if i>=TAB&&i<TAB+TABS.len() as Id=>{self.tab=(i-TAB)as usize;self.page=0;if self.tab==3&&matches!(&self.sharing,ShareState::Idle){self.start_shares();}if self.tab==4&&matches!(&self.versions,VersionState::Idle){self.start_versions();}}
             _=>{}
         }cx.invalidate();
     }
-    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if self.share_working{return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field)=edit{if id==SHARE_NAME{field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}return}if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if id==TIME_FIELD{edit.field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}else if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
+    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if self.share_working||self.version_working{return}if let Some(edit)=&mut self.version_edit{if id==VERSION_NAME{edit.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field)=edit{if id==SHARE_NAME{field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}return}if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if id==TIME_FIELD{edit.field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}else if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
     fn key(&mut self,vk:u32,mods:Mods,cx:&mut Cx)->bool{
-        if self.share_working{return true}
+        if self.share_working||self.version_working{return true}
+        if self.version_edit.is_some(){
+            if vk==0x1b{self.version_edit=None;cx.invalidate();return true}
+            if cx.focus==Some(VERSION_NAME){let ev=field::key(&mut self.version_edit.as_mut().unwrap().name,cx,vk,mods,winrust_ui::anim::now_ms());cx.invalidate();return ev.used()}
+            return false
+        }
         if self.share_edit.is_some(){
             if vk==0x1b{self.share_edit=None;cx.invalidate();return true}
             if cx.focus==Some(SHARE_NAME){if let Some(ShareEdit::Create(field))=&mut self.share_edit{
@@ -563,7 +647,7 @@ impl App for Props{
             cx.invalidate();return ev.used();
         }false
     }
-    fn text(&mut self,s:&str,cx:&mut Cx){if self.share_working{return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field)=edit{if cx.focus==Some(SHARE_NAME){field::text(field,s,winrust_ui::anim::now_ms());cx.invalidate();}}return}if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
+    fn text(&mut self,s:&str,cx:&mut Cx){if self.share_working||self.version_working{return}if let Some(edit)=&mut self.version_edit{if cx.focus==Some(VERSION_NAME){field::text(&mut edit.name,s,winrust_ui::anim::now_ms());cx.invalidate();}return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field)=edit{if cx.focus==Some(SHARE_NAME){field::text(field,s,winrust_ui::anim::now_ms());cx.invalidate();}}return}if self.acl_edit.is_some(){return}if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
     fn message(&mut self,msg:u32,wp:usize,_:isize,cx:&mut Cx){
         if msg==SCAN{let(generation,scan)=unsafe{*Box::from_raw(wp as *mut (u64,Scan))};if generation==self.generation{self.scan=Some(scan);self.scanning=false;cx.invalidate();}}
         else if msg==SHARE_MESSAGE{
@@ -578,6 +662,19 @@ impl App for Props{
                 }
             };
             self.sharing=match latest{Ok(info)=>ShareState::Ready(info),Err(error)=>ShareState::Error(error)};
+            cx.invalidate();
+        }else if msg==VERSION_MESSAGE{
+            let(generation,message)=unsafe{*Box::from_raw(wp as *mut (u64,VersionMessage))};
+            if generation!=self.version_generation{return}
+            let latest=match message{
+                VersionMessage::Inspected(result)=>result,
+                VersionMessage::Done(result,latest)=>{
+                    self.version_working=false;self.page=0;
+                    match result{Ok(note)=>cx.toast(note,None),Err(err)=>cx.toast(err,None)}
+                    latest
+                }
+            };
+            self.versions=match latest{Ok(info)=>VersionState::Ready(info),Err(error)=>VersionState::Error(error)};
             cx.invalidate();
         }
     }
