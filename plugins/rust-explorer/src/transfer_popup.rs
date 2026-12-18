@@ -1,7 +1,7 @@
 //! Hiding the transient window never cancels the transfer.
 use std::{sync::{Arc,atomic::Ordering::Relaxed},time::Instant,collections::VecDeque};
 use crate::jobs::Progress;
-use winrust_ui::{core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},look},window::{Options,run}};
+use winrust_ui::{core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},look,field::{self,FieldStyle},field_model::{TextField,Ev}},window::{Options,run}};
 pub(crate) const TICK:u32=0x8000+76;
 const HIDE:Id=10;const CANCEL:Id=11;const PAUSE:Id=12;const CLEAR_QUEUE:Id=13;
 /// Explicit clicks reveal the existing window. The delayed automatic request
@@ -208,15 +208,27 @@ const MERGE_NEXT:Id=45;
 const MERGE_KEEP_ALL:Id=46;
 const MERGE_REPLACE_ALL:Id=47;
 const MERGE_ROW:Id=50;
+const MERGE_SEARCH:Id=56;
+const MERGE_SEARCH_CLEAR:Id=57;
+const MERGE_FIRST:Id=58;
+const MERGE_LAST:Id=59;
 const MERGE_ROWS:usize=5;
+// Indices always refer to the complete, stable conflict list. Filtering
+// changes visibility only; it never discards a previously made choice.
+fn matching_conflicts(conflicts:&[MergeConflict],query:&str)->Vec<usize>{
+    let query=query.trim().replace('/',"\\").to_lowercase();
+    conflicts.iter().enumerate().filter_map(|(i,c)|
+        (query.is_empty()||c.relative.replace('/',"\\").to_lowercase().contains(&query)).then_some(i)).collect()
+}
 
 pub(crate) fn ask_merge(p:Arc<Progress>,target:std::path::PathBuf,files:usize,dirs:usize,conflicts:Vec<MergeConflict>,moving:bool,cross_volume:bool)->MergeChoice{
     if p.cancelled(){return MergeChoice::Cancel}
     p.waiting_conflict.store(true,Relaxed);
     let answer=Arc::new(std::sync::Mutex::new(MergeChoice::Cancel));
     let replace=vec![false;conflicts.len()];
-    let _=run(Box::new(MergePrompt{p:p.clone(),answer:answer.clone(),target,files,dirs,conflicts,replace,page:0,moving,cross_volume}),
-        Options{class:"WinRustFolderMerge",size:(680.0,480.0),icon:0,place_file:None});
+    let filtered=(0..conflicts.len()).collect();
+    let _=run(Box::new(MergePrompt{p:p.clone(),answer:answer.clone(),target,files,dirs,conflicts,replace,page:0,moving,cross_volume,search:TextField::new(),filtered,clock:(0,Instant::now())}),
+        Options{class:"WinRustFolderMerge",size:(720.0,520.0),icon:0,place_file:None});
     p.conflict_hwnd.store(0,Relaxed);
     p.waiting_conflict.store(false,Relaxed);
     if p.cancelled(){return MergeChoice::Cancel}
@@ -235,9 +247,20 @@ struct MergePrompt{
     page:usize,
     moving:bool,
     cross_volume:bool,
+    search:TextField,
+    filtered:Vec<usize>,
+    clock:(u64,Instant),
 }
 impl MergePrompt{
-    fn pages(&self)->usize{self.conflicts.len().div_ceil(MERGE_ROWS).max(1)}
+    fn pages(&self)->usize{self.filtered.len().div_ceil(MERGE_ROWS).max(1)}
+    fn now(&self)->u64{self.clock.0.saturating_add(self.clock.1.elapsed().as_millis() as u64)}
+    fn refilter(&mut self){
+        self.filtered=matching_conflicts(&self.conflicts,&self.search.text);
+        self.page=0;
+    }
+    fn apply_visible(&mut self,value:bool){
+        for &i in &self.filtered{self.replace[i]=value;}
+    }
     fn respond(&self,answer:MergeChoice,cx:&mut Cx){
         if !self.p.cancelled(){*self.answer.lock().unwrap()=answer;}
         cx.close_window();
@@ -247,7 +270,7 @@ impl App for MergePrompt{
     fn title(&self)->String{if self.moving{"Move and merge folders"}else{"Copy and merge folders"}.into()}
     fn popup(&self)->bool{true}
     fn caption_height(&self)->f32{0.0}
-    fn min_size(&self)->(f32,f32){(650.0,480.0)}
+    fn min_size(&self)->(f32,f32){(680.0,520.0)}
     fn start(&mut self,h:isize){
         self.p.conflict_hwnd.store(h,Relaxed);
         winrust_ui::window::post(h,TICK,0,0);
@@ -255,6 +278,7 @@ impl App for MergePrompt{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        self.clock=(f.now,Instant::now());
         c.text_fit(if self.moving{"Move and merge folders"}else{"Copy and merge folders"},Rect::new(20.0,10.0,w-40.0,38.0),Font::new(23.0,600),look::T1,Align::Start);
         c.text_fit(&self.target.display().to_string(),Rect::new(20.0,50.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&format!("{} new files · {} new folders · {} conflicting files",self.files.saturating_sub(self.conflicts.len()),self.dirs,self.conflicts.len()),
@@ -262,13 +286,20 @@ impl App for MergePrompt{
         if self.conflicts.is_empty(){
             c.text_fit("No nested file conflicts. Existing files stay unchanged.",Rect::new(20.0,119.0,w-40.0,34.0),look::BODY,look::T2,Align::Start);
         }else{
-            button(c,f,MERGE_KEEP_ALL,Rect::new(20.0,109.0,150.0,29.0),"Keep all existing",Kind::Quiet);
-            button(c,f,MERGE_REPLACE_ALL,Rect::new(180.0,109.0,150.0,29.0),"Replace all conflicts",Kind::Quiet);
+            field::field_with(c,f,MERGE_SEARCH,Rect::new(20.0,106.0,w-40.0,32.0),&mut self.search,"Find conflicting file or folder…",&FieldStyle::SEARCH);
+            let filtering=!self.search.text.trim().is_empty();
+            if !self.filtered.is_empty(){
+                button(c,f,MERGE_KEEP_ALL,Rect::new(20.0,147.0,150.0,29.0),if filtering{"Keep matches"}else{"Keep all existing"},Kind::Quiet);
+                button(c,f,MERGE_REPLACE_ALL,Rect::new(180.0,147.0,150.0,29.0),if filtering{"Replace matches"}else{"Replace all conflicts"},Kind::Quiet);
+            }
             let selection=self.replace.iter().filter(|&&v|v).count();
-            c.text_fit(&format!("{selection} selected for replacement"),Rect::new(340.0,109.0,w-360.0,29.0),look::BODY,look::T2,Align::End);
-            for (row,conflict) in self.conflicts.iter().skip(self.page*MERGE_ROWS).take(MERGE_ROWS).enumerate(){
-                let i=self.page*MERGE_ROWS+row;
-                let y=148.0+row as f32*44.0;
+            c.text_fit(&format!("{selection} selected in all conflicts"),Rect::new(340.0,147.0,w-360.0,29.0),look::BODY,look::T2,Align::End);
+            if self.filtered.is_empty(){
+                c.text_fit("No matching conflicts.",Rect::new(20.0,190.0,w-40.0,34.0),look::BODY,look::T2,Align::Start);
+            }
+            for (row,&i) in self.filtered.iter().skip(self.page*MERGE_ROWS).take(MERGE_ROWS).enumerate(){
+                let conflict=&self.conflicts[i];
+                let y=186.0+row as f32*44.0;
                 c.fill(Rect::new(20.0,y,w-40.0,41.0),6.0,look::CARD);
                 c.text_fit(&conflict.relative,Rect::new(29.0,y+1.0,w-193.0,20.0),look::BODY,look::T1,Align::Start);
                 c.text_fit(&format!("Incoming {} · existing {}",crate::size_text(conflict.incoming_size),crate::size_text(conflict.existing_size)),
@@ -276,10 +307,16 @@ impl App for MergePrompt{
                 button(c,f,MERGE_ROW+row as Id,Rect::new(w-147.0,y+5.0,118.0,31.0),
                     if self.replace[i]{"Replace"}else{"Keep existing"},Kind::Quiet);
             }
-            let y=371.0;
-            if self.page>0{button(c,f,MERGE_PREV,Rect::new(20.0,y,94.0,28.0),"Previous",Kind::Quiet);}
-            if self.page+1<self.pages(){button(c,f,MERGE_NEXT,Rect::new(w-114.0,y,94.0,28.0),"Next",Kind::Quiet);}
-            c.text_fit(&format!("Page {} of {}",self.page+1,self.pages()),Rect::new(120.0,y,w-240.0,28.0),look::BODY,look::T2,Align::Center);
+            let y=409.0;
+            if self.page>0{
+                button(c,f,MERGE_FIRST,Rect::new(20.0,y,65.0,28.0),"First",Kind::Quiet);
+                button(c,f,MERGE_PREV,Rect::new(90.0,y,82.0,28.0),"Previous",Kind::Quiet);
+            }
+            if self.page+1<self.pages(){
+                button(c,f,MERGE_NEXT,Rect::new(w-172.0,y,82.0,28.0),"Next",Kind::Quiet);
+                button(c,f,MERGE_LAST,Rect::new(w-85.0,y,65.0,28.0),"Last",Kind::Quiet);
+            }
+            c.text_fit(&format!("{} matches · Page {} of {}",self.filtered.len(),self.page+1,self.pages()),Rect::new(178.0,y,w-356.0,28.0),look::BODY,look::T2,Align::Center);
         }
         if self.cross_volume{
             c.text_fit("Selected originals are retained in source recovery; skipped files stay.",Rect::new(20.0,h-80.0,w-40.0,18.0),look::BODY,look::T2,Align::Start);
@@ -296,20 +333,50 @@ impl App for MergePrompt{
         match id{
             MERGE_PREV=>self.page=self.page.saturating_sub(1),
             MERGE_NEXT=>self.page=(self.page+1).min(self.pages()-1),
-            MERGE_KEEP_ALL=>self.replace.fill(false),
-            MERGE_REPLACE_ALL=>self.replace.fill(true),
+            MERGE_FIRST=>self.page=0,
+            MERGE_LAST=>self.page=self.pages()-1,
+            MERGE_SEARCH_CLEAR=>{self.search.set_text("");self.refilter();cx.focus(MERGE_SEARCH);}
+            MERGE_KEEP_ALL=>self.apply_visible(false),
+            MERGE_REPLACE_ALL=>self.apply_visible(true),
             MERGE_ACCEPT=>self.respond(MergeChoice::Merge(self.replace.clone()),cx),
             MERGE_KEEP_FOLDER=>self.respond(MergeChoice::KeepBoth,cx),
             MERGE_SYSTEM=>self.respond(MergeChoice::SystemReview,cx),
             MERGE_CANCEL=>self.respond(MergeChoice::Cancel,cx),
             id if (MERGE_ROW..MERGE_ROW+MERGE_ROWS as Id).contains(&id)=>{
-                if let Some(choice)=self.replace.get_mut(self.page*MERGE_ROWS+(id-MERGE_ROW)as usize){*choice=!*choice;}
+                if let Some(&i)=self.filtered.get(self.page*MERGE_ROWS+(id-MERGE_ROW)as usize){self.replace[i]=!self.replace[i];}
             }
             _=>return,
         }
         cx.invalidate();
     }
-    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
+    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){
+        if id==MERGE_SEARCH{let now=self.now();self.search.mouse_down(x,cx.mods.shift,now);cx.invalidate();}
+    }
+    fn drag(&mut self,id:Id,x:f32,_:f32,cx:&mut Cx){
+        if id==MERGE_SEARCH{let now=self.now();self.search.mouse_drag(x,now);cx.invalidate();}
+    }
+    fn release(&mut self,id:Id,_:&mut Cx){if id==MERGE_SEARCH{self.search.mouse_up();}}
+    fn key(&mut self,vk:u32,m:Mods,cx:&mut Cx)->bool{
+        if vk==0x1b{cx.close_window();return true}
+        if m.ctrl&&vk==0x46&&!self.conflicts.is_empty(){cx.focus(MERGE_SEARCH);return true}
+        if cx.focus==Some(MERGE_SEARCH){
+            let now=self.now();
+            let ev=field::key(&mut self.search,cx,vk,m,now);
+            if ev==Ev::Edited{self.refilter();}
+            if ev.used(){cx.invalidate();return true}
+        }
+        match vk{
+            0x21=>self.page=self.page.saturating_sub(10),
+            0x22=>self.page=(self.page+10).min(self.pages()-1),
+            _=>return false,
+        }
+        cx.invalidate();true
+    }
+    fn text(&mut self,s:&str,cx:&mut Cx){
+        if cx.focus==Some(MERGE_SEARCH){
+            let now=self.now();field::text(&mut self.search,s,now);self.refilter();cx.invalidate();
+        }
+    }
     fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){if msg==TICK&&self.p.cancelled(){cx.close_window();}}
 }
 
@@ -376,4 +443,21 @@ impl App for JobError{
     }
     fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){if id==DISMISS{cx.close_window()}}
     fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
+}
+
+
+#[cfg(test)]
+mod merge_filter_tests{
+    use super::*;
+    #[test]
+    fn large_conflict_filter_preserves_stable_indices_and_matches_paths(){
+        let conflicts:Vec<_>=(0..42_807).map(|i|MergeConflict{
+            relative:format!("Folder-{}/File-{i}.txt",i%100),incoming_size:1,existing_size:2,
+        }).collect();
+        assert_eq!(matching_conflicts(&conflicts,"").len(),42_807);
+        assert_eq!(matching_conflicts(&conflicts,"folder-42\\file-42.txt"),vec![42]);
+        assert_eq!(matching_conflicts(&conflicts," FOLDER-42/File-42842.txt "),Vec::<usize>::new());
+        assert_eq!(matching_conflicts(&conflicts," FOLDER-42/File-42442.txt "),vec![42_442]);
+        assert!(matching_conflicts(&conflicts,"not-present").is_empty());
+    }
 }
