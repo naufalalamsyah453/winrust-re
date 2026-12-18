@@ -224,9 +224,15 @@ mod tests {
         v.export(&mut cx);
         v.picker_choice(PickChoice::Cancel, &mut cx);
         assert!(v.picker.is_none() && v.dlg.is_none());
+        cx.reqs.clear();
         v.elevate(&mut cx);
         assert!(matches!(v.dlg, Some(Dlg::Elevation)));
-        assert_eq!(cx.focus, Some(dialog::ID_CANCEL));
+        // Cx::focus queues a host request; a headless test has no window
+        // host to update Cx::focus. Verify the actual requested focus.
+        assert!(cx.reqs.iter().any(|r| matches!(r, winrust_ui::frame::Req::Focus(id) if *id == dialog::ID_CANCEL)));
+        assert!(!v.key(0x0d, Mods::default(), &mut cx));
+        assert!(matches!(v.dlg, Some(Dlg::Elevation)));
+        cx.focus = Some(dialog::ID_CANCEL);
         assert!(v.key(0x1b, Mods::default(), &mut cx));
         assert!(v.dlg.is_none());
         assert!(!v.admin);
