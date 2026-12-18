@@ -10,6 +10,13 @@ replace the signed latest release until all required acceptance gates pass.
 - [ ] Transitions: restore/minimize from taskbar, opening, tiling, resize:
   inspect real frames on Windows with custom and native renderer, no ghost/black
   frame, no dropped animation or abrupt geometry change.
+- [ ] Start Menu Power dropdown: keep the launcher visible by drawing the
+  flyout in the same Start panel, anchored to its footer button, in compact
+  and fullscreen layouts. Toggle, Esc and clicks elsewhere inside Start
+  dismiss only the flyout; only an actual action closes Start. Restart and
+  shutdown retain the existing confirmation. Regression tests cover both
+  layouts, bar sides, scaling, resize, search retention and deferred actions;
+  verify on the real Windows desktop before release.
 - [ ] File conflict UI: first increment handles Keep both, Skip and Cancel
   for writable filesystem paths. Native replacement now stages bounded batches
   (up to 64 ordinary local COPY files, including non-conflicting names), keeps

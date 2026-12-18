@@ -1315,3 +1315,96 @@ fn fullscreen_pinned_home_is_flat_and_all_apps_remain_available() {
     p.fill();
     assert!(!p.cells.is_empty());
 }
+
+#[test]
+fn power_dropdown_keeps_start_open_and_stays_above_its_button() {
+    for compact in [false, true] {
+        for side in [Side::Bottom, Side::Left, Side::Right] {
+            for scale in [1.0, 1.5, 2.0, 2.5] {
+                let mut p = panel();
+                p.compact = compact;
+                p.side = side;
+                p.fit((1440.0 / scale, 900.0 / scale));
+                let button = p.foot_rects()[2];
+                let at = middle(button);
+                assert_eq!(p.hit(at.0, at.1), Some(POWER));
+                let cx = click(&mut p, at);
+                assert!(!cx.close_asked() && cx.then.is_none(), "opening the dropdown must not close Start or run an action");
+                assert!(p.power_menu_open());
+                let m = p.menu.as_ref().unwrap();
+                assert_eq!(m.rows.len(), 4);
+                for (i, action) in [PowerAction::Lock, PowerAction::Sleep, PowerAction::Restart, PowerAction::Shutdown].into_iter().enumerate() {
+                    assert!(matches!(&m.rows[i], MenuRow::Item { act: Act::Power(a), .. } if *a == action));
+                }
+                let b = p.menu_rect(m);
+                let a = p.lay.area;
+                assert!(b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= button.y);
+                for (i, row) in p.menu_rows() {
+                    assert_eq!(p.hit(row.cx(), row.cy()), Some(MENU + i as i32));
+                }
+                assert_eq!(p.hit(at.0, at.1), Some(POWER));
+                let cx = click(&mut p, at);
+                assert!(p.menu.is_none() && !cx.close_asked() && cx.then.is_none(), "toggle off leaves Start open");
+            }
+        }
+    }
+}
+
+#[test]
+fn power_dropdown_dismissal_preserves_search_and_does_not_launch_an_app() {
+    let mut p = panel();
+    p.set_query("paint".to_string());
+    let before = (p.query.clone(), p.sel, p.tab, p.page, p.list_scroll);
+    let at = middle(p.foot_rects()[2]);
+    assert!(!click(&mut p, at).close_asked());
+    assert!(p.power_menu_open() && p.escape());
+    assert!(p.menu.is_none());
+    assert_eq!((p.query.clone(), p.sel, p.tab, p.page, p.list_scroll), before);
+    click(&mut p, at);
+    let field = middle(p.field());
+    assert_eq!(p.hit(field.0, field.1), Some(MENU_DIM));
+    let cx = click(&mut p, field);
+    assert!(p.menu.is_none() && !cx.close_asked() && cx.then.is_none());
+    assert_eq!((p.query.clone(), p.sel, p.tab, p.page, p.list_scroll), before);
+}
+
+#[test]
+fn power_dropdown_reanchors_on_resize_and_ignores_secondary_mouse_buttons() {
+    let mut p = panel();
+    p.compact = true;
+    p.fit((1440.0, 900.0));
+    let at = middle(p.foot_rects()[2]);
+    click(&mut p, at);
+    let old = p.menu_rect(p.menu.as_ref().unwrap());
+    p.fit((1024.0, 600.0));
+    assert!(p.power_menu_open());
+    let b = p.menu_rect(p.menu.as_ref().unwrap());
+    assert!(old.y != b.y && b.y + b.h <= p.foot_rects()[2].y);
+    let row = p.menu_rows()[3].1;
+    let mut cx = Cx::default();
+    p.click(MENU + 3, Button::Right, &mut cx);
+    assert!(p.power_menu_open() && !cx.close_asked() && cx.then.is_none());
+    assert_eq!(p.hit(row.cx(), row.cy()), Some(MENU + 3));
+
+    // The fourth item can be selected by keyboard without executing a real shutdown in demo data.
+    assert_eq!(p.nav(None, Dir::Down), Some(MENU));
+    assert_eq!(p.nav(None, Dir::Up), Some(MENU + 3));
+    p.enter(Some(MENU + 3), Mods::default(), &mut cx);
+    assert!(p.menu.is_none() && cx.close_asked() && cx.then.is_none());
+}
+
+#[test]
+fn power_dropdown_defers_live_actions_until_start_closes() {
+    for i in 0..4 {
+        let mut p = panel();
+        let at = middle(p.foot_rects()[2]);
+        let cx = click(&mut p, at);
+        assert!(p.power_menu_open() && !cx.close_asked() && cx.then.is_none());
+        // Queue but never execute the live callback. No Windows power operation is performed.
+        p.fixed = false;
+        let mut cx = Cx::default();
+        p.click(MENU + i, Button::Left, &mut cx);
+        assert!(p.menu.is_none() && cx.close_asked() && cx.then.is_some());
+        drop(cx);
+    }
+}

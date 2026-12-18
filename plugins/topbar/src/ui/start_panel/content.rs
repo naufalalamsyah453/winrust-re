@@ -188,7 +188,11 @@ impl Content for StartPanel {
                 return Some(MENU_SUB + i as i32);
             }
             let row = self.menu_rows().into_iter().find(|(i, r)| r.contains(x, y) && live(self.menu_row(MENU + *i as i32)));
-            return Some(row.map_or(MENU_DIM, |(i, _)| MENU + i as i32));
+            if let Some((i, _)) = row {
+                return Some(MENU + i as i32);
+            }
+            // Clicking the footer's Power button a second time toggles only its own flyout.
+            return Some(if self.power_menu_open() && self.foot_rects()[2].contains(x, y) { POWER } else { MENU_DIM });
         }
         if let Some((b, cols, _)) = self.folder.and_then(|s| self.folder_box(s)) {
             let n = self.folder.and_then(|s| self.folder_cell(s)).map_or(0, |f| f.2.len());
@@ -295,6 +299,10 @@ impl Content for StartPanel {
         }
         // with the menu open a click chooses from it, or only closes it
         if self.menu.is_some() {
+            // A secondary mouse button must not trigger a power action.
+            if self.power_menu_open() && b != Button::Left {
+                return;
+            }
             match (MENU..MENU_DIM).contains(&id).then(|| self.menu_row(id)).flatten() {
                 Some(MenuRow::Item { act, .. }) => {
                     let act = act.clone();
@@ -356,7 +364,7 @@ impl Content for StartPanel {
             BACK => self.recent_view = false,
             USER => cx.close_then(|| open_str("ms-settings:yourinfo")),
             SETTINGS => cx.close_then(|| open_str("ms-settings:")),
-            POWER => cx.close_then(power_menu),
+            POWER if b == Button::Left => self.open_menu(MenuOf::Power, at),
             NEW_DESK => {
                 let on = self.on_desk.clone();
                 cx.close_then(move || on(DeskPick::New));
@@ -604,6 +612,7 @@ impl Content for StartPanel {
         const VK_PRIOR: u32 = 0x21;
         const VK_NEXT: u32 = 0x22;
         if cx.mods.ctrl && (0x31..=0x39).contains(&vk) {
+            if self.power_menu_open() { return true; }
             self.go_desk((vk - 0x31) as usize, cx);
             return true;
         }
@@ -763,27 +772,4 @@ impl StartPanel {
 pub(super) fn open_str(what: &str) {
     // SAFETY: `open` hands the path to the shell.
     unsafe { crate::open(&crate::wide(what)) };
-}
-
-/// The power button: lock, sleep, restart, shut down (the last two ask first). It is a menu of the bar: the launcher has closed
-/// by the time it opens.
-fn power_menu() {
-    let items = vec![
-        BarItem::new(crate::menus::LOCK, t!("Блокировка", "Lock", ja: "ロック", pt: "Bloquear", zh: "锁定")),
-        BarItem::new(crate::menus::MOON, t!("Сон", "Sleep", ja: "スリープ", pt: "Suspender", zh: "睡眠")),
-        BarItem::new(icons::RESTART, t!("Перезагрузка", "Restart", ja: "再起動", pt: "Reiniciar", zh: "重启")),
-        BarItem::new(icons::POWER, t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机")),
-    ];
-    // SAFETY: the cursor position and the bar's own anchor.
-    unsafe {
-        let at = crate::cursor();
-        if let Some(a) = crate::menus::anchor_at(if crate::vert() { at.1 } else { at.0 }) {
-            crate::menus::menu_at(items, 288.0, a, |i| match i {
-                0 => apps::lock(),
-                1 => apps::sleep(),
-                2 => crate::power_click(crate::POW_R),
-                _ => crate::power_click(crate::POW_S),
-            });
-        }
-    }
 }

@@ -63,6 +63,13 @@ impl StartPanel {
                     self.merge_into(to, app);
                 }
             }
+            "menu-power" => self.open_menu(MenuOf::Power, (0.0, 0.0)),
+            "menu-power-compact" => {
+                self.compact = true;
+                self.compact_all = false;
+                self.pinned_home = true;
+                self.open_menu(MenuOf::Power, (0.0, 0.0));
+            }
             "menu-app" | "menu-app-pinned" | "menu-uninstall" | "menu-app-tabs" | "menu-app-folders" => {
                 // the made-up bar has Paint on it for the "pinned" picture: its row reads "Unpin from the bar"
                 if state == "menu-app-pinned" {

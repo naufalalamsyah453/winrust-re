@@ -125,6 +125,10 @@ impl StartPanel {
         }
     }
 
+    pub(super) fn power_menu_open(&self) -> bool {
+        self.menu.as_ref().is_some_and(|m| matches!(&m.of, MenuOf::Power))
+    }
+
     pub(super) fn open_menu(&mut self, of: MenuOf, at: (f32, f32)) {
         let rows = self.menu_of(&of);
         self.pending = None;
@@ -222,6 +226,12 @@ impl StartPanel {
         let rename = t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名");
         let open = t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开");
         match of {
+            MenuOf::Power => vec![
+                item(crate::menus::LOCK, t!("Блокировка", "Lock", ja: "ロック", pt: "Bloquear", zh: "锁定"), Act::Power(PowerAction::Lock)),
+                item(crate::menus::MOON, t!("Сон", "Sleep", ja: "スリープ", pt: "Suspender", zh: "睡眠"), Act::Power(PowerAction::Sleep)),
+                item(icons::RESTART, t!("Перезагрузка", "Restart", ja: "再起動", pt: "Reiniciar", zh: "重启"), Act::Power(PowerAction::Restart)),
+                item(icons::POWER, t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机"), Act::Power(PowerAction::Shutdown)),
+            ],
             // an app of the grid: Open, its tabs and folders in submenus, and Uninstall (the design's menu)
             MenuOf::App(app, in_folder) => {
                 let mut v = vec![item(G_OPEN, open, Act::Open(app.clone()))];
@@ -301,6 +311,16 @@ impl StartPanel {
         let menu = self.menu.take();
         self.pending = None; // a choice of anything else cancels a lookup that is still out
         match act {
+            // Neither tests nor the panel renderer may perform a real power action.
+            Act::Power(_) if self.fixed => cx.close(),
+            // Only selecting an action closes Start. Restart and Shutdown keep the existing confirmation.
+            Act::Power(action) => cx.close_then(move || match action {
+                PowerAction::Lock => apps::lock(),
+                PowerAction::Sleep => apps::sleep(),
+                // SAFETY: the callback runs on the bar's panel thread.
+                PowerAction::Restart => unsafe { crate::power_click(crate::POW_R) },
+                PowerAction::Shutdown => unsafe { crate::power_click(crate::POW_S) },
+            }),
             Act::DeskWall(i) => {
                 let on = self.on_desk.clone();
                 cx.close_then(move || on(DeskPick::Wallpaper(i)));
