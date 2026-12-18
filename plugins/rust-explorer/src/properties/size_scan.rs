@@ -23,7 +23,7 @@ fn allocated(path:&Path,expected:u64)->Option<u64>{
     if unsafe{GetFileInformationByHandle(f.as_raw_handle(),&mut attrs)}==0||attrs.dwFileAttributes&(0x10|REPARSE)!=0{return None}
     let mut info:FILE_STANDARD_INFO=unsafe{std::mem::zeroed()};
     if unsafe{GetFileInformationByHandleEx(f.as_raw_handle(),FileStandardInfo,(&mut info as *mut FILE_STANDARD_INFO).cast(),size_of::<FILE_STANDARD_INFO>() as u32)}==0
-        ||info.Directory!=0||info.EndOfFile<0||info.EndOfFile as u64!=expected||info.AllocationSize<0{return None}
+        ||info.Directory||info.EndOfFile<0||info.EndOfFile as u64!=expected||info.AllocationSize<0{return None}
     Some(info.AllocationSize as u64)
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
