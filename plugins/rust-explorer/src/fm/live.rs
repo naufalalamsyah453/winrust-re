@@ -303,6 +303,9 @@ pub fn run(owner: isize, d: Do) {
                 post_boxed(owner, MSG_NET, (p, ok));
             });
         }
+        Do::DisconnectDrive(root) => {
+            std::thread::spawn(move || crate::network_map::show_disconnect(owner,root));
+        }
         Do::MapDrive => {
             std::thread::spawn(move || crate::network_map::show(owner));
         }

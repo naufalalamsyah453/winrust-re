@@ -518,7 +518,11 @@ impl App for Fm {
                 }
             }
             i if (ID_EJECT..ID_EJECT + 40).contains(&i) && b==Button::Left => {
-                if let Some(d) = self.places.drives.get((i - ID_EJECT) as usize).filter(|d|d.removable).map(|d| d.root.clone()) {
+                let drive=self.places.drives.get((i - ID_EJECT) as usize);
+                if let Some(d)=drive.filter(|d|d.kind==super::look::DriveKind::Net){
+                    self.be.run(self.hwnd,Do::DisconnectDrive(d.root.clone()));
+                    cx.toast("Checking network drive mapping…",None);
+                } else if let Some(d) = drive.filter(|d|d.removable).map(|d| d.root.clone()) {
                     self.be.run(self.hwnd, Do::Eject(d));
                     cx.toast(winrust_common::t!("Проверка устройства перед безопасным извлечением…", "Checking device for safe removal…", ja: "安全な取り外しのためにデバイスを確認しています…", pt: "Verificando dispositivo para remoção segura…", zh: "正在检查设备是否可安全移除…"), None);
                 }

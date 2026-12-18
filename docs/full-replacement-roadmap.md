@@ -23,14 +23,18 @@ replace the signed latest release until all required acceptance gates pass.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
   versions and sharing with capability/permission checks. General now edits
   Hidden, file Read-only, Archive and System without changing the other flags;
-  ACL/timestamps, snapshot enumeration and share management are not complete.
+  Last-modified timestamp is editable explicitly in UTC with a handle identity
+  and last-write check. Creation/access times, ACL editing, snapshot enumeration
+  and share management are not complete.
 - [ ] MTP/PTP browsing and transfer (requires physical phone).
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;
   alternate credentials use the opt-in system wizard. Explicit Discover uses
   Windows network providers (connected, remembered and available disk shares),
-  with bounded enumeration on a background thread. Unmapping UI and real
-  authenticated SMB testing remain outstanding; discovery may be incomplete.
+  with bounded enumeration on a background thread. Mapped network roots also have an explicit Disconnect dialog, verifying the
+  current mapping, refusing active jobs and using no forced disconnect. Forget
+  saved mapping is opt-in. Real authenticated SMB and unavailable/busy provider
+  tests remain outstanding; discovery may be incomplete.
 - [ ] Safe removal: first increment uses Configuration Manager with an exact
   removable-disk match, refuses the Windows disk, multi-letter devices and
   active transfers, displays PnP rejection; never force removal or disable

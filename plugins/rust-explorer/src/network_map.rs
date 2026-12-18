@@ -11,7 +11,7 @@ use winrust_ui::{
     window::{Options,run as run_window},
 };
 use windows_sys::Win32::{
-    NetworkManagement::WNet::{WNetAddConnection2W,WNetOpenEnumW,WNetEnumResourceW,WNetCloseEnum,NETRESOURCEW,RESOURCETYPE_DISK,RESOURCE_CONNECTED,RESOURCE_REMEMBERED,RESOURCE_GLOBALNET,RESOURCEUSAGE_CONTAINER,CONNECT_TEMPORARY,CONNECT_UPDATE_PROFILE},
+    NetworkManagement::WNet::{WNetAddConnection2W,WNetGetConnectionW,WNetCancelConnection2W,WNetOpenEnumW,WNetEnumResourceW,WNetCloseEnum,NETRESOURCEW,RESOURCETYPE_DISK,RESOURCE_CONNECTED,RESOURCE_REMEMBERED,RESOURCE_GLOBALNET,RESOURCEUSAGE_CONTAINER,CONNECT_TEMPORARY,CONNECT_UPDATE_PROFILE},
     Storage::FileSystem::GetLogicalDrives,
 };
 use crate::fm::live::{MSG_PLACES,MSG_SAY,post_boxed};
@@ -264,6 +264,93 @@ impl App for MapDialog{
     }
 }
 
+
+/// Only a mapped drive root from the sidebar is accepted, never an arbitrary
+/// UNC name: disconnecting a UNC name could affect more than one mapping.
+fn root_letter(root:&std::path::Path)->Option<char>{
+    let s=root.to_str()?.as_bytes();
+    (s.len()==3&&s[0].is_ascii_alphabetic()&&s[1]==b':'&&s[2]==b'\\')
+        .then(||s[0].to_ascii_uppercase() as char)
+}
+fn mapped_remote(letter:char)->Result<String,String>{
+    if !letter.is_ascii_uppercase(){return Err("Invalid mapped drive letter.".into())}
+    let local=wide(&format!("{letter}:"));
+    let mut buf=vec![0u16;512];
+    loop{
+        let mut len=buf.len() as u32;
+        let code=unsafe{WNetGetConnectionW(local.as_ptr(),buf.as_mut_ptr(),&mut len)};
+        if code==234&&len as usize>buf.len()&&len<=32768 {buf.resize(len as usize,0);continue}
+        if code!=0{return Err(format!("Mapped drive unavailable ({code}): {}",std::io::Error::from_raw_os_error(code as i32)))}
+        let end=buf.iter().position(|&c|c==0).ok_or("Network provider returned an invalid mapping.")?;
+        let remote=String::from_utf16(&buf[..end]).map_err(|_|"Network provider returned an invalid name.")?;
+        if !remote.starts_with(r"\\")||remote.len()<5||remote.starts_with(r"\\?\")||remote.starts_with(r"\\.\"){
+            return Err("This provider's mapping cannot be safely disconnected here.".into())
+        }
+        return Ok(remote)
+    }
+}
+fn disconnect_mapping(letter:char,expected:&str,forget:bool)->Result<(),String>{
+    if crate::jobs::busy(){return Err("Wait for the file operation to finish before disconnecting.".into())}
+    let actual=mapped_remote(letter)?;
+    // Check the drive's current remote name just before asking the provider.
+    // WNet has no compare-and-disconnect operation; never cancel a whole UNC share.
+    if !actual.eq_ignore_ascii_case(expected){return Err("The drive mapping changed. Nothing was disconnected.".into())}
+    if crate::jobs::busy(){return Err("Wait for the file operation to finish before disconnecting.".into())}
+    let local=wide(&format!("{letter}:"));
+    let code=unsafe{WNetCancelConnection2W(local.as_ptr(),if forget{CONNECT_UPDATE_PROFILE}else{0},0)};
+    if code==0{Ok(())}else{Err(format!("Could not disconnect ({code}): {}",std::io::Error::from_raw_os_error(code as i32)))}
+}
+
+static DISCONNECT_OPEN:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn show_disconnect(owner:isize,root:std::path::PathBuf){
+    use std::sync::atomic::Ordering::Relaxed;
+    if DISCONNECT_OPEN.swap(true,Relaxed){post_boxed(owner,MSG_SAY,"A disconnect dialog is already open.".to_owned());return}
+    struct Reset;
+    impl Drop for Reset{fn drop(&mut self){DISCONNECT_OPEN.store(false,Relaxed);}}
+    let _reset=Reset;
+    let Some(letter)=root_letter(&root)else{post_boxed(owner,MSG_SAY,"Invalid drive root.".to_owned());return};
+    let remote=match mapped_remote(letter){Ok(r)=>r,Err(err)=>{post_boxed(owner,MSG_SAY,err);return}};
+    let choice=Arc::new(Mutex::new(None));
+    let _=run_window(Box::new(DisconnectDialog{letter,remote:remote.clone(),forget:false,choice:choice.clone()}),
+        Options{class:"WinRustDisconnectNetworkDrive",size:(480.0,220.0),icon:0,place_file:None});
+    let decision=*choice.lock().unwrap();
+    if let Some(forget)=decision{
+        match disconnect_mapping(letter,&remote,forget){
+            Ok(())=>{
+                winrust_ui::window::post(owner,MSG_PLACES,0,0);
+                post_boxed(owner,MSG_SAY,format!("{letter}: disconnected. {}",if forget{"Saved mapping removed."}else{"Saved mapping, if any, left unchanged."}));
+            }
+            Err(err)=>{post_boxed(owner,MSG_SAY,err);}
+        }
+    }
+}
+struct DisconnectDialog{letter:char,remote:String,forget:bool,choice:Arc<Mutex<Option<bool>>>}
+impl App for DisconnectDialog{
+    fn title(&self)->String{"Disconnect network drive".into()}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
+    fn min_size(&self)->(f32,f32){(440.0,220.0)}
+    fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
+        let(w,h)=f.size;
+        c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        c.text_fit(&format!("Disconnect {}:?",self.letter),Rect::new(20.0,14.0,w-40.0,36.0),Font::new(23.0,600),look::T1,Align::Start);
+        c.text_fit(&self.remote,Rect::new(20.0,58.0,w-40.0,26.0),look::BODY,look::T1,Align::Start);
+        c.text_fit("Open files or active transfers will prevent disconnection.",Rect::new(20.0,88.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
+        button(c,f,REMEMBER,Rect::new(20.0,122.0,w-40.0,30.0),if self.forget{"☑ Remove saved mapping too"}else{"☐ Remove saved mapping too"},Kind::Quiet);
+        button(c,f,CLOSE,Rect::new(w-224.0,h-46.0,90.0,30.0),"Cancel",Kind::Quiet);
+        button(c,f,CONNECT,Rect::new(w-124.0,h-46.0,104.0,30.0),"Disconnect",Kind::Accent);
+    }
+    fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
+        match id{
+            REMEMBER=>{self.forget=!self.forget;cx.invalidate();}
+            CLOSE=>cx.close_window(),
+            CONNECT=>{*self.choice.lock().unwrap()=Some(self.forget);cx.close_window();}
+            _=>{}
+        }
+    }
+    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
+}
+
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn validates_explicit_share(){
@@ -289,4 +376,12 @@ fn enumeration_strings_are_bounded(){
     let last=unsafe{ptr.add(size_of::<usize>()*buffer.len()/2-1)};
     unsafe{last.write(65);}
     assert_eq!(enum_string(last,&buffer),None);
+}
+
+#[cfg(test)]
+#[test]
+fn disconnect_accepts_drive_roots_only(){
+    use std::path::Path;
+    assert_eq!(root_letter(Path::new(r"z:\")),Some('Z'));
+    for bad in [r"Z:",r"Z:\folder",r"\\server\share",r"\\?\Z:\","x",""]{assert_eq!(root_letter(Path::new(bad)),None,"{bad}");}
 }

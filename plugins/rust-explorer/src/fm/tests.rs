@@ -1950,3 +1950,14 @@ fn dropping_things_on_the_bins_own_list_does_nothing_and_a_deleted_folder_row_is
     // a place of the sidebar is a place for them (the record is not there in this made-up bin: nothing is asked)
     assert!(t.fm.drag_over(&own, 20.0, 210.0));
 }
+
+#[test]
+fn network_drive_action_is_disconnect_not_eject(){
+    let mut t=T::new("folder");
+    let net=t.fm.places.drives.iter().position(|d|d.kind==super::look::DriveKind::Net).unwrap();
+    t.click(ID_EJECT+net as Id,Button::Right);
+    assert!(t.calls().is_empty());
+    t.click(ID_EJECT+net as Id,Button::Left);
+    assert_eq!(t.calls(),[r#"DisconnectDrive("Z:\\")"#]);
+    assert_eq!(t.toasts.last().map(String::as_str),Some("Checking network drive mapping…"));
+}

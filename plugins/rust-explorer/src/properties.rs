@@ -20,6 +20,10 @@ const APPLY: Id = 21;
 const DEFAULT_APPS: Id = 22;
 const ARCHIVE:Id=23;
 const SYSTEM:Id=24;
+const EDIT_MODIFIED:Id=25;
+const TIME_FIELD:Id=26;
+const SAVE_TIME:Id=27;
+const CANCEL_TIME:Id=28;
 const EDITABLE_FLAGS:u32=0x27;
 fn attribute_change(current:u32,original:u32,desired:u32,dir:bool)->u32{
     let mask=(original^desired)&(if dir{EDITABLE_FLAGS&!1}else{EDITABLE_FLAGS});
@@ -157,18 +161,72 @@ fn sharing(p:&Path)->Rows{
     out
 }
 
+
+use windows_sys::Win32::Foundation::{FILETIME,SYSTEMTIME};
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+struct TimeStamp{volume:u32,index:u64,modified:u64}
+struct TimeEdit{stamp:TimeStamp,field:TextField}
+fn time_handle(path:&Path)->Result<(std::fs::File,TimeStamp),String>{
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_WRITE_ATTRIBUTES,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+    let file=std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+        .map_err(|e|format!("Cannot open file attributes: {e}"))?;
+    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut info)}==0{
+        return Err(format!("Cannot read file identity: {}",std::io::Error::last_os_error()))
+    }
+    let index=(u64::from(info.nFileIndexHigh)<<32)|u64::from(info.nFileIndexLow);
+    if index==0||info.dwFileAttributes&0x400!=0{return Err("Timestamp editing is unavailable for this item.".into())}
+    let modified=(u64::from(info.ftLastWriteTime.dwHighDateTime)<<32)|u64::from(info.ftLastWriteTime.dwLowDateTime);
+    Ok((file,TimeStamp{volume:info.dwVolumeSerialNumber,index,modified}))
+}
+fn file_time(t:u64)->FILETIME{FILETIME{dwLowDateTime:t as u32,dwHighDateTime:(t>>32) as u32}}
+fn utc_text(ft:FILETIME)->Option<String>{
+    use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+    let mut st:SYSTEMTIME=unsafe{std::mem::zeroed()};
+    if unsafe{FileTimeToSystemTime(&ft,&mut st)}==0{return None}
+    Some(format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}",st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond))
+}
+fn parse_utc(value:&str)->Option<FILETIME>{
+    use windows_sys::Win32::System::Time::SystemTimeToFileTime;
+    let s=value.trim();
+    if s.len()!=19||!s.is_ascii(){return None}
+    let bytes=s.as_bytes();
+    for (i,b) in bytes.iter().enumerate(){
+        if let Some(expected)=match i{4|7=>Some(b'-'),10=>Some(b' '),13|16=>Some(b':'),_=>None}{
+            if *b!=expected{return None}
+        }else if !b.is_ascii_digit(){return None}
+    }
+    let n=|a,b|s.get(a..b)?.parse::<u16>().ok();
+    let st=SYSTEMTIME{wYear:n(0,4)?,wMonth:n(5,7)?,wDay:n(8,10)?,wDayOfWeek:0,wHour:n(11,13)?,wMinute:n(14,16)?,wSecond:n(17,19)?,wMilliseconds:0};
+    if st.wYear<1601||!(1..=12).contains(&st.wMonth)||!(1..=31).contains(&st.wDay)||st.wHour>23||st.wMinute>59||st.wSecond>59{return None}
+    let mut ft:FILETIME=unsafe{std::mem::zeroed()};
+    if unsafe{SystemTimeToFileTime(&st,&mut ft)}==0||ft.dwHighDateTime==0&&ft.dwLowDateTime==0{return None}
+    (utc_text(ft).as_deref()==Some(s)).then_some(ft)
+}
+fn write_modified(path:&Path,expected:TimeStamp,ft:FILETIME)->Result<(),String>{
+    use windows_sys::Win32::Storage::FileSystem::SetFileTime;
+    let (file,current)=time_handle(path)?;
+    if current!=expected{return Err("The file or its timestamp changed. Reopen the editor before trying again.".into())}
+    if unsafe{SetFileTime(file.as_raw_handle(),std::ptr::null(),std::ptr::null(),&ft)}==0{
+        return Err(format!("Timestamp not saved: {}",std::io::Error::last_os_error()))
+    }
+    Ok(())
+}
+
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<Scan>,scanning:bool,details:Rows,security:Rows,sharing:Rows,allocation:Option<u64>,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String}
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,generation:u64,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>}
 
 impl Props{
     fn new(path:PathBuf)->Self{
         let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scanning:false,details:Vec::new(),security:Vec::new(),sharing:Vec::new(),allocation:None,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new()};
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,generation:0,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None};
         p.refresh();p
     }
     fn refresh(&mut self){
         self.meta=std::fs::symlink_metadata(&self.path).ok();
-        self.name.set_text(&label(&self.path));self.extension_confirm=None;
+        self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;
         self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&EDITABLE_FLAGS);self.flags=self.original_flags;
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.allocation=self.meta.as_ref().filter(|m|m.is_file()&&m.file_attributes()&0x400==0).and_then(|_|allocated(&self.path));
@@ -203,6 +261,31 @@ impl Props{
     }
     fn toggle(&mut self,mask:u32){
         if self.editable()&&!(mask==1&&self.folder()){self.flags^=mask;}
+    }
+    fn edit_modified(&mut self,cx:&mut Cx){
+        if !self.editable(){return}
+        if self.dirty(){cx.toast("Apply or refresh pending properties before editing the timestamp.",None);return}
+        match time_handle(&self.path){
+            Ok((_,stamp))=>{
+                let mut field=TextField::new();
+                if let Some(value)=utc_text(file_time(stamp.modified)){field.set_text(&value);}
+                self.time_edit=Some(TimeEdit{stamp,field});cx.invalidate();
+            }
+            Err(err)=>cx.toast(err,None),
+        }
+    }
+    fn save_modified(&mut self,cx:&mut Cx){
+        let Some(edit)=&self.time_edit else{return};
+        let Some(ft)=parse_utc(&edit.field.text)else{cx.toast("Enter a valid UTC date: YYYY-MM-DD HH:MM:SS.",None);return};
+        // A Save with unchanged display text is a no-op, preserving subsecond precision.
+        if utc_text(file_time(edit.stamp.modified)).as_deref()==Some(edit.field.text.trim()){
+            self.time_edit=None;cx.invalidate();return
+        }
+        match write_modified(&self.path,edit.stamp,ft){
+            Ok(())=>{self.refresh();self.start_scan();cx.toast("Modified timestamp saved.",None);}
+            Err(err)=>cx.toast(err,None),
+        }
+        cx.invalidate();
     }
     fn apply(&mut self,cx:&mut Cx){
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW,SetFileAttributesW};
@@ -246,6 +329,17 @@ impl App for Props{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        if let Some(edit)=&mut self.time_edit{
+            c.text_fit("Edit modified timestamp",Rect::new(16.0,12.0,w-32.0,36.0),Font::new(22.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,58.0,w-32.0,30.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Last modified (UTC)",Rect::new(16.0,112.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
+            field::field(c,f,TIME_FIELD,Rect::new(16.0,146.0,w-32.0,36.0),&mut edit.field,"YYYY-MM-DD HH:MM:SS");
+            c.text_fit("Format: YYYY-MM-DD HH:MM:SS",Rect::new(16.0,190.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Creation and access times are not edited.",Rect::new(16.0,220.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            button(c,f,CANCEL_TIME,Rect::new(w-198.0,h-46.0,82.0,30.0),"Cancel",Kind::Quiet);
+            button(c,f,SAVE_TIME,Rect::new(w-106.0,h-46.0,90.0,30.0),"Save",Kind::Accent);
+            return
+        }
         c.text_fit("Properties",Rect::new(14.0,4.0,w-28.0,26.0),Font::new(13.0,600),look::T1,Align::Start);
         let tabs:Vec<usize>=if self.folder(){vec![0,3,2,4]}else{vec![0,2,1,4]};
         let tw=(w-24.0)/tabs.len()as f32;
@@ -259,9 +353,12 @@ impl App for Props{
         for(i,(k,v))in rows.iter().skip(self.page*PAGE).take(PAGE).enumerate(){
             let y=111.0+i as f32*25.0;let kw=(w*0.29).clamp(96.0,134.0);
             c.text_fit(k,Rect::new(20.0,y,kw-7.0,24.0),look::BODY,look::T2,Align::Start);
-            let reserve=if self.tab==0&&!self.folder()&&k=="Opens with"{70.0}else{0.0};
+            let change_app=self.tab==0&&!self.folder()&&k=="Opens with";
+            let edit_time=self.tab==0&&self.editable()&&k=="Modified";
+            let reserve=if change_app||edit_time{70.0}else{0.0};
             c.text_fit(v,Rect::new(20.0+kw,y,w-40.0-kw-reserve,24.0),look::BODY,look::T1,Align::Start);
-            if reserve>0.0{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
+            if change_app{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
+            if edit_time{button(c,f,EDIT_MODIFIED,Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
         }
         if self.tab==0&&self.editable(){
             let y=346.0;let bw=(w-30.0)/4.0;
@@ -283,7 +380,9 @@ impl App for Props{
         button(c,f,CLOSE,Rect::new(w-94.0,y,82.0,30.0),"Close",if self.dirty(){Kind::Quiet}else{Kind::Accent});
     }
     fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
+        if self.time_edit.is_some(){match id{SAVE_TIME=>self.save_modified(cx),CANCEL_TIME=>{self.time_edit=None;cx.invalidate();},_=>{}}return}
         match id{
+            EDIT_MODIFIED=>self.edit_modified(cx),
             CLOSE=>cx.close_window(),
             COPY=>cx.set_clipboard_text(self.rows().iter().map(|(k,v)|format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n")),
             REFRESH=>{self.refresh();self.start_scan();},
@@ -304,8 +403,16 @@ impl App for Props{
             _=>{}
         }cx.invalidate();
     }
-    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
+    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if let Some(edit)=&mut self.time_edit{if id==TIME_FIELD{edit.field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}else if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
     fn key(&mut self,vk:u32,mods:Mods,cx:&mut Cx)->bool{
+        if self.time_edit.is_some(){
+            if vk==0x1b{self.time_edit=None;cx.invalidate();return true}
+            if cx.focus==Some(TIME_FIELD){
+                let ev=field::key(&mut self.time_edit.as_mut().unwrap().field,cx,vk,mods,winrust_ui::anim::now_ms());
+                if ev==Ev::Enter{self.save_modified(cx);}cx.invalidate();return ev.used();
+            }
+            return false
+        }
         if vk==0x1b{cx.close_window();return true}
         if self.tab==0&&cx.focus==Some(NAME){
             let ev=field::key(&mut self.name,cx,vk,mods,winrust_ui::anim::now_ms());
@@ -313,7 +420,7 @@ impl App for Props{
             cx.invalidate();return ev.used();
         }false
     }
-    fn text(&mut self,s:&str,cx:&mut Cx){if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
+    fn text(&mut self,s:&str,cx:&mut Cx){if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
     fn message(&mut self,msg:u32,wp:usize,_:isize,cx:&mut Cx){if msg==SCAN{let(generation,scan)=unsafe{*Box::from_raw(wp as *mut (u64,Scan))};if generation==self.generation{self.scan=Some(scan);self.scanning=false;cx.invalidate();}}}
 }
 
@@ -331,4 +438,28 @@ fn property_rename_rejects_path_components(){for n in ["", ".", "..", "a/b", "a\
     assert_eq!(attribute_change(1,1,0,true),1);
     assert_eq!(attribute_change(32,32,0,false),0x80);
     assert_eq!(attribute_change(2,0,4,false),6);
+}
+
+#[cfg(test)]
+#[test]
+fn modified_timestamp_uses_utc_and_strict_calendar_dates(){
+    assert_eq!(utc_text(parse_utc("2024-02-29 23:59:59").unwrap()).as_deref(),Some("2024-02-29 23:59:59"));
+    for bad in ["2025-02-29 00:00:00","2026-13-01 00:00:00","2026-01-01 24:00:00","2026-01-01 00:00:60","2026/01/01 00:00:00","2026-01-01T00:00:00","1601-01-01 00:00:00"]{assert!(parse_utc(bad).is_none(),"{bad}");}
+}
+#[cfg(test)]
+#[test]
+fn modified_time_edits_only_same_file_and_preserves_created(){
+    let root=std::env::temp_dir().join(format!("wr-props-time-{}",std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path=root.join("a.txt");std::fs::write(&path,b"content").unwrap();
+    let created=std::fs::metadata(&path).unwrap().creation_time();
+    let (_,stamp)=time_handle(&path).unwrap();
+    let ft=parse_utc("2020-01-02 03:04:05").unwrap();
+    write_modified(&path,stamp,ft).unwrap();
+    let m=std::fs::metadata(&path).unwrap();
+    assert_eq!(m.last_write_time(),(u64::from(ft.dwHighDateTime)<<32)|u64::from(ft.dwLowDateTime));
+    assert_eq!(m.creation_time(),created);
+    assert_eq!(std::fs::read(&path).unwrap(),b"content");
+    assert!(write_modified(&path,stamp,ft).is_err());
+    std::fs::remove_dir_all(root).unwrap();
 }
