@@ -68,6 +68,7 @@ fn leaf(name: &str, txt: bool) -> Option<PathBuf> {
     if txt && path.extension().is_none() { path.set_extension("txt"); }
     Some(path)
 }
+#[cfg(test)]
 fn text_file(name: &std::ffi::OsStr) -> bool {
     Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"))
 }
@@ -82,8 +83,8 @@ fn read_listing(dir: PathBuf) -> io::Result<Listing> {
     let mut truncated = false;
     for (n, item) in fs::read_dir(&dir)?.enumerate() {
         if n == MAX_ENTRIES { truncated = true; break; }
-        let Ok(item) = item else { continue };
-        let Ok(ty) = item.file_type() else { continue };
+        let Ok(item) = item else { truncated=true; continue };
+        let Ok(ty) = item.file_type() else { truncated=true; continue };
         if ty.is_dir() || ty.is_file() {
             entries.push(Entry { name: item.file_name(), dir: ty.is_dir() });
         }
@@ -101,6 +102,9 @@ pub struct Picker {
     visible: Vec<usize>,
     chosen: Vec<usize>,
     txt: bool,
+    filter_name: &'static str,
+    extensions: &'static [&'static str],
+    multiple: bool,
     page: usize,
     rows: usize,
     pending: Option<Receiver<io::Result<Listing>>>,
@@ -116,13 +120,19 @@ impl Picker {
         if let Some(n) = suggested.and_then(Path::file_name) { name.set_text(&n.to_string_lossy()); }
         let mut s = Self { mode, dir: dir.clone(), address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
+            filter_name: "Text (*.txt)", extensions: &["txt"], multiple: true,
             page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new() };
         s.navigate(dir, cx);
         cx.focus(if mode == Mode::Save { NAME } else { ADDRESS });
         s
     }
+    pub fn open_images(near:Option<&Path>,extensions:&'static [&'static str],cx:&mut Cx)->Self{
+        let mut s=Self::new(Mode::Open,near,None,cx);
+        s.filter_name="Pictures";s.extensions=extensions;s.txt=true;s.multiple=false;s.refilter();s
+    }
+    pub fn mode(&self)->Mode{self.mode}
     pub fn title(&self) -> &'static str {
-        match self.mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }
+        match self.mode { Mode::Open if !self.multiple=>"Open picture",Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }
     }
     fn navigate(&mut self, dir: PathBuf, cx: &mut Cx) {
         if self.pending.is_some() { return; } // one bounded background scan at a time
@@ -165,7 +175,7 @@ impl Picker {
     }
     fn refilter(&mut self) {
         self.visible = self.entries.iter().enumerate().filter_map(|(i, e)|
-            (e.dir || (self.mode != Mode::Folder && (!self.txt || text_file(&e.name)))).then_some(i)).collect();
+            (e.dir || (self.mode != Mode::Folder && (!self.txt || Path::new(&e.name).extension().is_some_and(|ext|self.extensions.iter().any(|n|ext.eq_ignore_ascii_case(*n)))))).then_some(i)).collect();
         self.chosen.clear();
         self.page = 0;
     }
@@ -178,7 +188,7 @@ impl Picker {
             return;
         }
         if self.mode == Mode::Folder { return; }
-        if self.mode == Mode::Open && ctrl {
+        if self.mode == Mode::Open && self.multiple && ctrl {
             if let Some(at) = self.chosen.iter().position(|&n| n == i) { self.chosen.remove(at); }
             else if self.chosen.len() < MAX_SELECTION { self.chosen.push(i); }
             else { self.error = format!("Select at most {MAX_SELECTION} files."); return; }
@@ -314,13 +324,13 @@ impl Picker {
         c.text_fit(&format!("{} / {} · {} selected{detail}",self.page+1,self.pages(),self.chosen.len()),Rect::new(x+92.0,py,w-184.0,24.0),Font::new(11.0,400),look::T2,Align::Center);
         if self.mode != Mode::Folder {
             field::field(c,f,NAME,Rect::new(x+12.0,foot+5.0,w-160.0,30.0),&mut self.name,"File name");
-            button(c,f,FILTER,Rect::new(x+w-142.0,foot+5.0,130.0,30.0),if self.txt {"Text (*.txt)"}else{"All files"},Kind::Quiet);
+            button(c,f,FILTER,Rect::new(x+w-142.0,foot+5.0,130.0,30.0),if self.txt {self.filter_name}else{"All files"},Kind::Quiet);
         } else {
             c.text_fit(&self.dir.to_string_lossy(),Rect::new(x+12.0,foot+5.0,w-24.0,30.0),look::BODY,look::T2,Align::Start);
         }
-        let message=if !self.error.is_empty(){&self.error}else if self.mode==Mode::Open {"Ctrl-click to select multiple files."}else{""};
+        let message=if !self.error.is_empty(){&self.error}else if self.mode==Mode::Open && self.multiple {"Ctrl-click to select multiple files."}else{""};
         c.text_fit(message,Rect::new(x+12.0,foot+36.0,w-24.0,24.0),Font::new(11.0,400),if self.error.is_empty(){look::T2}else{look::RED},Align::Start);
-        button(c,f,SYSTEM,Rect::new(x+12.0,y+h-39.0,134.0,30.0),"System dialog…",Kind::Quiet);
+        button(c,f,SYSTEM,Rect::new(x+12.0,y+h-39.0,134.0,30.0),if self.mode==Mode::Folder{"System (pick file)"}else{"System dialog…"},Kind::Quiet);
         button(c,f,CANCEL,Rect::new(x+w-198.0,y+h-39.0,80.0,30.0),"Cancel",Kind::Quiet);
         button(c,f,ACCEPT,Rect::new(x+w-110.0,y+h-39.0,98.0,30.0),match self.mode {Mode::Open=>"Open",Mode::Save=>"Save",Mode::Folder=>"Select"},Kind::Accent);
     }
@@ -354,6 +364,25 @@ mod tests {
         assert!(list.entries[0].dir);
         assert!(list.entries.iter().any(|e| e.name=="日本語.txt"));
         assert!(text_file(std::ffi::OsStr::new("example.TXT")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn image_open_filters_supported_extensions_and_stays_single_selection() {
+        let dir=std::env::temp_dir().join(format!("wr-picker-image-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();
+        for n in ["a.JPG","b.png","c.txt"]{fs::write(dir.join(n),b"x").unwrap();}
+        let near=dir.join("a.JPG");
+        let mut cx=Cx::default();
+        let mut p=Picker::open_images(Some(&near),&["jpg","png"],&mut cx);
+        for _ in 0..200{
+            p.poll(&mut cx);
+            if !p.loading(){break}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(p.ready);
+        assert_eq!(p.visible.len(),2);
+        p.select(0,false,&mut cx);p.select(1,true,&mut cx);
+        assert_eq!(p.accept(),Some(Choice::Open(vec![dir.join("b.png")])));
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]

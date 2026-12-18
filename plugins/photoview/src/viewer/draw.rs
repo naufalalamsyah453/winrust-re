@@ -330,7 +330,10 @@ impl Viewer {
                 c.text("No picture open", Rect::new(x - 250.0, ty, 500.0, 21.0), Font::new(17.0, 600), ui_look::T1, Align::Center);
                 c.text("Open a picture with this program, or drop one here", Rect::new(x - 250.0, ty + 27.0, 500.0, 16.0), ui_look::BODY, ui_look::T2, Align::Center);
                 let bw = c.measure("Browse Pictures", Font::new(13.0, 600)).ceil() + 32.0;
-                button::button(c, f, ID_BROWSE, Rect::new(x - bw / 2.0, ty + 43.0 + 16.0, bw, 36.0), "Browse Pictures", Kind::Accent);
+                let fw = c.measure("Open Folder", Font::new(13.0, 500)).ceil() + 30.0;
+                let bx = x-(bw+fw+8.0)/2.0;
+                button::button(c, f, ID_BROWSE, Rect::new(bx, ty + 43.0 + 16.0, bw, 36.0), "Browse Pictures", Kind::Accent);
+                button::button(c, f, ID_BROWSE_FOLDER,Rect::new(bx+bw+8.0,ty+59.0,fw,36.0),"Open Folder",Kind::Quiet);
             });
         });
     }

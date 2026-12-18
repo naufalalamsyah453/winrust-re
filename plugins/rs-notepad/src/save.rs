@@ -63,7 +63,20 @@ pub fn read(p: &Path) -> Result<(Vec<u8>, Stamp), OpenError> {
 /// not clobber a later arrival; an existing file must keep its identity and
 /// write stamp through confirmation and any encoding question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SaveTarget { New, Existing(TargetStamp) }
+pub enum SaveTarget { New(ParentStamp), Existing(TargetStamp) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParentStamp { volume:u32, index:u64, created:u64 }
+fn parent_stamp(path:&Path)->io::Result<ParentStamp>{
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES};
+    let file=OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle().cast(),&mut i)}==0{return Err(io::Error::last_os_error())}
+    let index=(u64::from(i.nFileIndexHigh)<<32)|u64::from(i.nFileIndexLow);
+    if index==0||i.dwFileAttributes&16==0||i.dwFileAttributes&0x400!=0{return Err(io::Error::other("Choose an ordinary destination folder."))}
+    Ok(ParentStamp{volume:i.dwVolumeSerialNumber,index,created:(u64::from(i.ftCreationTime.dwHighDateTime)<<32)|u64::from(i.ftCreationTime.dwLowDateTime)})
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetStamp { volume: u32, index: u64, size: u64, write: u64, created: u64 }
@@ -90,7 +103,7 @@ impl SaveTarget {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES};
         match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind()==io::ErrorKind::NotFound => Ok(Self::New),
+            Err(e) if e.kind()==io::ErrorKind::NotFound => Ok(Self::New(parent_stamp(path.parent().ok_or_else(||io::Error::other("No parent folder"))?)?)),
             Err(e)=>Err(e),
             Ok(m) if m.is_file() && m.file_attributes()&(0x400|0x1000)==0 => {
                 let file=OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
@@ -104,13 +117,19 @@ impl SaveTarget {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,MoveFileExW};
         match self {
-            Self::New => {
+            Self::New(expected) => {
                 // A flushed temporary sibling is installed with no replacement
                 // or cross-volume fallback. A late arrival survives intact.
                 let parent=path.parent().ok_or_else(||io::Error::other("No parent folder"))?;
                 let leaf=path.file_name().ok_or_else(||io::Error::other("No filename"))?;
-                let target=std::fs::canonicalize(parent)?.join(leaf);
+                if parent_stamp(parent)?!=expected{return Err(io::Error::other("Destination folder changed after selection."))}
+                let canonical=std::fs::canonicalize(parent)?;
+                if parent_stamp(&canonical)?!=expected{return Err(io::Error::other("Destination folder changed after selection."))}
+                let target=canonical.join(leaf);
                 let tmp=temporary(&target,data,Fail::Never)?;
+                if parent_stamp(parent).ok()!=Some(expected)||parent_stamp(&canonical).ok()!=Some(expected){
+                    return Err(io::Error::other(format!("Destination folder changed. Staged file retained: {}",tmp.display())))
+                }
                 if unsafe{MoveFileExW(wide_os(&tmp).as_ptr(),wide_os(&target).as_ptr(),0)}==0{
                     let e=io::Error::last_os_error();let _=std::fs::remove_file(&tmp);return Err(e)
                 }
@@ -327,7 +346,7 @@ pub mod tests {
         let t=Tmp::new("guarded-save");
         let path=t.0.join("a.txt");
         let new=SaveTarget::capture(&path).unwrap();
-        assert_eq!(new,SaveTarget::New);
+        assert!(matches!(new,SaveTarget::New(_)));
         std::fs::write(&path,b"late").unwrap();
         assert!(new.write(&path,b"new").is_err());
         assert_eq!(std::fs::read(&path).unwrap(),b"late");
@@ -346,6 +365,10 @@ pub mod tests {
         let path=t.0.join("new.txt");
         SaveTarget::capture(&path).unwrap().write(&path,b"hello").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(),b"hello");
+        let dir=t.0.join("destination");std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("new.txt");let target=SaveTarget::capture(&path).unwrap();
+        std::fs::rename(&dir,t.0.join("old-destination")).unwrap();std::fs::create_dir(&dir).unwrap();
+        assert!(target.write(&path,b"hello").is_err());assert!(!path.exists());
     }
     
     #[test]

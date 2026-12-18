@@ -151,7 +151,7 @@ impl View {
             (PickPurpose::Save{id,after,..},PickChoice::Save(path))=>{
                 let Some(i)=self.at(id)else{self.stop_closing();return};
                 match SaveTarget::capture(&path){
-                    Ok(SaveTarget::New)=>self.write(i,path,after,false,Some(SaveTarget::New),cx),
+                    Ok(target @ SaveTarget::New(_))=>self.write(i,path,after,false,Some(target),cx),
                     Ok(target @ SaveTarget::Existing(_))=>{
                         let q=dialog("Replace this file?".into(),format!("{}\nThe current contents will be replaced.",path.display()),&[cancel(),"Replace"],false);
                         self.put(Ask::PickOverwrite{id,path,after,target},q,cx);

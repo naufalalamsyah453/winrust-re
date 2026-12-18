@@ -54,11 +54,15 @@ replace the signed latest release until all required acceptance gates pass.
   scans, Ctrl multi-select, text/all-files filter and explicit System dialog
   fallback. Save As confirms existing targets, rechecks file identity, and
   holds the file without write/delete sharing while making a recovery copy;
-  new names install without replacement. Existing targets use guarded
+  new names recheck destination folder identity and install without replacement. Existing targets use guarded
   in-place writing (not atomic replacement); reparse, multi-link and >50 MiB
-  targets need the explicit system fallback. Folder mode is unit-tested but
-  not yet integrated into a Select Folder caller; other applications and
-  third-party dialogs still need coverage. Real visual/keyboard checks remain.
+  targets need the explicit system fallback. PhotoView uses shared Open picture
+  and Select Folder modes (Ctrl+O and Ctrl+Shift+O), with supported image type
+  filters and a single selected image. Its explicit system fallback opens an
+  image rather than returning a bare directory (equivalent viewer navigation).
+  Other applications and third-party dialogs still need coverage. Native picker
+  does not yet create folders or browse virtual namespaces. Real visual/keyboard
+  checks remain.
 
 ## P1 — settings and desktop shell
 - [ ] Third-party Windows notifications (supported identity/permission path).
@@ -102,7 +106,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Properties | Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. |
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
 | USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
-| Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. |
+| Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. |
 | Install/upgrade/rollback | Clean VM and previous v0.8.34 installation, install/upgrade, reboot and uninstall; verify settings, registration, startup, and restoration of any shell integrations. |
 
 Passing CI alone is not manual visual or physical-device acceptance. Keep every
