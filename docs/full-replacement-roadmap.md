@@ -20,6 +20,10 @@ replace the signed latest release until all required acceptance gates pass.
   mixed-volume moves on Windows.
 - [ ] Transfer progress parity: real bytes/time, pause/resume, safely queue
   jobs and reopen via status bar; distinguish system estimates from true speed.
+  Serial queue now accepts up to 16 waiting local file COPY requests (at most
+  64 ordinary files each), rechecks identities/stamps before execution, and
+  exposes a clear-queue action. Directory
+  copies, cuts, deletes, and other destructive/virtual jobs remain immediate-only.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
   versions and sharing with capability/permission checks. General now edits
   Hidden, file Read-only, Archive and System without changing the other flags;
@@ -69,3 +73,23 @@ replace the signed latest release until all required acceptance gates pass.
 - [ ] Verify existing v0.8.34 features with no regression; test default/fallback.
 - [ ] Review each checkbox and update known limitations accurately.
 - [ ] Only then merge to main and allow signed release.
+
+## Manual P0 regression matrix (not yet signed off)
+
+Run on a disposable Windows 11 environment, with scratch files and throwaway
+test shares. Do not use real personal data for conflict, move or delete tests.
+
+| Scenario | Acceptance criteria |
+| --- | --- |
+| Opening, taskbar restore/minimize | Record at the highest practical frame rate; inspect initial, moving and final frames. No black rectangle, transparent border around the animation, duplicate window, stale snapshot, missing animation or size jump. Test every transition type, including disabled, both renderers and app launch from icon/desktop. |
+| Native drag-resize and tiling | Test normal, maximized, left/right tile, repeated resize, mixed DPI and rapid restore. Content and shadow must agree each frame; no flashing old geometry. |
+| Transfer progress | Copy a large test file, pause/resume, hide the popup, click the explorer status progress to reopen. Repeat for cut, recycle and permanent delete (scratch only). The same operation stays visible; no duplicate popup or fake throughput. |
+| Replacement conflict | Copy one ordinary local file onto a same-name file; choose Replace (keep backup), compare the new destination and preserved backup byte-for-byte. Also test cancel, Keep both, Skip, same-file source, late-arrival and destination changed while waiting. |
+| Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count and clear-queue. Modify a waiting source or replace its destination directory: it must be skipped. Confirm cut/delete are not silently queued. |
+| Properties | Rename a scratch file, change only selected attributes, edit Modified explicitly in UTC, verify the creation time/content are unchanged. Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. |
+| SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
+| USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
+| Install/upgrade/rollback | Clean VM and previous v0.8.34 installation, install/upgrade, reboot and uninstall; verify settings, registration, startup, and restoration of any shell integrations. |
+
+Passing CI alone is not manual visual or physical-device acceptance. Keep every
+unverified gate unchecked and the draft PR/production release separate.

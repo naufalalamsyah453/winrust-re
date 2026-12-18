@@ -3,6 +3,7 @@
 //! the end comes to the window as WM_JOB.
 use std::{
     fs,
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -32,7 +33,7 @@ pub struct Progress {
     pub(crate) conflict_hwnd: AtomicIsize,
     pub(crate) current: Mutex<String>,
     pub(crate) route: Mutex<String>, // Esc: packing and unpacking stop at the next step
-    pub(crate) done: AtomicBool, // this job's own end: its ticker stops on it, not on RUNNING (a job that starts next sets that again)
+    pub(crate) done: AtomicBool, // this job's own end: its ticker stops on it, not on the shared scheduler
     started: Instant,
 }
 
@@ -68,7 +69,33 @@ impl Progress {
 }
 
 static JOB: Mutex<Option<Arc<Progress>>> = Mutex::new(None);
-static RUNNING: AtomicBool = AtomicBool::new(false);
+type Work=Box<dyn FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static>;
+struct JobSpec{owner:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,work:Work,queued:bool}
+#[derive(Default)]
+struct Scheduler{running:bool,pending:VecDeque<JobSpec>}
+enum Admission{Start(JobSpec),Queued(usize),Rejected}
+const QUEUE_LIMIT:usize=16;
+impl Scheduler{
+    fn admit(&mut self,mut job:JobSpec,queueable:bool)->Admission{
+        if !self.running{self.running=true;return Admission::Start(job)}
+        if !queueable||job.cut.is_some()||self.pending.len()>=QUEUE_LIMIT{return Admission::Rejected}
+        job.queued=true;self.pending.push_back(job);Admission::Queued(self.pending.len())
+    }
+    fn complete(&mut self)->Option<JobSpec>{
+        let next=self.pending.pop_front();self.running=next.is_some();next
+    }
+}
+static SCHEDULER:Mutex<Scheduler>=Mutex::new(Scheduler{running:false,pending:VecDeque::new()});
+pub(crate) fn queued_count()->usize{SCHEDULER.lock().unwrap().pending.len()}
+pub(crate) fn clear_pending()->usize{
+    let removed=std::mem::take(&mut SCHEDULER.lock().unwrap().pending);
+    let count=removed.len();
+    let owners:std::collections::HashSet<_>=removed.iter().map(|j|j.owner).collect();
+    for owner in owners{
+        crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,"Queued copy operations cancelled.".to_owned());
+    }
+    count
+}
 
 /// The label of the job that runs and how far it is, 0 to 1 (None while its size is not known yet): what the window's status line draws.
 pub fn progress() -> Option<(String, Option<f32>)> {
@@ -84,6 +111,7 @@ pub fn progress() -> Option<(String, Option<f32>)> {
         let secs = p.started.elapsed().as_secs_f64().max(0.1);
         label += &format!("  \u{00B7}  {}", tf!("{}/с", "{}/s", ja: "{}/秒", pt: "{}/s", zh: "{}/秒", super::size_text((b as f64 / secs) as u64)));
     }
+    let queued=queued_count();if queued>0{label+=&format!("  ·  {queued} queued");}
     Some((label, frac))
 }
 
@@ -93,7 +121,7 @@ pub fn show_progress() {
 }
 
 pub fn busy() -> bool {
-    RUNNING.load(Relaxed)
+    SCHEDULER.lock().unwrap().running
 }
 
 /// Asks the running job to stop: a copy stops inside the file it is on (what was copied before stays, a move deletes nothing), a pack
@@ -117,10 +145,22 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Arc<Progress>) -> Result<(), St
 
 /// Runs the operation on a worker; the completion is posted to h as WM_JOB.
 fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: impl FnOnce(&Arc<Progress>) -> Result<(), String> + Send + 'static) -> bool {
-    if RUNNING.swap(true, Relaxed) {
-        return false;
+    schedule(h,what,cut,false,f)
+}
+fn schedule(h:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,queueable:bool,f:impl FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static)->bool{
+    let admission=SCHEDULER.lock().unwrap().admit(JobSpec{owner:h,what,cut,work:Box::new(f),queued:false},queueable);
+    match admission{
+        Admission::Start(job)=>{launch_job(job);true}
+        Admission::Queued(n)=>{
+            crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("Copy queued ({n} waiting)."));
+            true
+        }
+        Admission::Rejected=>false,
     }
-    let p = Progress::new(what);
+}
+fn launch_job(job:JobSpec){
+    let JobSpec{owner:h,what,cut,work:f,queued}=job;
+    let p=Progress::new(what);
     *JOB.lock().unwrap() = Some(p.clone());
     let delayed=p.clone();
     std::thread::spawn(move || {
@@ -149,12 +189,15 @@ fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: im
         }
     });
     std::thread::spawn(move || {
-        let r = f(&p);
+        // A queued request whose originating Explorer window disappeared
+        // is not executed in the background.
+        let r=if queued&&unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(h as _)}==0{
+            Err("Queued copy cancelled: originating window closed.".into())
+        }else{f(&p)};
         *JOB.lock().unwrap() = None;
         p.done.store(true, Relaxed);
         let popup=p.popup_hwnd.load(Relaxed);
         if popup!=0 { winrust_ui::window::post(popup,crate::transfer_popup::TICK,0,0); }
-        RUNNING.store(false, Relaxed);
         let _ = ticker.join();
         let msg = Box::into_raw(Box::new(JobDone { error: r.err(), cut }));
         unsafe {
@@ -162,8 +205,9 @@ fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: im
                 drop(Box::from_raw(msg));
             }
         }
+        let next=SCHEDULER.lock().unwrap().complete();
+        if let Some(next)=next{launch_job(next);}
     });
-    true
 }
 
 /// Delete only the explicitly selected paths. Recycle uses the Windows storage API
@@ -501,6 +545,47 @@ fn replace_stamp(path: &Path) -> Option<ReplaceStamp> {
         attributes:i.dwFileAttributes,
     })
 }
+
+fn fixed_path(p:&Path)->bool{
+    let Some(i)=drive_slot(p) else{return false};
+    let root=crate::w(&format!("{}:\\",(b'A'+i as u8) as char));
+    unsafe{windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr())==3}
+}
+/// Keep queued copy deliberately limited to ordinary files on reliable local
+/// drives, and capture the destination directory rather than just a path.
+#[derive(PartialEq,Eq,Debug)]
+struct QueueDir{canonical:PathBuf,volume:u32,index:u64}
+fn queue_dir(path:&Path)->Option<QueueDir>{
+    use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES};
+    if !fixed_path(path){return None}
+    let canonical=fs::canonicalize(path).ok()?;
+    if !fixed_path(&canonical){return None}
+    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut info)}==0||info.dwFileAttributes&16==0||info.dwFileAttributes&0x400!=0{return None}
+    let index=(u64::from(info.nFileIndexHigh)<<32)|u64::from(info.nFileIndexLow);
+    if index==0{return None}
+    Some(QueueDir{canonical,volume:info.dwVolumeSerialNumber,index})
+}
+struct QueueGuard{sources:Vec<(PathBuf,ReplaceStamp)>,target:QueueDir}
+impl QueueGuard{
+    fn capture(sources:&[PathBuf],to:&Path)->Option<Self>{
+        if sources.is_empty()||sources.len()>64{return None}
+        let target=queue_dir(to)?;
+        let mut stamps=Vec::with_capacity(sources.len());
+        for source in sources{
+            if !fixed_path(source)||!fixed_path(&fs::canonicalize(source).ok()?){return None}
+            stamps.push((source.clone(),replace_stamp(source)?));
+        }
+        Some(Self{sources:stamps,target})
+    }
+    fn unchanged(&self,to:&Path)->bool{
+        queue_dir(to).as_ref()==Some(&self.target)&&self.sources.iter().all(|(path,stamp)|replace_stamp(path).as_ref()==Some(stamp))
+    }
+}
+
 struct ReplacePlan {
     source: PathBuf,
     target: PathBuf,
@@ -514,18 +599,15 @@ impl ReplacePlan {
         // file copy. Folder merges, cut, and providers without reliable ID
         // stay on the explicit system-review path.
         if moving || from.len()!=1 || drive_slot(&from[0]).is_none() || drive_slot(to).is_none(){return None}
-        let fixed=|p:&Path| {
-            let Some(i)=drive_slot(p) else{return false};
-            let root=crate::w(&format!("{}:\\",(b'A'+i as u8) as char));
-            unsafe {windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr())==3}
-        };
-        if !fixed(&from[0]) || !fixed(to){return None}
+        if !fixed_path(&from[0])||!fixed_path(to){return None}
+        let parent=fs::canonicalize(to).ok()?;
+        if !fixed_path(&parent)||!fixed_path(&fs::canonicalize(&from[0]).ok()?){return None}
         let source=from[0].clone();
         let target=to.join(source.file_name()?);
         let source_stamp=replace_stamp(&source)?;
         let target_stamp=replace_stamp(&target)?;
         if (source_stamp.volume,source_stamp.index)==(target_stamp.volume,target_stamp.index){return None}
-        Some(Self{source,target,source_stamp,target_stamp,parent:fs::canonicalize(to).ok()?})
+        Some(Self{source,target,source_stamp,target_stamp,parent})
     }
     fn unchanged(&self)->bool{
         replace_stamp(&self.source).as_ref()==Some(&self.source_stamp)
@@ -583,7 +665,15 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
     if from.is_empty() { return false; }
     let what = if moving { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制") }.to_string();
     let cut = cut_seq.filter(|_| moving).map(|seq| (from.clone(),seq));
-    spawn_with_cut(h, what, cut, move |p| {
+    // Only already-resolved local file copies are eligible to wait. The
+    // clipboard's virtual namespace, directory trees, cuts and deletes remain
+    // immediate-only. Revalidate before a queued copy touches the destination.
+    let guard=if !moving&&busy(){QueueGuard::capture(&from,&to)}else{None};
+    let queueable=guard.is_some();
+    schedule(h,what,cut,queueable,move |p| {
+        if let Some(guard)=guard{
+            if !guard.unchanged(&to){return Err("Queued copy skipped: source or destination changed while waiting.".into())}
+        }
         *p.route.lock().unwrap()=format!("{} → {}",from.first().and_then(|p|p.parent()).map_or(String::new(),|p|p.display().to_string()),to.display());
         if p.cancelled() { return Err("Cancelled".into()); }
         let native = can_fast_copy(&from, &to) && writable(&to);
@@ -1439,5 +1529,50 @@ mod shell_transfer_tests {
         assert!(crate::sh::transfer_with_progress(0,std::slice::from_ref(&cancelled),&dst,true,p).is_err());
         assert!(cancelled.exists());
         assert!(!dst.join("cancelled.txt").exists());
+    }
+}
+
+
+#[cfg(test)]
+mod queue_tests{
+    use super::*;
+    fn spec(label:&str)->JobSpec{JobSpec{owner:0,what:label.into(),cut:None,work:Box::new(|_|Ok(())),queued:false}}
+    #[test]
+    fn scheduler_serializes_only_explicitly_safe_jobs(){
+        let mut q=Scheduler::default();
+        assert!(matches!(q.admit(spec("first"),false),Admission::Start(_)));
+        assert!(matches!(q.admit(spec("delete"),false),Admission::Rejected));
+        assert!(matches!(q.admit(spec("second"),true),Admission::Queued(1)));
+        assert!(matches!(q.admit(spec("third"),true),Admission::Queued(2)));
+        let mut cut=spec("cut");
+        cut.cut=Some((vec![],1));
+        assert!(matches!(q.admit(cut,true),Admission::Rejected));
+        let next=q.complete().unwrap();assert_eq!(next.what,"second");assert!(next.queued&&q.running);
+        assert_eq!(q.complete().unwrap().what,"third");assert!(q.running);
+        assert!(q.complete().is_none());assert!(!q.running);
+    }
+    #[test]
+    fn scheduler_caps_and_can_clear_waiting_copies(){
+        let mut q=Scheduler::default();
+        assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
+        for i in 1..=QUEUE_LIMIT{assert!(matches!(q.admit(spec("copy"),true),Admission::Queued(n) if n==i));}
+        assert!(matches!(q.admit(spec("excess"),true),Admission::Rejected));
+        q.pending.clear();assert!(q.running);
+        assert!(q.complete().is_none());assert!(!q.running);
+    }
+    #[test]
+    fn queued_copy_rejects_changed_file_or_directory(){
+        let root=std::env::temp_dir().join(format!("wr-queue-guard-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let dest=root.join("dest");fs::create_dir_all(&dest).unwrap();
+        let source=root.join("source.txt");fs::write(&source,b"old").unwrap();
+        let guard=QueueGuard::capture(std::slice::from_ref(&source),&dest).unwrap();
+        assert!(guard.unchanged(&dest));
+        fs::write(&source,b"changed content").unwrap();assert!(!guard.unchanged(&dest));
+        let guard=QueueGuard::capture(std::slice::from_ref(&source),&dest).unwrap();
+        fs::rename(&dest,root.join("previous")).unwrap();fs::create_dir(&dest).unwrap();
+        assert!(!guard.unchanged(&dest));
+        assert!(QueueGuard::capture(std::slice::from_ref(&dest),&dest).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 }

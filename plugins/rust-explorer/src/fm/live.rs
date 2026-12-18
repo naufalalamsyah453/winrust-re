@@ -350,7 +350,7 @@ pub fn run(owner: isize, d: Do) {
         }),
         Do::DropOn { paths, to, copy } => defer(move || {
             if !crate::jobs::transfer(owner, paths, to, !copy, None) {
-                crate::transfer_popup::job_error("Another file operation is running. Try again.".into());
+                crate::transfer_popup::job_error("Another file operation is running. Only eligible local file copies can wait; the queue may be full.".into());
             }
         }),
         Do::Zip { dir, paths } => {
