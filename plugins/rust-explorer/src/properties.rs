@@ -40,6 +40,9 @@ const ACL_ADD:Id=132;
 const ACL_SID:Id=133;
 const ACL_REVIEW_ADD:Id=134;
 const ACL_REVIEW_REMOVE:Id=135;
+const ACL_CURRENT:Id=136;
+const ACL_USE_ACCOUNT:Id=137;
+const ACL_LOOKUP_MESSAGE:u32=0x8000+57;
 const SHARE_CREATE:Id=140;
 const SHARE_REMOVE:Id=150;
 const SHARE_NAME:Id=160;
@@ -190,7 +193,8 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Review(acl::Edit)}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit)}
+type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
 enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
 enum VersionRow{Vss(usize),History(usize)}
@@ -207,12 +211,12 @@ impl VersionChoice{
 struct VersionEdit{choice:VersionChoice,name:TextField}
 enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>),HistoryDone(Result<String,String>,file_history::View)}
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<size_scan::View>,scan_worker:Option<std::sync::Arc<size_scan::Worker>>,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_lookup:Option<AccountLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
 
 impl Props{
     fn new(path:PathBuf)->Self{
         let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scan_worker:None,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
         p.refresh();p
     }
     fn refresh(&mut self){
@@ -430,13 +434,58 @@ impl Props{
         if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
         self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
     }
-    fn review_add_acl(&mut self,cx:&mut Cx){
-        let Some(AclState::Sid(field))=&self.acl_edit else{return};
+    fn begin_add_sid(&mut self,sid:&str,cx:&mut Cx){
         let Ok(snapshot)=&self.security else{return};
-        match acl::Edit::begin_add(&self.path,snapshot,field.text.trim()){
+        match acl::Edit::begin_add(&self.path,snapshot,sid){
             Ok(edit)=>{self.acl_edit=Some(AclState::Review(edit));cx.invalidate();}
             Err(err)=>cx.toast(err,None),
         }
+    }
+    fn review_add_acl(&mut self,cx:&mut Cx){
+        let Some(AclState::Sid(field))=&self.acl_edit else{return};
+        let query=field.text.trim().to_owned();
+        if query.starts_with("S-") {self.begin_add_sid(&query,cx);return}
+        if !acl::valid_account_query(&query){cx.toast("Enter an exact Windows account or group name.",None);return}
+        if self.acl_lookup.is_some(){cx.toast("A previous account lookup is still running. Try again when it finishes.",None);return}
+        let slot:AccountLookup=std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker=slot.clone();
+        let h=cx.hwnd();let input=query.clone();
+        // The worker has no file handle and cannot modify permissions. Message
+        // is wake-only; no raw heap allocation can leak on dialog close.
+        let spawned=std::thread::Builder::new().name("winrust-account-lookup".into()).spawn(move||{
+            let result=acl::resolve_account(&input);
+            if let Ok(mut cell)=worker.lock(){*cell=Some(result);}
+            unsafe{windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as *mut _,ACL_LOOKUP_MESSAGE,0,0);}
+        });
+        if let Err(e)=spawned{cx.toast(format!("Could not start account lookup: {e}"),None);return}
+        self.acl_lookup=Some(slot);
+        self.acl_edit=Some(AclState::Looking(query));cx.invalidate();
+    }
+    fn current_acl_account(&mut self,cx:&mut Cx){
+        if !matches!(&self.acl_edit,Some(AclState::Sid(_))){return}
+        match acl::process_account(){
+            Ok(account)=>{self.acl_edit=Some(AclState::Account(account));cx.invalidate();}
+            Err(e)=>cx.toast(e,None),
+        }
+    }
+    fn use_acl_account(&mut self,cx:&mut Cx){
+        let Some(AclState::Account(account))=&self.acl_edit else{return};
+        let sid=account.sid.clone();
+        self.begin_add_sid(&sid,cx);
+    }
+    fn finish_acl_lookup(&mut self,cx:&mut Cx){
+        let result=self.acl_lookup.as_ref().and_then(|slot|slot.lock().ok()?.take());
+        let Some(result)=result else{return};
+        self.acl_lookup=None;
+        // Cancelled or replaced review: discard the result. A new name lookup
+        // cannot start while an earlier OS lookup is still outstanding.
+        if !matches!(&self.acl_edit,Some(AclState::Looking(_))){return}
+        let Some(AclState::Looking(query))=self.acl_edit.take()else{return};
+        match result{
+            Ok(account)=>self.acl_edit=Some(AclState::Account(account)),
+            Err(e)=>{let mut field=TextField::new();field.set_text(&query);self.acl_edit=Some(AclState::Sid(field));cx.toast(e,None);}
+        }
+        cx.invalidate();
     }
     fn save_acl(&mut self,cx:&mut Cx){
         let Some(AclState::Review(edit))=self.acl_edit.take()else{return};
@@ -551,14 +600,45 @@ impl App for Props{
             return
         }
         if let Some(AclState::Sid(sid))=&mut self.acl_edit{
-            c.text_fit("Add explicit Allow entry",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit("Choose who gets access",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("Account or group ID (SID)",Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
-            field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,"S-1-5-…");
-            c.text_fit("Enter an exact SID. Account name lookup is not yet available.",Rect::new(16.0,182.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
-            c.text_fit("Verify the principal before granting any rights.",Rect::new(16.0,209.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Windows account, group, or exact SID",Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,r"PC\username, DOMAIN\group, or S-1-…");
+            c.text_fit("A qualified name avoids choosing the wrong account.",Rect::new(16.0,181.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("Windows may look up names in connected domains.",Rect::new(16.0,207.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_CURRENT,Rect::new(16.0,249.0,192.0,32.0),"Current WinRust account",Kind::Quiet);
+            c.text_fit("Manual SID entry does not verify an account name.",Rect::new(16.0,293.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-224.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
-            button(c,f,ACL_REVIEW_ADD,Rect::new(w-120.0,h-46.0,104.0,30.0),"Review",Kind::Accent);
+            let search=if sid.text.trim().starts_with("S-"){"Review SID"}else{"Find account"};
+            button(c,f,ACL_REVIEW_ADD,Rect::new(w-120.0,h-46.0,104.0,30.0),search,Kind::Accent);
+            return
+        }
+        if let Some(AclState::Looking(query))=&self.acl_edit{
+            c.text_fit("Finding Windows account…",Rect::new(16.0,14.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(query,Rect::new(16.0,67.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Waiting for Windows to resolve the account.",Rect::new(16.0,103.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("No permission changes have been made.",Rect::new(16.0,140.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            return
+        }
+        if let Some(AclState::Account(account))=&self.acl_edit{
+            c.text_fit("Confirm the account",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(account.kind,Rect::new(16.0,86.0,w-32.0,22.0),look::BODY,look::T2,Align::Start);
+            // Short conservative chunks avoid hiding a qualified Unicode account
+            // name behind ellipsis at the minimum dialog width.
+            let chars:Vec<char>=account.name.chars().collect();
+            for (i,part) in chars.chunks(26).enumerate(){
+                let line:String=part.iter().collect();
+                c.text_fit(&line,Rect::new(16.0,110.0+i as f32*21.0,w-32.0,21.0),Font::new(13.0,500),look::T1,Align::Start);
+            }
+            c.text_fit("Exact security ID (SID)",Rect::new(16.0,202.0,w-32.0,22.0),look::BODY,look::T2,Align::Start);
+            for (i,line) in account.sid.as_bytes().chunks(48).enumerate(){
+                c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,226.0+i as f32*20.0,w-32.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
+            }
+            c.text_fit(if account.kind=="Process token user"{"This may differ from your signed-in account after elevation."}else{"Verify this identity before choosing its allowed rights."},Rect::new(16.0,281.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            button(c,f,ACL_USE_ACCOUNT,Rect::new(w-134.0,h-46.0,118.0,30.0),"Choose rights",Kind::Accent);
             return
         }
         if let Some(AclState::Review(edit))=&self.acl_edit{
@@ -677,6 +757,8 @@ impl App for Props{
             match id{
                 ACL_SAVE=>{if matches!(&self.acl_edit,Some(AclState::Review(_))){self.save_acl(cx)}},
                 ACL_REVIEW_ADD=>self.review_add_acl(cx),
+                ACL_CURRENT=>self.current_acl_account(cx),
+                ACL_USE_ACCOUNT=>self.use_acl_account(cx),
                 ACL_REVIEW_REMOVE=>{if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.review_remove();cx.invalidate();}},
                 ACL_CANCEL=>{self.acl_edit=None;cx.invalidate();},
                 i if (ACL_RIGHT..ACL_RIGHT+acl::RIGHTS.len() as Id).contains(&i)=>{
@@ -734,7 +816,7 @@ impl App for Props{
         if self.acl_edit.is_some(){
             if vk==0x1b{self.acl_edit=None;cx.invalidate();return true}
             if cx.focus==Some(ACL_SID){if let Some(AclState::Sid(sid))=&mut self.acl_edit{
-                let ev=field::key(sid,cx,vk,mods,winrust_ui::anim::now_ms());cx.invalidate();return ev.used()
+                let ev=field::key(sid,cx,vk,mods,winrust_ui::anim::now_ms());if ev==Ev::Enter{self.review_add_acl(cx);return true}cx.invalidate();return ev.used()
             }}
             return false
         }
@@ -764,6 +846,7 @@ impl App for Props{
                 if self.tab==0||self.tab==1{cx.invalidate();}
             }
         }
+        else if msg==ACL_LOOKUP_MESSAGE{self.finish_acl_lookup(cx);}
         else if msg==SHARE_MESSAGE{
             let(generation,message)=unsafe{*Box::from_raw(wp as *mut (u64,ShareMessage))};
             if generation!=self.share_generation{return}

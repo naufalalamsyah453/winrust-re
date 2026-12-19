@@ -99,7 +99,7 @@ fn sid_string(sid: *mut std::ffi::c_void) -> Option<String> {
     if n == 192 { return None; }
     String::from_utf16(unsafe { std::slice::from_raw_parts(text, n) }).ok()
 }
-fn current_sid() -> Result<String, String> {
+pub(super) fn current_sid() -> Result<String, String> {
     let mut handle = std::ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
         return Err(format!("Cannot read current Windows account: {}", std::io::Error::last_os_error()));

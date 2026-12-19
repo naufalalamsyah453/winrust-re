@@ -114,6 +114,80 @@ fn same_acl(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
         _ => false,
     }
 }
+/// Identity resolved by Windows for an explicitly entered account/group name.
+/// This is not an effective-access calculation; authorization still uses the
+/// frozen, reviewed SID, never the mutable display name.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct Account {
+    pub(super) name:String,
+    pub(super) kind:&'static str,
+    pub(super) sid:String,
+}
+fn safe_account_text(s:&str)->bool{
+    !s.chars().any(|c|c.is_control()||matches!(c,'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+}
+pub(super) fn valid_account_query(s:&str)->bool{
+    if s.is_empty()||s.encode_utf16().count()>128||s!=s.trim()||!safe_account_text(s)||s.contains(['*','?','/','\0',':']){return false}
+    let mut parts=s.split('\\');
+    let first=parts.next().unwrap_or_default();
+    if first.is_empty()||first!=first.trim(){return false}
+    if let Some(second)=parts.next(){
+        if second.is_empty()||second!=second.trim()||parts.next().is_some(){return false}
+    }
+    true
+}
+fn account_kind(usage:i32)->Option<&'static str>{
+    // SID_NAME_USE: user, group, alias (local group), or well-known group.
+    match usage{1=>Some("User"),2=>Some("Group"),4=>Some("Local group"),5=>Some("Built-in group"),_=>None}
+}
+fn account_text(buf:&[u16])->Option<String>{
+    let end=buf.iter().position(|&c|c==0)?;
+    let out=String::from_utf16(&buf[..end]).ok()?;
+    safe_account_text(&out).then_some(out)
+}
+/// Explicit name lookup, on a background worker. The local Windows security
+/// authority may consult a connected domain; no enumeration or credentials.
+pub(super) fn resolve_account(query:&str)->Result<Account,String>{
+    use windows_sys::Win32::Security::{GetLengthSid,IsValidSid,LookupAccountNameW,LookupAccountSidW};
+    if !valid_account_query(query){return Err("Enter one exact Windows account or group name.".into())}
+    let name=winrust_common::wide(query);
+    // Max binary SID: 8-byte header + 15 DWORD subauthorities. DWORD-aligned.
+    let mut data=[0u32;17];
+    let mut sid_len=(data.len()*4)as u32;
+    let mut domain=[0u16;512];let mut domain_len=domain.len()as u32;
+    let mut usage=0;
+    if unsafe{LookupAccountNameW(std::ptr::null(),name.as_ptr(),data.as_mut_ptr().cast(),&mut sid_len,domain.as_mut_ptr(),&mut domain_len,&mut usage)}==0{
+        return Err(format!("Windows could not resolve that account: {}",std::io::Error::last_os_error()))
+    }
+    let kind=account_kind(usage).ok_or("This is not a supported user or group account.")?;
+    if !(8..=68).contains(&sid_len)||unsafe{IsValidSid(data.as_mut_ptr().cast())}==0{return Err("Windows returned an invalid account SID.".into())}
+    let n=unsafe{GetLengthSid(data.as_mut_ptr().cast())}as usize;
+    if n<8||n>sid_len as usize||n>68{return Err("Invalid account SID length.".into())}
+    let sid=sid_text(unsafe{std::slice::from_raw_parts(data.as_ptr().cast::<u8>(),n)}).ok_or("Unsupported SID encoding.")?;
+    if sid_bytes(&sid).is_none(){return Err("This SID is too long or unsupported for the permission review.".into())}
+    // Resolve the exact binary SID back to a canonical display identity.
+    // Do not use the input string as a claimed account identity.
+    let mut resolved=[0u16;512];let mut resolved_len=resolved.len()as u32;
+    let mut resolved_domain=[0u16;512];let mut rd_len=resolved_domain.len()as u32;let mut reverse_usage=0;
+    if unsafe{LookupAccountSidW(std::ptr::null(),data.as_mut_ptr().cast(),resolved.as_mut_ptr(),&mut resolved_len,resolved_domain.as_mut_ptr(),&mut rd_len,&mut reverse_usage)}==0{
+        return Err(format!("Windows could not confirm the account SID: {}",std::io::Error::last_os_error()))
+    }
+    if account_kind(reverse_usage)!=Some(kind){return Err("Account type changed during lookup. Try again.".into())}
+    let resolved=account_text(&resolved).filter(|s|!s.is_empty()).ok_or("Unsupported account name.")?;
+    let found_domain=account_text(&domain).ok_or("Unsupported account domain.")?;
+    let canonical_domain=account_text(&resolved_domain).ok_or("Unsupported account domain.")?;
+    if !found_domain.eq_ignore_ascii_case(&canonical_domain){return Err("Account domain changed during lookup. Use an exact qualified name.".into())}
+    let canonical=if canonical_domain.is_empty(){resolved}else{format!("{canonical_domain}\\{resolved}")};
+    if canonical.encode_utf16().count()>96{return Err("Account name is too long for the review. Use its exact SID instead.".into())}
+    Ok(Account{name:canonical,kind,sid})
+}
+// The process-token SID is exact even if its friendly name is not resolved.
+pub(super) fn process_account()->Result<Account,String>{
+    let sid=super::shares::current_sid()?;
+    if sid_bytes(&sid).is_none(){return Err("Current process account SID is not supported.".into())}
+    Ok(Account{name:"Current WinRust account".into(),kind:"Process token user",sid})
+}
+
 // Accept only unambiguous canonical numeric SID spelling (no aliases, account
 // discovery, or assumption this SID currently resolves to an account).
 fn sid_bytes(text: &str) -> Option<Vec<u8>> {
@@ -407,6 +481,38 @@ mod tests {
         let empty = [2,0,8,0,0,0,0,0];
         assert!(entries(&empty).unwrap().is_empty());
         assert!(changed_acl(&empty,0,1).is_none());
+    }
+
+    #[test] fn account_lookup_accepts_exact_names_and_rejects_ambiguous_input() {
+        for name in ["Naufal",r"DESKTOP\User",r"BUILTIN\Users","user@example.test",r"NT AUTHORITY\SYSTEM"] {
+            assert!(valid_account_query(name),"{name}");
+        }
+        for bad in ["", " Alice", "a*", r"\\server\user",r"PC\a\b",r"PC\","a/b","a:b","x\u{202e}y","a\nb"] {
+            assert!(!valid_account_query(bad),"{bad}");
+        }
+        assert!(account_kind(1).is_some());assert!(account_kind(4).is_some());
+        assert!(account_kind(3).is_none());assert!(account_kind(6).is_none());assert!(account_kind(9).is_none());
+    }
+
+    #[test] fn windows_builtin_group_lookup_roundtrips_exact_sid() {
+        use windows_sys::Win32::Security::LookupAccountSidW;
+        // Avoid an English-only name: resolve the local, invariant Users
+        // group's binary SID to this machine's localized account name.
+        let expected="S-1-5-32-545";
+        let bytes=sid_bytes(expected).unwrap();
+        let mut data=[0u32;17];
+        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),data.as_mut_ptr().cast::<u8>(),bytes.len());}
+        let mut name=[0u16;512];let mut domain=[0u16;512];
+        let(mut name_len,mut domain_len,mut usage)=(name.len()as u32,domain.len()as u32,0);
+        assert_ne!(unsafe{LookupAccountSidW(std::ptr::null(),data.as_mut_ptr().cast(),name.as_mut_ptr(),&mut name_len,domain.as_mut_ptr(),&mut domain_len,&mut usage)},0);
+        let name=account_text(&name).unwrap();let domain=account_text(&domain).unwrap();
+        let query=if domain.is_empty(){name}else{format!("{domain}\\{name}")};
+        let resolved=resolve_account(&query).unwrap();
+        assert_eq!(resolved.sid,expected);
+        assert_eq!(resolved.name,query);
+        assert!(matches!(resolved.kind,"Local group"|"Built-in group"));
+        let current=process_account().unwrap();
+        assert!(sid_bytes(&current.sid).is_some());
     }
 
     #[test] fn rights_captions_distinguish_folder_and_file_bits() {
