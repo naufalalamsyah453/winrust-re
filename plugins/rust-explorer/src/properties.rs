@@ -422,7 +422,7 @@ impl Props{
         cx.invalidate();
     }
     fn acl_row(&self,i:usize)->Option<usize>{
-        if self.tab!=2||self.folder()||!self.editable(){return None}
+        if self.tab!=2||!self.editable(){return None}
         self.security.as_ref().ok()?.editable_row(i)
     }
     fn open_acl(&mut self,row:usize,cx:&mut Cx){
@@ -436,7 +436,7 @@ impl Props{
         }
     }
     fn can_add_acl(&self)->bool{
-        self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_add())
+        self.tab==2&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_add())
     }
     fn add_acl(&mut self,cx:&mut Cx){
         if !self.can_add_acl(){return}
@@ -568,6 +568,7 @@ impl Props{
     }
     fn save_acl(&mut self,cx:&mut Cx){
         let Some(AclState::Review(edit))=self.acl_edit.take()else{return};
+        if edit.folder(){self.stop_scan();}
         let unchanged=edit.unchanged();
         let result=edit.save();
         drop(edit); // release the non-delete-sharing handle before refreshing the view
@@ -796,8 +797,8 @@ impl App for Props{
                     c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,115.0+i as f32*19.0,w-32.0,19.0),Font::new(12.0,400),look::T1,Align::Start);
                 }
                 c.text_fit(&format!("Remove mask 0x{:08X}",edit.ace().mask),Rect::new(16.0,205.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-                c.text_fit("Removing this entry can revoke access to this file.",Rect::new(16.0,247.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-                c.text_fit("Other entries are retained; effective access is not computed.",Rect::new(16.0,279.0,w-32.0,26.0),Font::new(12.0,400),look::T2,Align::Start);
+                c.text_fit(if edit.folder(){"Removing this entry can revoke access to this folder."}else{"Removing this entry can revoke access to this file."},Rect::new(16.0,247.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+                c.text_fit(if edit.folder(){"Scope: this folder only; no inherited rules changed."}else{"Other entries are retained; effective access is not computed."},Rect::new(16.0,279.0,w-32.0,26.0),Font::new(12.0,400),look::T2,Align::Start);
                 button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
                 button(c,f,ACL_SAVE,Rect::new(w-134.0,h-46.0,118.0,30.0),"Remove entry",Kind::Accent);
                 return
@@ -809,15 +810,15 @@ impl App for Props{
             }
             c.fill(Rect::new(12.0,110.0,w-24.0,174.0),8.0,look::CARD);
             let bw=(w-40.0)/2.0;
-            for (i,(mask,label)) in acl::RIGHTS.iter().enumerate(){
+            for (i,(mask,label)) in edit.rights().iter().enumerate(){
                 let x=16.0+(i%2)as f32*(bw+8.0);
                 let y=117.0+(i/2)as f32*40.0;
                 let mark=if edit.wanted&*mask!=0{"☑"}else{"☐"};
                 button(c,f,ACL_RIGHT+i as Id,Rect::new(x,y,bw,36.0),&format!("{mark} {label}"),Kind::Quiet);
             }
             c.text_fit(&format!("Mask: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,291.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("Other rights and ACL entries are retained.",Rect::new(16.0,320.0,w-32.0,23.0),look::BODY,look::T2,Align::Start);
-            c.text_fit(if edit.adding(){"Grants selected rights only; not effective access."}else{"Changes may affect access to this file."},Rect::new(16.0,345.0,w-32.0,23.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(if edit.folder(){"Applies to: This folder only"}else{"Other rights and ACL entries are retained."},Rect::new(16.0,320.0,w-32.0,23.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(if edit.folder(){"Files and subfolders are not included."}else if edit.adding(){"Grants selected rights only; not effective access."}else{"Changes may affect access to this file."},Rect::new(16.0,345.0,w-32.0,23.0),look::BODY,look::T2,Align::Start);
             if edit.can_remove(){button(c,f,ACL_REVIEW_REMOVE,Rect::new(16.0,h-46.0,118.0,30.0),"Remove…",Kind::Quiet);}
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_SAVE,Rect::new(w-134.0,h-46.0,118.0,30.0),if edit.adding(){"Add entry"}else{"Save permissions"},Kind::Accent);
@@ -881,9 +882,9 @@ impl App for Props{
             button(c,f,CALC,Rect::new(12.0,346.0,120.0,28.0),if self.scanning(){"Stop scan"}else{"Recalculate"},Kind::Quiet);
         }else if pages>1{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
-            c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · Versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
+            c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2{if self.folder(){" · Folder permissions"}else{" · Permissions"}}else if self.tab==3{" · Shares"}else if self.tab==4{" · Versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){if self.can_change_owner(){"Change folder owner · Access rules view only"}else{"Folder permissions · View only"}}else{"Manage owner and supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){if self.can_add_acl(){"Direct Allow rules · This folder only"}else if self.can_change_owner(){"Change folder owner · Access rules view only"}else{"Folder permissions · View only"}}else{"Manage owner and supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
