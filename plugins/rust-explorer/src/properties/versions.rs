@@ -1,7 +1,8 @@
 //! Previous Versions from existing local client-accessible VSS snapshots.
 //! Queries only; never creates, deletes, mounts, or restores a shadow volume.
-//! An explicitly selected ordinary saved file can be exported as a NEW sibling.
+//! An explicitly selected ordinary saved file or bounded directory can be exported as a NEW sibling.
 use super::{Rows, row};
+mod folders;
 use std::{fs::{File, OpenOptions}, io::{self, Read, Seek, SeekFrom}, os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Component, Path, PathBuf, Prefix}, time::{Duration, Instant}};
 use windows::{
@@ -250,11 +251,12 @@ pub(super) struct Version{shadow:Shadow,stamp:Stamp}
 impl Version{
     pub(super) fn date(&self)->String{dmtf(&self.shadow.date).map_or("Unknown snapshot date".into(),|x|x.1)}
     pub(super) fn size(&self)->String{if self.stamp.dir(){"Folder".into()}else{super::bytes(self.stamp.bytes)}}
-    pub(super) fn exportable(&self)->bool{!self.stamp.dir()&&self.stamp.bytes<=MAX_EXPORT&&self.stamp.attrs&UNSUPPORTED_FILE==0}
+    pub(super) fn is_folder(&self)->bool{self.stamp.dir()}
+    pub(super) fn exportable(&self)->bool{(self.stamp.dir()||self.stamp.bytes<=MAX_EXPORT)&&self.stamp.attrs&UNSUPPORTED_FILE==0}
     pub(super) fn suggested_name(&self,path:&Path)->String{
         let date=dmtf(&self.shadow.date).map(|x|x.1[..19].replace(['-',':',' '],"")).unwrap_or_else(||"unknown-date".into());
-        let stem=path.file_stem().and_then(|s|s.to_str()).unwrap_or("File");
-        let ext=path.extension().and_then(|s|s.to_str()).filter(|s|s.encode_utf16().count()<=24).map_or(String::new(),|s|format!(".{s}"));
+        let stem=if self.stamp.dir(){path.file_name()}else{path.file_stem()}.and_then(|s|s.to_str()).unwrap_or("Item");
+        let ext=(!self.stamp.dir()).then(||path.extension()).flatten().and_then(|s|s.to_str()).filter(|s|s.encode_utf16().count()<=24).map_or(String::new(),|s|format!(".{s}"));
         let candidate=format!("{stem}.previous-{date}{ext}");
         if valid_name(&candidate){candidate}else{format!("Previous-version-{date}")}
     }
@@ -270,7 +272,7 @@ impl Inspection{
             row("Unavailable",if self.unavailable==0{"None reported".into()}else{format!("{} unreadable; {}",self.unavailable,self.diagnostic.as_deref().unwrap_or("results partial"))}),
             row("Not present",format!("{} paths missing or different type",self.missing)),
         ];
-        rows.extend(self.versions.iter().map(|v|row(&v.date(),if v.exportable(){crate::size_text(v.stamp.bytes)}else if v.stamp.dir(){"Folder · list only".into()}else{format!("{} · list only",crate::size_text(v.stamp.bytes))})));
+        rows.extend(self.versions.iter().map(|v|row(&v.date(),if v.stamp.dir(){if v.exportable(){"Folder · bounded copy".into()}else{"Folder · list only".into()}}else if v.exportable(){crate::size_text(v.stamp.bytes)}else{format!("{} · list only",crate::size_text(v.stamp.bytes))})));
         rows
     }
     pub(super) fn export_row(&self,row:usize)->Option<usize>{let i=row.checked_sub(4)?;self.versions.get(i)?.exportable().then_some(i)}
@@ -354,8 +356,9 @@ pub(super) fn export(path:&Path,inspection:&Inspection,version:&Version,name:&st
     // and require the same ID, volume, device and timestamp before opening.
     let records=query(&current.volume)?;
     let shadow=records.shadows.iter().find(|s|matching_shadow(s,&version.shadow)).ok_or("Snapshot is no longer available. Refresh.")?;
-    let(mut source,st)=snapshot_open(shadow,&current,true).map_err(|e|match e{Probe::Missing=>"Snapshot file no longer present.".into(),Probe::Unavailable(e)=>e})?;
-    if st!=version.stamp||st.dir()||st.attrs&UNSUPPORTED_FILE!=0||st.bytes>MAX_EXPORT{return Err("Snapshot file changed or is not eligible for export.".into())}
+    let(mut source,st)=snapshot_open(shadow,&current,!version.stamp.dir()).map_err(|e|match e{Probe::Missing=>"Snapshot file no longer present.".into(),Probe::Unavailable(e)=>e})?;
+    if st!=version.stamp||st.attrs&UNSUPPORTED_FILE!=0||(!st.dir()&&st.bytes>MAX_EXPORT){return Err("Snapshot file changed or is not eligible for export.".into())}
+    if st.dir(){return folders::export(&current,shadow,&source,&st,&dest)}
     if !only_primary_stream(&source,st.bytes){return Err("Named streams or unsupported stream information; no copy created.".into())}
     // Recheck the provider after opening the exact verified snapshot handle.
     let check=query(&current.volume)?;

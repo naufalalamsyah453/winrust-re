@@ -191,6 +191,7 @@ enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
 enum VersionRow{Vss(usize),History(usize)}
 enum VersionChoice{Vss{info:versions::Inspection,item:versions::Version},History(file_history::Review)}
 impl VersionChoice{
+    fn is_folder(&self)->bool{matches!(self,Self::Vss{item,..} if item.is_folder())}
     fn target(&self)->&Path{match self{Self::Vss{info,..}=>&info.target.path,Self::History(review)=>review.target()}}
     fn date(&self)->String{match self{Self::Vss{item,..}=>item.date(),Self::History(review)=>review.date()}}
     fn size(&self)->String{match self{Self::Vss{item,..}=>item.size(),Self::History(review)=>review.size()}}
@@ -473,7 +474,7 @@ impl App for Props{
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         if self.version_working{
             c.text_fit("Saving previous version…",Rect::new(16.0,14.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
-            c.text_fit("Copying and verifying the selected saved file.",Rect::new(16.0,65.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Copying and verifying the selected version.",Rect::new(16.0,65.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
             c.text_fit("The original will not be overwritten.",Rect::new(16.0,96.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
             return
         }
@@ -485,9 +486,9 @@ impl App for Props{
             c.text_fit("Save in the original folder",Rect::new(16.0,128.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
             let target=edit.choice.target();
             c.text_fit(&target.parent().unwrap_or(target).display().to_string(),Rect::new(16.0,152.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("New file name",Rect::new(16.0,181.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(if edit.choice.is_folder(){"New folder name"}else{"New file name"},Rect::new(16.0,181.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
             field::field(c,f,VERSION_NAME,Rect::new(16.0,207.0,w-32.0,34.0),&mut edit.name,"New name");
-            c.text_fit("Default data stream only; no original metadata restored.",Rect::new(16.0,248.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(if edit.choice.is_folder(){"Max 1,024 entries / 2 GiB; no original metadata restored."}else{"Default data stream only; no original metadata restored."},Rect::new(16.0,248.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
             c.text_fit("Copy inherits the destination folder permissions.",Rect::new(16.0,279.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
             c.text_fit("Existing files are never overwritten.",Rect::new(16.0,310.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
             button(c,f,VERSION_CANCEL,Rect::new(w-224.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);

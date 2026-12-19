@@ -48,22 +48,24 @@
 |---|---|---|
 | Properties | Compact UI, attributes and UTC timestamps, progressive logical/allocation sizes and counts, ACL inspection and guarded explicit Allow edits | Broader ACL editing, inheritance, ownership and real permissions tests |
 | Sharing | Local SMB share inspection and restricted current-account read-only share create/remove | Broader permission/share cases and authenticated SMB tests |
-| Previous Versions | Local VSS discovery and non-overwriting file copy; File History configuration, direct-file discovery and guarded Save copy for eligible local NTFS backups | Catalog-aware/folder recovery, unsupported files and real configured-backup tests |
+| Previous Versions | Local VSS discovery, file copy and bounded folder copy to a new sibling; File History configuration, direct-file discovery and guarded Save copy for eligible local NTFS backups | Catalog-aware File History folder recovery, unsupported cases and real configured-backup acceptance |
 | Transfer & recovery | Native conflict review, bounded copy/cut folder merge, retained-original recovery, status-bar reopen workflow and local file-copy queue | More queue cases, physical cross-volume and large-tree tests, recovery and rollback |
 | Start & animation | Start Power dropdown kept within Start; transitions and resize tracked in P0 | Real desktop launcher persistence, every transition, tiling, mixed DPI, ghost/black-frame checks |
 | File dialogs & devices | Shared picker in supported apps, SMB map/discover/disconnect, first removable-disk safe removal | Remaining applications, MTP/PTP, real USB/network and unsupported paths |
 
-**CI:** [Windows build and all automated test steps passed](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50413296624) for progressive size counting and File History configuration (publish skipped). [Direct-copy discovery build and workspace tests passed](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50433605886); the new guarded-copy implementation still needs CI and real backup acceptance. [Follow development Actions](https://github.com/naufalalamsyah453/winrust-re/actions?query=branch%3Adev-full-roadmap).
+**CI:** [Windows build and all automated test steps passed](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50413296624) for progressive size counting and File History configuration (publish skipped). [Direct-copy discovery build and workspace tests passed](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50433605886); [Guarded File History Save copy passed Windows CI](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50434392530); bounded VSS folder copy is implemented, pending its own Windows CI and real snapshot acceptance. [Follow development Actions](https://github.com/naufalalamsyah453/winrust-re/actions?query=branch%3Adev-full-roadmap).
 
 ### What's next (in order)
 
-- [ ] **P0 — Properties:** validate guarded File History copy-out and evaluate catalog-aware/folder recovery; complete permission/ACL, ownership, inheritance and sharing coverage. Verify progressive sizes, permission failures, VSS and File History.
+- [ ] **P0 — Properties:** validate VSS folder and File History copy-out on real backups, evaluate catalog-aware File History folder recovery; complete permission/ACL, ownership, inheritance and sharing coverage. Verify progressive sizes, permission failures, VSS and File History.
 - [ ] **P0 — File manager & reliability:** finish copy/cut/delete progress and queue parity, conflict and recovery edge cases, restore/minimize/open transitions, tiling/resize and Start power dropdown. Run real Windows regression tests.
 - [ ] **P0 — Devices & dialogs:** MTP/PTP browsing and transfer, SMB discovery/mapping, fixed USB and multi-volume safe removal, remaining open/save/folder-picker integrations.
 - [ ] **P1 — Settings & desktop shell:** third-party notifications, emoji/GIF picker, Snap Assist and tiling shortcuts, touchpad/gestures, accounts, accessibility, supported default-app management and non-NTFS search.
 - [ ] **P2 — Administration:** Services, Task Scheduler, Resource/Performance Monitor, Computer Management, firewall and credential management; safe Settings and installer/uninstaller integration.
 - [ ] **P3 — Ecosystem:** capability-isolated script/plugin API, shared themes, optional media backend, archive expansion, font tools and lightweight image editor.
 - [ ] **Release gates:** all Windows builds/tests, clean install/upgrade/uninstall/rollback/reboot, real devices/accessibility, v0.8.34 regression tests, limitation review and signed-release verification; only then merge to main and publish.
+
+VSS folder copy preflights ordinary directories and files (max 1,024 descendants, 16 directory levels, 2 GiB of primary data), verifies the staged layout and bytes including empty folders, and publishes to a new sibling without replacement. No ACL/metadata restoration or in-place rollback; refused copies may retain a distinctly named partial staging tree. Real snapshot/stream-provider acceptance remains pending.
 
 File History direct candidates are **catalog-unverified**. Eligible ordinary local NTFS backup files up to 2 GiB can be saved to a new sibling name after revalidation and byte comparison; no overwrite, named-stream loss or in-place restore is allowed. Unsupported cases remain list-only. Missing, inaccessible or renamed/overflow cases do not establish that no backups exist. Windows UAC and security boundaries remain intact.
 
