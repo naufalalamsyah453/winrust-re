@@ -56,6 +56,10 @@ const ACL_ENABLE_INHERIT:Id=165;
 const ACL_ENABLE_CONFIRM:Id=166;
 const ACL_INHERIT_PREV:Id=167;
 const ACL_INHERIT_NEXT:Id=168;
+const ACL_DENY_ADD:Id=169;
+const ACL_DENY_REVIEW:Id=183;
+const ACL_DENY_REMOVE:Id=184;
+const ACL_DENY_CONFIRM:Id=185;
 const SHARE_MESSAGE:u32=0x8000+54;
 const VERSION_COPY:Id=170;
 const VERSION_NAME:Id=180;
@@ -201,7 +205,7 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit)}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),DenyReview(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit)}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
 enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
@@ -219,18 +223,18 @@ impl VersionChoice{
 struct VersionEdit{choice:VersionChoice,name:TextField}
 enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>),HistoryDone(Result<String,String>,file_history::View)}
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<size_scan::View>,scan_worker:Option<std::sync::Arc<size_scan::Worker>>,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_owner_mode:bool,acl_lookup:Option<AccountLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_owner_mode:bool,acl_deny_mode:bool,acl_lookup:Option<AccountLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
 
 impl Props{
     fn new(path:PathBuf)->Self{
         let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scan_worker:None,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_owner_mode:false,acl_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_owner_mode:false,acl_deny_mode:false,acl_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
         p.refresh();p
     }
     fn refresh(&mut self){
         self.stop_scan();self.scan=None;
         self.meta=std::fs::symlink_metadata(&self.path).ok();
-        self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;self.acl_edit=None;self.acl_owner_mode=false;
+        self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;self.acl_edit=None;self.acl_owner_mode=false;self.acl_deny_mode=false;
         self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&EDITABLE_FLAGS);self.flags=self.original_flags;
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=acl::inspect(&self.path);self.share_generation=self.share_generation.wrapping_add(1);self.sharing=ShareState::Idle;self.share_edit=None;
@@ -429,7 +433,14 @@ impl Props{
         if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
         let Some(index)=self.acl_row(row)else{return};
         let Ok(snapshot)=&self.security else{return};
-        self.acl_owner_mode=false;
+        self.acl_owner_mode=false;self.acl_deny_mode=false;
+        if snapshot.entries.get(index).is_some_and(|a|a.is_deny()){
+            match acl::DenyEdit::begin_existing(&self.path,snapshot,index){
+                Ok(edit)=>{self.acl_edit=Some(AclState::DenyReview(edit));cx.invalidate();}
+                Err(e)=>cx.toast(e,None),
+            }
+            return
+        }
         match acl::Edit::begin(&self.path,snapshot,index){
             Ok(edit)=>{self.acl_edit=Some(AclState::Review(edit));cx.invalidate();}
             Err(err)=>cx.toast(err,None),
@@ -441,7 +452,30 @@ impl Props{
     fn add_acl(&mut self,cx:&mut Cx){
         if !self.can_add_acl(){return}
         if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
-        self.acl_owner_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+        self.acl_owner_mode=false;self.acl_deny_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+    }
+    fn can_add_deny(&self)->bool{
+        self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_add_deny())
+    }
+    fn choose_deny(&mut self,cx:&mut Cx){
+        if !self.can_add_deny(){return}
+        if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
+        self.acl_owner_mode=false;self.acl_deny_mode=true;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+    }
+    fn review_deny(&mut self,remove:bool,cx:&mut Cx){
+        if !matches!(&self.acl_edit,Some(AclState::DenyReview(_))){return}
+        let Some(AclState::DenyReview(mut edit))=self.acl_edit.take()else{return};
+        if remove&&edit.can_remove(){edit.review_remove();}
+        if edit.can_review(){self.acl_edit=Some(AclState::DenyConfirm(edit));}
+        else{self.acl_edit=Some(AclState::DenyReview(edit));}
+        cx.invalidate();
+    }
+    fn save_deny(&mut self,cx:&mut Cx){
+        if !matches!(&self.acl_edit,Some(AclState::DenyConfirm(_))){return}
+        let Some(AclState::DenyConfirm(edit))=self.acl_edit.take()else{return};
+        let result=edit.save();drop(edit);self.refresh();self.start_scan();
+        match result{Ok(())=>cx.toast("Deny rule change saved and verified.",None),Err(e)=>cx.toast(e,None)}
+        cx.invalidate();
     }
     fn can_change_owner(&self)->bool{
         self.tab==2&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_change_owner())
@@ -449,7 +483,7 @@ impl Props{
     fn choose_owner(&mut self,cx:&mut Cx){
         if !self.can_change_owner(){return}
         if self.dirty(){cx.toast("Apply or refresh pending properties before changing the owner.",None);return}
-        self.acl_owner_mode=true;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+        self.acl_owner_mode=true;self.acl_deny_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
     }
     fn can_disable_inheritance(&self)->bool{
         self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_disable_inheritance())
@@ -503,6 +537,7 @@ impl Props{
         let Some(AclState::Sid(field))=&self.acl_edit else{return};
         let query=field.text.trim().to_owned();
         if query.starts_with("S-") {
+            if self.acl_deny_mode{cx.toast("For a new or stronger Deny, search for the exact Windows user name.",None);return}
             if self.acl_owner_mode{cx.toast("Choose a resolvable account name or the current WinRust account for ownership.",None);return}
             self.begin_add_sid(&query,cx);return
         }
@@ -523,7 +558,7 @@ impl Props{
         self.acl_edit=Some(AclState::Looking(query));cx.invalidate();
     }
     fn current_acl_account(&mut self,cx:&mut Cx){
-        if !matches!(&self.acl_edit,Some(AclState::Sid(_))){return}
+        if self.acl_deny_mode||!matches!(&self.acl_edit,Some(AclState::Sid(_))){return}
         match acl::process_account(){
             Ok(account)=>{self.acl_edit=Some(AclState::Account(account));cx.invalidate();}
             Err(e)=>cx.toast(e,None),
@@ -536,6 +571,12 @@ impl Props{
             let Ok(snapshot)=&self.security else{return};
             match acl::OwnerEdit::begin(&self.path,snapshot,account){
                 Ok(edit)=>{self.acl_edit=Some(AclState::Owner(edit));cx.invalidate();}
+                Err(e)=>cx.toast(e,None),
+            }
+        }else if self.acl_deny_mode{
+            let Ok(snapshot)=&self.security else{return};
+            match acl::DenyEdit::begin_for_account(&self.path,snapshot,account){
+                Ok(edit)=>{self.acl_edit=Some(AclState::DenyReview(edit));cx.invalidate();}
                 Err(e)=>cx.toast(e,None),
             }
         }else{
@@ -682,16 +723,16 @@ impl App for Props{
         // Read the selected item type before borrowing the account input mutably.
         let owner_folder=self.folder();
         if let Some(AclState::Sid(sid))=&mut self.acl_edit{
-            c.text_fit(if self.acl_owner_mode{if owner_folder{"Choose a new folder owner"}else{"Choose a new file owner"}}else{"Choose who gets access"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(if self.acl_owner_mode{if owner_folder{"Choose a new folder owner"}else{"Choose a new file owner"}}else if self.acl_deny_mode{"Choose the user to restrict"}else{"Choose who gets access"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit(if self.acl_owner_mode{"Windows account or group"}else{"Windows account, group, or exact SID"},Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
-            field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,if self.acl_owner_mode{r"PC\username or DOMAIN\group"}else{r"PC\username, DOMAIN\group, or S-1-…"});
+            c.text_fit(if self.acl_deny_mode{"Exact Windows user name"}else if self.acl_owner_mode{"Windows account or group"}else{"Windows account, group, or exact SID"},Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,if self.acl_deny_mode{r"PC\username or DOMAIN\username"}else if self.acl_owner_mode{r"PC\username or DOMAIN\group"}else{r"PC\username, DOMAIN\group, or S-1-…"});
             c.text_fit("A qualified name avoids choosing the wrong account.",Rect::new(16.0,181.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             c.text_fit("Windows may look up names in connected domains.",Rect::new(16.0,207.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
-            button(c,f,ACL_CURRENT,Rect::new(16.0,249.0,192.0,32.0),"Current WinRust account",Kind::Quiet);
-            c.text_fit(if self.acl_owner_mode{"Windows decides whether you may assign this owner."}else{"Manual SID entry does not verify an account name."},Rect::new(16.0,293.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            if !self.acl_deny_mode{button(c,f,ACL_CURRENT,Rect::new(16.0,249.0,192.0,32.0),"Current WinRust account",Kind::Quiet);}
+            c.text_fit(if self.acl_deny_mode{"New or stronger Deny rules are for another verified user."}else if self.acl_owner_mode{"Windows decides whether you may assign this owner."}else{"Manual SID entry does not verify an account name."},Rect::new(16.0,293.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-224.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
-            let search=if !self.acl_owner_mode&&sid.text.trim().starts_with("S-"){"Review SID"}else{"Find account"};
+            let search=if !self.acl_owner_mode&&!self.acl_deny_mode&&sid.text.trim().starts_with("S-"){"Review SID"}else{"Find account"};
             button(c,f,ACL_REVIEW_ADD,Rect::new(w-120.0,h-46.0,104.0,30.0),search,Kind::Accent);
             return
         }
@@ -718,9 +759,58 @@ impl App for Props{
             for (i,line) in account.sid.as_bytes().chunks(48).enumerate(){
                 c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,226.0+i as f32*20.0,w-32.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
             }
-            c.text_fit(if account.kind=="Process token user"{"This may differ from your signed-in account after elevation."}else if self.acl_owner_mode{"Verify this identity before reviewing the owner change."}else{"Verify this identity before choosing its allowed rights."},Rect::new(16.0,281.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit(if account.kind=="Process token user"{"This may differ from your signed-in account after elevation."}else if self.acl_owner_mode{"Verify this identity before reviewing the owner change."}else if self.acl_deny_mode{"Verify this identity before choosing denied rights."}else{"Verify this identity before choosing its allowed rights."},Rect::new(16.0,281.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
-            button(c,f,ACL_USE_ACCOUNT,Rect::new(w-134.0,h-46.0,118.0,30.0),if self.acl_owner_mode{"Review change"}else{"Choose rights"},Kind::Accent);
+            if !self.acl_deny_mode||acl::deny_account_candidate(account){
+                button(c,f,ACL_USE_ACCOUNT,Rect::new(w-134.0,h-46.0,118.0,30.0),if self.acl_owner_mode{"Review change"}else{"Choose rights"},Kind::Accent);
+            }else{
+                c.text_fit("Only ordinary user accounts are supported for new Deny rules.",Rect::new(16.0,309.0,w-32.0,25.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
+            return
+        }
+        if let Some(AclState::DenyReview(edit))=&self.acl_edit{
+            c.text_fit(if edit.can_strengthen(){"Choose the rights to deny"}else{"Reduce denied rights"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            for (i,line) in edit.ace().sid.as_bytes().chunks(48).enumerate(){
+                c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,76.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
+            c.fill(Rect::new(12.0,113.0,w-24.0,168.0),8.0,look::CARD);
+            let bw=(w-40.0)/2.0;
+            for (i,(mask,label)) in acl::RIGHTS.iter().enumerate(){
+                let x=16.0+(i%2)as f32*(bw+8.0);let y=119.0+(i/2)as f32*39.0;
+                let mark=if edit.wanted&*mask!=0{"☑"}else{"☐"};
+                let caption=format!("{mark} {label}");
+                let rect=Rect::new(x,y,bw,35.0);
+                if edit.can_toggle(*mask){button(c,f,ACL_RIGHT+i as Id,rect,&caption,Kind::Quiet);}
+                else{c.text_fit(&caption,rect,look::BODY,look::T2,Align::Center);}
+            }
+            c.text_fit(&format!("Denied mask: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,287.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(if edit.can_strengthen(){"Deny can override a group Allow and block file access."}else{"To add denied rights, choose the verified user via Deny…"},Rect::new(16.0,319.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("Scope: this file only. Effective access is not calculated.",Rect::new(16.0,345.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            if edit.can_remove(){button(c,f,ACL_DENY_REMOVE,Rect::new(16.0,h-46.0,112.0,30.0),"Remove rule…",Kind::Quiet);}
+            button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            if edit.can_review(){button(c,f,ACL_DENY_REVIEW,Rect::new(w-134.0,h-46.0,118.0,30.0),"Review change",Kind::Accent);}
+            return
+        }
+        if let Some(AclState::DenyConfirm(edit))=&self.acl_edit{
+            c.text_fit(if edit.removing(){"Confirm Deny removal"}else if edit.adding(){"Confirm new Deny rule"}else{"Confirm Deny change"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            for (i,line) in edit.ace().sid.as_bytes().chunks(48).enumerate(){
+                c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,76.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
+            c.text_fit(&format!("Denied: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,112.0,w-32.0,25.0),look::BODY,look::T1,Align::Start);
+            let mut y=142.0;
+            for (bit,label) in acl::RIGHTS{
+                let old=edit.ace().mask&bit!=0;let new=edit.wanted&bit!=0;
+                if old!=new{
+                    c.text_fit(&format!("{}: {}",label,if new{"Deny"}else{"Remove denial"}),Rect::new(16.0,y,w-32.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
+                    y+=21.0;
+                }
+            }
+            c.text_fit("Adding Deny may block access; removing Deny may grant it.",Rect::new(16.0,321.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("Only the reviewed explicit entry changes. No elevation.",Rect::new(16.0,346.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            button(c,f,ACL_DENY_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Confirm change",Kind::Accent);
             return
         }
         if let Some(AclState::EnableInheritance(edit))=&self.acl_edit{
@@ -842,6 +932,10 @@ impl App for Props{
         if self.tab==0&&self.editable(){
             c.text_fit("Name",Rect::new(16.0,69.0,62.0,30.0),look::BODY,look::T2,Align::Start);
             field::field(c,f,NAME,Rect::new(82.0,68.0,w-98.0,32.0),&mut self.name,"File or folder name");
+        }else if self.can_add_deny(){
+            c.text_fit(&label(&self.path),Rect::new(16.0,68.0,w-236.0,32.0),Font::new(15.0,600),look::T1,Align::Start);
+            button(c,f,ACL_ADD,Rect::new(w-214.0,70.0,98.0,28.0),"Add Allow…",Kind::Quiet);
+            button(c,f,ACL_DENY_ADD,Rect::new(w-110.0,70.0,94.0,28.0),"Deny…",Kind::Quiet);
         }else if self.can_add_acl(){
             c.text_fit(&label(&self.path),Rect::new(16.0,68.0,w-170.0,32.0),Font::new(15.0,600),look::T1,Align::Start);
             button(c,f,ACL_ADD,Rect::new(w-148.0,70.0,132.0,28.0),"Add permission…",Kind::Quiet);
@@ -884,7 +978,7 @@ impl App for Props{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
             c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2{if self.folder(){" · Folder permissions"}else{" · Permissions"}}else if self.tab==3{" · Shares"}else if self.tab==4{" · Versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){if self.can_add_acl(){"Direct Allow rules · This folder only"}else if self.can_change_owner(){"Change folder owner · Access rules view only"}else{"Folder permissions · View only"}}else{"Manage owner and supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){if self.can_add_acl(){"Direct Allow rules · This folder only"}else if self.can_change_owner(){"Change folder owner · Access rules view only"}else{"Folder permissions · View only"}}else if self.can_add_deny(){"Manage owner and direct Allow / Deny rules"}else{"Manage owner and supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
@@ -915,12 +1009,16 @@ impl App for Props{
                 ACL_OWNER_CONFIRM=>self.save_owner(cx),
                 ACL_INHERIT_CONFIRM=>self.save_inheritance(cx),
                 ACL_ENABLE_CONFIRM=>self.save_enable_inheritance(cx),
+                ACL_DENY_REVIEW=>self.review_deny(false,cx),
+                ACL_DENY_REMOVE=>self.review_deny(true,cx),
+                ACL_DENY_CONFIRM=>self.save_deny(cx),
                 ACL_INHERIT_PREV=>{if let Some(AclState::EnableInheritance(edit))=&mut self.acl_edit{edit.page=edit.page.saturating_sub(1);cx.invalidate();}},
                 ACL_INHERIT_NEXT=>{if let Some(AclState::EnableInheritance(edit))=&mut self.acl_edit{edit.page=(edit.page+1).min(edit.pages()-1);cx.invalidate();}},
                 ACL_REVIEW_REMOVE=>{if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.review_remove();cx.invalidate();}},
                 ACL_CANCEL=>{self.acl_edit=None;cx.invalidate();},
                 i if (ACL_RIGHT..ACL_RIGHT+acl::RIGHTS.len() as Id).contains(&i)=>{
                     if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.toggle(acl::RIGHTS[(i-ACL_RIGHT)as usize].0);cx.invalidate();}
+                    if let Some(AclState::DenyReview(edit))=&mut self.acl_edit{edit.toggle(acl::RIGHTS[(i-ACL_RIGHT)as usize].0);cx.invalidate();}
                 }
                 _=>{}
             }
@@ -931,6 +1029,7 @@ impl App for Props{
             i if b==Button::Left&&(VERSION_COPY..VERSION_COPY+PAGE as Id).contains(&i)=>self.open_version(self.page*PAGE+(i-VERSION_COPY)as usize,cx),
             SHARE_CREATE if b==Button::Left=>self.new_share(cx),
             ACL_ADD if b==Button::Left=>self.add_acl(cx),
+            ACL_DENY_ADD if b==Button::Left=>self.choose_deny(cx),
             ACL_OWNER if b==Button::Left=>self.choose_owner(cx),
             ACL_DISABLE_INHERIT if b==Button::Left=>self.review_inheritance(cx),
             ACL_ENABLE_INHERIT if b==Button::Left=>self.review_enable_inheritance(cx),
