@@ -146,10 +146,13 @@ the P0 gates and safety/acceptance matrix below.
   Serial queue now accepts up to 16 waiting local file COPY requests (at most
   64 ordinary files each), rechecks identities/stamps before execution, and
   exposes a clear-queue action. The progress popup now names the next waiting
-  copy (and how many more follow) using the real job label, no estimated time;
-  its minimum height grew from 350 to 380 px to fit that line. Verified so far:
-  the `Scheduler` label-order logic passes a standalone test on Linux; Windows
-  CI and real popup rendering are still pending. Directory
+  copy (and how many more follow) using the real job label, no estimated time,
+  with a Skip next button that removes only that waiting copy (never the
+  running job; Clear still removes all). Minimum popup height grew from 350 to
+  380 px. Evidence: Windows CI passed for the label line (run 50483822984,
+  `2b7adf1`: build success, publish skipped); the Scheduler label-order and
+  skip-next logic pass a standalone Linux test. Skip next is not yet
+  CI-verified; real popup rendering and click behaviour are still pending. Directory
   copies, cuts, deletes, and other destructive/virtual jobs remain immediate-only.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
   versions and sharing with capability/permission checks. General now edits

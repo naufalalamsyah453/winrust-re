@@ -3,7 +3,7 @@ use std::{sync::{Arc,atomic::Ordering::Relaxed},time::Instant,collections::VecDe
 use crate::jobs::Progress;
 use winrust_ui::{core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},look,field::{self,FieldStyle},field_model::{TextField,Ev}},window::{Options,run}};
 pub(crate) const TICK:u32=0x8000+76;
-const HIDE:Id=10;const CANCEL:Id=11;const PAUSE:Id=12;const CLEAR_QUEUE:Id=13;
+const HIDE:Id=10;const CANCEL:Id=11;const PAUSE:Id=12;const CLEAR_QUEUE:Id=13;const SKIP_NEXT:Id=14;
 /// Explicit clicks reveal the existing window. The delayed automatic request
 /// never reopens a popup the user has already hidden.
 pub fn show(p:Arc<Progress>){show_impl(p,true)}
@@ -82,7 +82,8 @@ impl App for Transfer{
         c.text_fit(&p.current.lock().unwrap(),Rect::new(20.0,266.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         if let Some(next)=crate::jobs::queued_labels(1).first(){
             let more=if queued>1{format!(" (+{} more)",queued-1)}else{String::new()};
-            c.text_fit(&format!("Next in queue: {next}{more}"),Rect::new(20.0,292.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(&format!("Next in queue: {next}{more}"),Rect::new(20.0,292.0,w-40.0-136.0,25.0),look::BODY,look::T2,Align::Start);
+            button(c,f,SKIP_NEXT,Rect::new(w-156.0,290.0,136.0,28.0),"Skip next",Kind::Quiet);
         }
         button(c,f,HIDE,Rect::new(20.0,h-46.0,90.0,30.0),"Hide",Kind::Quiet);
         if !p.finalizing.load(Relaxed)&&!p.cancel.load(Relaxed){
@@ -91,7 +92,7 @@ impl App for Transfer{
         }
     }
     fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
-        match id{HIDE=>cx.close_window(),CLEAR_QUEUE=>{crate::jobs::clear_pending();},CANCEL if !self.p.finalizing.load(Relaxed)=>{self.p.request_cancel();},PAUSE if !self.p.finalizing.load(Relaxed)&&self.p.pausable.load(Relaxed)=>{self.p.toggle_pause();},_=>{}}cx.invalidate();
+        match id{HIDE=>cx.close_window(),CLEAR_QUEUE=>{crate::jobs::clear_pending();},SKIP_NEXT=>{crate::jobs::skip_next();},CANCEL if !self.p.finalizing.load(Relaxed)=>{self.p.request_cancel();},PAUSE if !self.p.finalizing.load(Relaxed)&&self.p.pausable.load(Relaxed)=>{self.p.toggle_pause();},_=>{}}cx.invalidate();
     }
     fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
     fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){

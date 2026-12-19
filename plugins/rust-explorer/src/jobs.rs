@@ -86,11 +86,21 @@ impl Scheduler{
     fn complete(&mut self)->Option<JobSpec>{
         let next=self.pending.pop_front();self.running=next.is_some();next
     }
+    /// Drops only the waiting job that would run next; the running job is untouched.
+    fn drop_first(&mut self)->Option<JobSpec>{self.pending.pop_front()}
     /// Labels of the first `limit` waiting jobs, in the order they will run.
     fn labels(&self,limit:usize)->Vec<String>{self.pending.iter().take(limit).map(|j|j.what.clone()).collect()}
 }
 static SCHEDULER:Mutex<Scheduler>=Mutex::new(Scheduler{running:false,pending:VecDeque::new()});
 pub(crate) fn queued_count()->usize{SCHEDULER.lock().unwrap().pending.len()}
+/// Removes only the next waiting copy (never the running job) and tells its window which one was skipped.
+pub(crate) fn skip_next()->bool{
+    let job=SCHEDULER.lock().unwrap().drop_first();
+    match job{
+        Some(j)=>{crate::fm::live::post_boxed(j.owner,crate::fm::live::MSG_SAY,format!("Queued copy skipped: {}",j.what));true}
+        None=>false,
+    }
+}
 /// Names of the next waiting copies (real job labels, first in line first), for the progress popup.
 pub(crate) fn queued_labels(limit:usize)->Vec<String>{SCHEDULER.lock().unwrap().labels(limit)}
 pub(crate) fn clear_pending()->usize{
@@ -3449,6 +3459,17 @@ mod queue_tests{
         assert_eq!(q.labels(9),vec!["one","two","three"]);
         assert_eq!(q.complete().unwrap().what,"one");
         assert_eq!(q.labels(9),vec!["two","three"]);
+    }
+    #[test]
+    fn scheduler_drops_only_the_next_waiting_job(){
+        let mut q=Scheduler::default();
+        assert!(q.drop_first().is_none());
+        assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
+        assert!(q.drop_first().is_none()&&q.running);
+        for name in ["one","two"]{assert!(matches!(q.admit(spec(name),true),Admission::Queued(_)));}
+        assert_eq!(q.drop_first().unwrap().what,"one");
+        assert_eq!(q.labels(9),vec!["two"]);assert!(q.running);
+        assert_eq!(q.complete().unwrap().what,"two");
     }
     #[test]
     fn scheduler_caps_and_can_clear_waiting_copies(){
