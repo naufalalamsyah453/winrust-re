@@ -434,7 +434,7 @@ fn descriptor_sid(sid:*mut std::ffi::c_void)->Option<String>{
     if !(8..=68).contains(&n){return None}
     sid_text(unsafe{std::slice::from_raw_parts(sid.cast::<u8>(),n)})
 }
-fn snapshot(file: &File) -> Result<Snapshot, String> {
+fn read_security(file: &File) -> Result<(Snapshot,Local), String> {
     let identity = identity(file)?;
     let mut sd = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -442,7 +442,7 @@ fn snapshot(file: &File) -> Result<Snapshot, String> {
     unsafe {
         let code = GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, INFO,
             &mut owner, &mut group, &mut dacl, std::ptr::null_mut(), &mut sd);
-        let _sd = Local(sd.cast());
+        let sd_owner = Local(sd.cast());
         if code != 0 || sd.is_null() { return Err(format!("Cannot read security descriptor (Windows error {code}).")); }
         let mut control = 0u16;
         let mut revision = 0u32;
@@ -460,10 +460,141 @@ fn snapshot(file: &File) -> Result<Snapshot, String> {
             Some(std::slice::from_raw_parts(dacl.cast::<u8>(), size).to_vec())
         };
         let entries = match &acl { Some(a) => entries(a).ok_or("Unsupported ACL encoding.")?, None => Vec::new() };
-        Ok(Snapshot { identity, control, sddl, owner_sid:descriptor_sid(owner), group_sid:descriptor_sid(group), acl, entries })
+        Ok((Snapshot { identity, control, sddl, owner_sid:descriptor_sid(owner), group_sid:descriptor_sid(group), acl, entries },sd_owner))
     }
 }
+fn snapshot(file:&File)->Result<Snapshot,String>{read_security(file).map(|(snapshot,_)|snapshot)}
 pub(super) fn inspect(path: &Path) -> Result<Snapshot, String> { snapshot(&open(path, false)?) }
+
+// Effective Access is a read-only descriptor evaluation, not a simulation of
+// opening a file through a path. The exact duplicated process token supplies
+// its actual group membership, deny-only groups, restrictions and privileges.
+// We intentionally do not evaluate advanced/callback/conditional ACEs or
+// generic/unknown masks and do not claim to include mandatory labels, shares,
+// parent traversal, encryption, central policy, or sharing/lock state.
+pub(super) struct AccessRight {
+    pub(super) label:&'static str,
+    pub(super) mask:u32,
+    pub(super) granted:bool,
+    pub(super) privilege:bool,
+}
+impl AccessRight {
+    pub(super) fn status(&self)->&'static str{
+        if self.granted{if self.privilege{"Granted via privilege"}else{"Granted"}}else{"Not granted"}
+    }
+}
+pub(super) struct AccessReport {
+    pub(super) sid:String,
+    pub(super) rights:Vec<AccessRight>,
+    pub(super) null_dacl:bool,
+}
+impl AccessReport{
+    pub(super) fn pages(&self)->usize{self.rights.len().div_ceil(7).max(1)}
+    pub(super) fn copy_text(&self)->String{
+        let mut out=format!("Effective access (descriptor only)\r\nCurrent WinRust process SID: {}\r\n",self.sid);
+        if self.null_dacl{out.push_str("Null/absent DACL: no discretionary restriction.\r\n");}
+        for right in &self.rights{
+            out.push_str(&format!("{} (0x{:08X}): {}\r\n",right.label,right.mask,right.status()));
+        }
+        out.push_str("Not an actual file-open test. Excludes mandatory integrity, central policy, shares, parent access, encryption and file locks. Other user/logon tokens are not evaluated.");
+        out
+    }
+}
+fn effective_rights(folder:bool)->Vec<(u32,&'static str)>{
+    let specific=if folder{&FOLDER_RIGHTS}else{&RIGHTS};
+    let mut rights=specific.to_vec();
+    if folder{rights.push((64,"Delete children"));}
+    rights.extend([(0x10000,"Delete this item"),(READ_CONTROL,"Read permissions"),
+        (WRITE_DAC,"Change permissions"),(WRITE_OWNER,"Change owner"),(0x100000,"Synchronize")]);
+    rights
+}
+fn effective_supported(snapshot:&Snapshot)->bool{
+    if snapshot.owner_sid.is_none()||snapshot.group_sid.is_none(){return false}
+    let folder=snapshot.identity.attributes&0x10!=0;
+    // A null/absent DACL is deliberately reported as such, never confused
+    // with the empty (non-null) ACL; AccessCheck decides the result.
+    snapshot.entries.iter().all(|a|matches!(a.kind,0|1)&&a.mask&!0x001f01ff==0&&
+        if folder{a.flags&!0x1f==0&&(a.flags&0x0c==0||a.flags&3!=0)}
+        else{matches!(a.flags,0|0x10)})
+}
+struct AccessToken(windows_sys::Win32::Foundation::HANDLE);
+impl Drop for AccessToken{
+    fn drop(&mut self){if !self.0.is_null(){unsafe{windows_sys::Win32::Foundation::CloseHandle(self.0);}}}
+}
+fn current_access_token()->Result<(AccessToken,String),String>{
+    use windows_sys::Win32::{Security::{DuplicateToken,GetTokenInformation,SecurityIdentification,TokenUser,TOKEN_USER,TOKEN_QUERY,TOKEN_DUPLICATE},
+        System::Threading::{OpenProcessToken,GetCurrentProcess}};
+    let mut raw=std::ptr::null_mut();
+    if unsafe{OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_DUPLICATE,&mut raw)}==0{
+        return Err(format!("Cannot read WinRust process token: {}",std::io::Error::last_os_error()))
+    }
+    let primary=AccessToken(raw);let mut duplicate=std::ptr::null_mut();
+    // Identification token only: never impersonate, adjust privileges, or
+    // change the primary token.
+    if unsafe{DuplicateToken(primary.0,SecurityIdentification,&mut duplicate)}==0{
+        return Err(format!("Cannot duplicate token for access review: {}",std::io::Error::last_os_error()))
+    }
+    let token=AccessToken(duplicate);
+    let mut len=0u32;
+    unsafe{GetTokenInformation(token.0,TokenUser,std::ptr::null_mut(),0,&mut len);}
+    if len==0||len>65536{return Err("Cannot read evaluated token SID.".into())}
+    let mut data=vec![0usize;(len as usize).div_ceil(size_of::<usize>())];
+    if unsafe{GetTokenInformation(token.0,TokenUser,data.as_mut_ptr().cast(),len,&mut len)}==0||
+        (len as usize)<size_of::<TOKEN_USER>(){
+        return Err("Cannot read evaluated token SID.".into())
+    }
+    let user=unsafe{&*data.as_ptr().cast::<TOKEN_USER>()};
+    let sid=descriptor_sid(user.User.Sid).filter(|sid|sid.len()<=96)
+        .ok_or("Evaluated token SID cannot be displayed safely.")?;
+    Ok((token,sid))
+}
+fn check_access_bit(sd:&Local,token:&AccessToken,mask:u32)->Result<(bool,bool),String>{
+    use windows_sys::Win32::{Security::{AccessCheck,GENERIC_MAPPING,PRIVILEGE_SET},
+        Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_GENERIC_EXECUTE,FILE_ALL_ACCESS}};
+    let mut mapping=GENERIC_MAPPING{GenericRead:FILE_GENERIC_READ,GenericWrite:FILE_GENERIC_WRITE,
+        GenericExecute:FILE_GENERIC_EXECUTE,GenericAll:FILE_ALL_ACCESS};
+    let mut capacity=512usize.max(size_of::<PRIVILEGE_SET>());
+    for _ in 0..2{
+        let mut storage=vec![0usize;capacity.div_ceil(size_of::<usize>())];
+        let mut len=capacity as u32;let mut granted=0u32;let mut status=0;
+        let ok=unsafe{AccessCheck(sd.0,token.0,mask,&mut mapping,storage.as_mut_ptr().cast(),
+            &mut len,&mut granted,&mut status)};
+        if ok!=0{
+            if (status!=0&&granted&mask!=mask)||(status==0&&granted!=0){
+                return Err("Windows returned an inconsistent access result.".into())
+            }
+            // PRIVILEGE_SET starts with a DWORD count. The aligned zeroed
+            // buffer remains live; only the initialized count is inspected.
+            let used=unsafe{*storage.as_ptr().cast::<u32>()}!=0;
+            return Ok((status!=0,status!=0&&used))
+        }
+        let err=std::io::Error::last_os_error();
+        if err.raw_os_error()==Some(122)&&(len as usize)>capacity&&len<=65536{
+            capacity=len as usize;continue
+        }
+        return Err(format!("Windows could not evaluate right 0x{mask:08X}: {err}"))
+    }
+    Err("Windows privilege result exceeded the review buffer.".into())
+}
+pub(super) fn effective_current(path:&Path,expected:&Snapshot)->Result<AccessReport,String>{
+    let (target,live,_locks)=super::versions::target(path)?;
+    if identity(&live)?!=expected.identity{return Err("Selected item changed. Refresh Properties.".into())}
+    // No WRITE_DAC, WRITE_OWNER, data access or privilege enablement.
+    let file=open(&target.path,false)?;
+    let (now,sd)=read_security(&file)?;
+    if !expected.same(&now)||identity(&live)?!=now.identity{return Err("Item permissions changed. Refresh Properties.".into())}
+    if !effective_supported(&now){return Err("Advanced, generic or unsupported ACL rules cannot be evaluated safely in this view.".into())}
+    let (token,sid)=current_access_token()?;
+    let mut rights=Vec::new();
+    for (mask,label) in effective_rights(now.identity.attributes&0x10!=0){
+        let (granted,privilege)=check_access_bit(&sd,&token,mask)?;
+        rights.push(AccessRight{label,mask,granted,privilege});
+    }
+    // The snapshot evaluated was the same descriptor returned by GetSecurityInfo.
+    // Refuse stale results if a concurrent ACL edit is observed.
+    if !now.same(&snapshot(&file)?){return Err("Permissions changed during the check. Refresh Properties.".into())}
+    Ok(AccessReport{sid,rights,null_dacl:now.acl.is_none()})
+}
 
 fn fixed_ntfs_file(file: &File, id: Identity) -> bool {
     if id.attributes & 0x10 != 0 { return false; }
@@ -1057,6 +1188,75 @@ mod tests {
         assert!(derive_enable_acl(&child,&creator).is_none());
         assert!(derive_enable_acl(&acl_of(&[(0,0x10,1,20)]),&parent).is_none());
         assert!(derive_enable_acl(&child,&acl_of(&[(0,1,1,21);33])).is_none());
+    }
+
+    #[test] fn effective_access_uses_real_token_and_distinguishes_null_from_empty(){
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        let (token,sid)=current_access_token().unwrap();
+        assert_eq!(sid,process_account().unwrap().sid);
+        let descriptor=|s:&str|{
+            let text=winrust_common::wide(s);let mut raw=std::ptr::null_mut();
+            assert_ne!(unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(),SDDL_REVISION_1,&mut raw,std::ptr::null_mut())},0);
+            Local(raw.cast())
+        };
+        let null=descriptor(&format!("O:{sid}G:SY"));
+        let empty=descriptor(&format!("O:{sid}G:SYD:"));
+        assert_eq!(check_access_bit(&null,&token,1).unwrap(),(true,false));
+        assert_eq!(check_access_bit(&empty,&token,1).unwrap(),(false,false));
+        let denied=descriptor(&format!("O:{sid}G:SYD:(D;;0x2;;;{sid})(A;;0x3;;;{sid})"));
+        assert_eq!(check_access_bit(&denied,&token,1).unwrap(),(true,false));
+        assert_eq!(check_access_bit(&denied,&token,2).unwrap(),(false,false));
+        assert_eq!(effective_rights(false).len(),13);
+        assert_eq!(effective_rights(true).len(),14);
+        assert!(effective_rights(true).contains(&(64,"Delete children")));
+        assert!(!effective_rights(false).iter().any(|(mask,_)|*mask==64));
+    }
+
+    #[test] fn real_ntfs_effective_access_is_read_only_for_file_and_folder(){
+        use windows_sys::Win32::Security::{GetSecurityDescriptorDacl,Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW};
+        let root=std::env::temp_dir().join(format!("wr-props-effective-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let Ok((_,attr,locks))=super::super::versions::target(&root)else{
+            std::fs::remove_dir_all(root).unwrap();eprintln!("Effective access fixture requires ordinary fixed NTFS");return
+        };
+        drop(attr);drop(locks);
+        let file=root.join("target.txt");let folder=root.join("folder");let sibling=root.join("sibling.txt");
+        std::fs::write(&file,b"file data").unwrap();std::fs::write(&sibling,b"sibling data").unwrap();std::fs::create_dir(&folder).unwrap();
+        let parent=inspect(&root).unwrap();let neighbor=inspect(&sibling).unwrap();
+        let sid=process_account().unwrap().sid;
+        for path in [&file,&folder]{
+            let before=inspect(path).unwrap();
+            let h=open(path,true).unwrap();
+            // Scratch only: deny bit 2 directly, grant bit 1 via Everyone,
+            // all other standard file rights directly to the current user.
+            let text=winrust_common::wide(&format!("D:P(D;;0x00000002;;;{sid})(A;;0x001F01FE;;;{sid})(A;;0x00000001;;;WD)"));
+            unsafe{
+                let mut raw=std::ptr::null_mut();
+                assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(),SDDL_REVISION_1,&mut raw,std::ptr::null_mut()),0);
+                let _sd=Local(raw.cast());let(mut present,mut defaulted)=(0,0);let mut dacl=std::ptr::null_mut();
+                assert_ne!(GetSecurityDescriptorDacl(raw,&mut present,&mut dacl,&mut defaulted),0);assert_ne!(present,0);
+                assert_eq!(SetSecurityInfo(h.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|DACL_PROTECTION_INFO,
+                    std::ptr::null_mut(),std::ptr::null_mut(),dacl,std::ptr::null_mut()),0);
+            }
+            drop(h);
+            let expected=inspect(path).unwrap();assert!(!before.same(&expected));
+            assert!(effective_current(path,&before).is_err());
+            let result=effective_current(path,&expected).unwrap();
+            assert_eq!(result.sid,sid);assert!(!result.null_dacl);
+            let read=result.rights.iter().find(|r|r.mask==1).unwrap();
+            let write=result.rights.iter().find(|r|r.mask==2).unwrap();
+            assert!(read.granted);assert!(!write.granted);
+            assert!(result.copy_text().contains("Not granted"));
+            assert!(expected.same(&inspect(path).unwrap()));
+            let mut opaque=expected.clone();
+            opaque.entries[0].kind=9;assert!(!effective_supported(&opaque));
+            let mut generic=expected.clone();generic.entries[0].mask=0x80000000;assert!(!effective_supported(&generic));
+        }
+        assert_eq!(std::fs::read(&file).unwrap(),b"file data");
+        assert!(OpenOptions::new().access_mode(2).open(&file).is_err());
+        assert!(parent.same(&inspect(&root).unwrap()));assert!(neighbor.same(&inspect(&sibling).unwrap()));
+        assert_eq!(std::fs::read(&sibling).unwrap(),b"sibling data");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test] fn explicit_deny_preserves_order_and_limits_rights(){

@@ -60,6 +60,11 @@ const ACL_DENY_ADD:Id=169;
 const ACL_DENY_REVIEW:Id=183;
 const ACL_DENY_REMOVE:Id=184;
 const ACL_DENY_CONFIRM:Id=185;
+const ACL_EFFECTIVE:Id=186;
+const ACL_EFFECTIVE_PREV:Id=187;
+const ACL_EFFECTIVE_NEXT:Id=188;
+const ACL_EFFECTIVE_COPY:Id=189;
+const ACL_EFFECTIVE_MESSAGE:u32=0x8000+58;
 const SHARE_MESSAGE:u32=0x8000+54;
 const VERSION_COPY:Id=170;
 const VERSION_NAME:Id=180;
@@ -205,8 +210,9 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),DenyReview(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit)}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),DenyReview(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize}}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
+type EffectiveLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::AccessReport,String>>>>;
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
 enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
 enum VersionRow{Vss(usize),History(usize)}
@@ -223,12 +229,12 @@ impl VersionChoice{
 struct VersionEdit{choice:VersionChoice,name:TextField}
 enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>),HistoryDone(Result<String,String>,file_history::View)}
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<size_scan::View>,scan_worker:Option<std::sync::Arc<size_scan::Worker>>,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_owner_mode:bool,acl_deny_mode:bool,acl_lookup:Option<AccountLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_owner_mode:bool,acl_deny_mode:bool,acl_lookup:Option<AccountLookup>,effective_lookup:Option<EffectiveLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
 
 impl Props{
     fn new(path:PathBuf)->Self{
         let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scan_worker:None,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_owner_mode:false,acl_deny_mode:false,acl_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_owner_mode:false,acl_deny_mode:false,acl_lookup:None,effective_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
         p.refresh();p
     }
     fn refresh(&mut self){
@@ -423,6 +429,36 @@ impl Props{
             Ok(())=>{self.refresh();self.start_scan();cx.toast(format!("{label} timestamp saved."),None);}
             Err(err)=>cx.toast(err,None),
         }
+        cx.invalidate();
+    }
+    fn can_effective_access(&self)->bool{
+        self.tab==2&&!self.dirty()&&self.editable()&&self.security.is_ok()
+    }
+    fn start_effective_access(&mut self,cx:&mut Cx){
+        if !self.can_effective_access(){return}
+        if self.effective_lookup.is_some(){cx.toast("A previous access check is still finishing. Try again shortly.",None);return}
+        let Ok(expected)=&self.security else{return};
+        let expected=expected.clone();let path=self.path.clone();let hwnd=cx.hwnd();
+        let slot:EffectiveLookup=std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker=slot.clone();
+        let spawned=std::thread::Builder::new().name("winrust-effective-access".into()).spawn(move||{
+            let result=acl::effective_current(&path,&expected);
+            if let Ok(mut cell)=worker.lock(){*cell=Some(result);}
+            // Wake only. No raw allocation is sent to a possibly closed dialog.
+            unsafe{windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as *mut _,ACL_EFFECTIVE_MESSAGE,0,0);}
+        });
+        if let Err(e)=spawned{cx.toast(format!("Could not start access check: {e}"),None);return}
+        self.effective_lookup=Some(slot);self.acl_edit=Some(AclState::EffectiveLoading);cx.invalidate();
+    }
+    fn finish_effective_access(&mut self,cx:&mut Cx){
+        let result=self.effective_lookup.as_ref().and_then(|slot|slot.lock().ok()?.take());
+        let Some(result)=result else{return};
+        self.effective_lookup=None;
+        if !matches!(&self.acl_edit,Some(AclState::EffectiveLoading)){return}
+        self.acl_edit=Some(match result{
+            Ok(report)=>AclState::Effective{report,page:0},
+            Err(error)=>AclState::EffectiveError(error),
+        });
         cx.invalidate();
     }
     fn acl_row(&self,i:usize)->Option<usize>{
@@ -768,6 +804,53 @@ impl App for Props{
             }
             return
         }
+        if matches!(&self.acl_edit,Some(AclState::EffectiveLoading)){
+            c.text_fit("Checking effective access…",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,53.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Windows is evaluating the current WinRust process token.",Rect::new(16.0,103.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("No permissions or file contents are changed.",Rect::new(16.0,140.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            return
+        }
+        if let Some(AclState::EffectiveError(error))=&self.acl_edit{
+            c.text_fit("Effective access unavailable",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,53.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            // Word wrapping without hiding an OS error behind ellipsis.
+            let mut lines=Vec::new();let mut line=String::new();
+            for word in error.split_whitespace(){
+                if line.chars().count()+word.chars().count()+1>48&&!line.is_empty(){lines.push(std::mem::take(&mut line));}
+                if !line.is_empty(){line.push(' ');}line.push_str(word);
+            }
+            if !line.is_empty(){lines.push(line)}
+            for (i,line) in lines.iter().take(8).enumerate(){
+                c.text_fit(line,Rect::new(16.0,108.0+i as f32*24.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            }
+            c.text_fit("An unavailable result is not an access denial.",Rect::new(16.0,318.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Close",Kind::Accent);
+            return
+        }
+        if let Some(AclState::Effective{report,page})=&self.acl_edit{
+            c.text_fit("Effective access · ACL review",Rect::new(16.0,10.0,w-32.0,34.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,46.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(if report.null_dacl{"Current WinRust process · Null or absent DACL"}else{"Current WinRust process token"},Rect::new(16.0,72.0,w-32.0,21.0),look::BODY,look::T2,Align::Start);
+            for (i,line) in report.sid.as_bytes().chunks(48).enumerate(){
+                c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,94.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
+            c.fill(Rect::new(12.0,132.0,w-24.0,164.0),8.0,look::CARD);
+            for (i,right) in report.rights.iter().skip(*page*7).take(7).enumerate(){
+                let y=136.0+i as f32*22.0;
+                c.text_fit(right.label,Rect::new(20.0,y,w-194.0,22.0),look::BODY,look::T1,Align::Start);
+                c.text_fit(right.status(),Rect::new(w-174.0,y,154.0,22.0),Font::new(12.0,500),if right.granted{look::T1}else{look::T2},Align::End);
+            }
+            if *page>0{button(c,f,ACL_EFFECTIVE_PREV,Rect::new(12.0,302.0,78.0,26.0),"Previous",Kind::Quiet);}
+            if *page+1<report.pages(){button(c,f,ACL_EFFECTIVE_NEXT,Rect::new(w-90.0,302.0,78.0,26.0),"Next",Kind::Quiet);}
+            c.text_fit(&format!("{} / {}",*page+1,report.pages()),Rect::new(96.0,302.0,w-192.0,26.0),look::BODY,look::T2,Align::Center);
+            c.text_fit("ACL result only; not an actual file-open test.",Rect::new(16.0,335.0,w-32.0,22.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("Excludes integrity, policy, shares, path, encryption and locks.",Rect::new(16.0,357.0,w-32.0,22.0),Font::new(11.0,400),look::T2,Align::Start);
+            button(c,f,ACL_EFFECTIVE_COPY,Rect::new(16.0,h-46.0,118.0,30.0),"Copy result",Kind::Quiet);
+            button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Close",Kind::Accent);
+            return
+        }
         if let Some(AclState::DenyReview(edit))=&self.acl_edit{
             c.text_fit(if edit.can_strengthen(){"Choose the rights to deny"}else{"Reduce denied rights"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
@@ -984,6 +1067,7 @@ impl App for Props{
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
         button(c,f,REFRESH,Rect::new(84.0,y,74.0,30.0),"Refresh",Kind::Quiet);
         if self.tab==3&&!self.dirty()&&matches!(&self.sharing,ShareState::Ready(_)){button(c,f,SHARE_CREATE,Rect::new(164.0,y,106.0,30.0),"New share…",Kind::Accent);}
+        if self.can_effective_access(){button(c,f,ACL_EFFECTIVE,Rect::new(164.0,y,144.0,30.0),"Effective access…",Kind::Quiet);}
         if self.dirty(){button(c,f,APPLY,Rect::new(w-180.0,y,78.0,30.0),"Apply",Kind::Accent);}
         button(c,f,CLOSE,Rect::new(w-94.0,y,82.0,30.0),"Close",if self.dirty(){Kind::Quiet}else{Kind::Accent});
     }
@@ -1012,6 +1096,9 @@ impl App for Props{
                 ACL_DENY_REVIEW=>self.review_deny(false,cx),
                 ACL_DENY_REMOVE=>self.review_deny(true,cx),
                 ACL_DENY_CONFIRM=>self.save_deny(cx),
+                ACL_EFFECTIVE_PREV=>{if let Some(AclState::Effective{page,..})=&mut self.acl_edit{*page=page.saturating_sub(1);cx.invalidate();}},
+                ACL_EFFECTIVE_NEXT=>{if let Some(AclState::Effective{report,page})=&mut self.acl_edit{*page=(*page+1).min(report.pages()-1);cx.invalidate();}},
+                ACL_EFFECTIVE_COPY=>{if let Some(AclState::Effective{report,..})=&self.acl_edit{cx.set_clipboard_text(report.copy_text());}},
                 ACL_INHERIT_PREV=>{if let Some(AclState::EnableInheritance(edit))=&mut self.acl_edit{edit.page=edit.page.saturating_sub(1);cx.invalidate();}},
                 ACL_INHERIT_NEXT=>{if let Some(AclState::EnableInheritance(edit))=&mut self.acl_edit{edit.page=(edit.page+1).min(edit.pages()-1);cx.invalidate();}},
                 ACL_REVIEW_REMOVE=>{if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.review_remove();cx.invalidate();}},
@@ -1030,6 +1117,7 @@ impl App for Props{
             SHARE_CREATE if b==Button::Left=>self.new_share(cx),
             ACL_ADD if b==Button::Left=>self.add_acl(cx),
             ACL_DENY_ADD if b==Button::Left=>self.choose_deny(cx),
+            ACL_EFFECTIVE if b==Button::Left=>self.start_effective_access(cx),
             ACL_OWNER if b==Button::Left=>self.choose_owner(cx),
             ACL_DISABLE_INHERIT if b==Button::Left=>self.review_inheritance(cx),
             ACL_ENABLE_INHERIT if b==Button::Left=>self.review_enable_inheritance(cx),
@@ -1107,6 +1195,7 @@ impl App for Props{
             }
         }
         else if msg==ACL_LOOKUP_MESSAGE{self.finish_acl_lookup(cx);}
+        else if msg==ACL_EFFECTIVE_MESSAGE{self.finish_effective_access(cx);}
         else if msg==SHARE_MESSAGE{
             let(generation,message)=unsafe{*Box::from_raw(wp as *mut (u64,ShareMessage))};
             if generation!=self.share_generation{return}
