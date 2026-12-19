@@ -72,37 +72,50 @@ impl Progress {
 
 static JOB: Mutex<Option<Arc<Progress>>> = Mutex::new(None);
 type Work=Box<dyn FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static>;
-struct JobSpec{owner:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,work:Work,queued:bool}
+struct JobSpec{owner:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,work:Work,queued:bool,ticket:i32,queue_route:Option<(String,String)>}
+/// The immutable identity and reviewed route of a waiting copy.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct QueueEntry{pub(crate) ticket:i32,pub(crate) source:String,pub(crate) destination:String}
+// Keep the ticket range distinct from the popup’s fixed control IDs.
+pub(crate) const QUEUE_TICKET_BASE:i32=1000;
 #[derive(Default)]
-struct Scheduler{running:bool,pending:VecDeque<JobSpec>}
+struct Scheduler{running:bool,pending:VecDeque<JobSpec>,last_ticket:i32}
 enum Admission{Start(JobSpec),Queued(usize),Rejected}
 const QUEUE_LIMIT:usize=16;
 impl Scheduler{
     fn admit(&mut self,mut job:JobSpec,queueable:bool)->Admission{
         if !self.running{self.running=true;return Admission::Start(job)}
-        if !queueable||job.cut.is_some()||self.pending.len()>=QUEUE_LIMIT{return Admission::Rejected}
-        job.queued=true;self.pending.push_back(job);Admission::Queued(self.pending.len())
+        if !queueable||job.cut.is_some()||job.queue_route.is_none()||self.pending.len()>=QUEUE_LIMIT{return Admission::Rejected}
+        // Never reuse an ID, even after a job starts or is cancelled. A delayed
+        // click on an old row must not cancel a newly admitted job.
+        let Some(ticket)=self.last_ticket.max(QUEUE_TICKET_BASE-1).checked_add(1) else{return Admission::Rejected};
+        self.last_ticket=ticket;job.ticket=ticket;job.queued=true;self.pending.push_back(job);Admission::Queued(self.pending.len())
     }
     fn complete(&mut self)->Option<JobSpec>{
         let next=self.pending.pop_front();self.running=next.is_some();next
     }
-    /// Drops only the waiting job that would run next; the running job is untouched.
-    fn drop_first(&mut self)->Option<JobSpec>{self.pending.pop_front()}
-    /// Labels of the first `limit` waiting jobs, in the order they will run.
-    fn labels(&self,limit:usize)->Vec<String>{self.pending.iter().take(limit).map(|j|j.what.clone()).collect()}
+    /// A job already taken by the worker is deliberately not cancellable here.
+    fn drop_ticket(&mut self,ticket:i32)->Option<JobSpec>{
+        let index=self.pending.iter().position(|j|j.ticket==ticket)?;
+        self.pending.remove(index)
+    }
+    fn entries(&self)->Vec<QueueEntry>{self.pending.iter().filter_map(|j|{
+        let (source,destination)=j.queue_route.as_ref()?;
+        Some(QueueEntry{ticket:j.ticket,source:source.clone(),destination:destination.clone()})
+    }).collect()}
 }
-static SCHEDULER:Mutex<Scheduler>=Mutex::new(Scheduler{running:false,pending:VecDeque::new()});
+static SCHEDULER:Mutex<Scheduler>=Mutex::new(Scheduler{running:false,pending:VecDeque::new(),last_ticket:0});
 pub(crate) fn queued_count()->usize{SCHEDULER.lock().unwrap().pending.len()}
-/// Removes only the next waiting copy (never the running job) and tells its window which one was skipped.
-pub(crate) fn skip_next()->bool{
-    let job=SCHEDULER.lock().unwrap().drop_first();
+/// Removes only the exact waiting copy displayed in the popup.
+pub(crate) fn skip_ticket(ticket:i32)->bool{
+    let job=SCHEDULER.lock().unwrap().drop_ticket(ticket);
     match job{
-        Some(j)=>{crate::fm::live::post_boxed(j.owner,crate::fm::live::MSG_SAY,format!("Queued copy skipped: {}",j.what));true}
+        Some(j)=>{crate::fm::live::post_boxed(j.owner,crate::fm::live::MSG_SAY,format!("Queued copy skipped: {}",j.queue_route.as_ref().map_or(j.what.as_str(),|(source,_)|source.as_str())));true}
         None=>false,
     }
 }
-/// Names of the next waiting copies (real job labels, first in line first), for the progress popup.
-pub(crate) fn queued_labels(limit:usize)->Vec<String>{SCHEDULER.lock().unwrap().labels(limit)}
+/// Snapshot in FIFO order; every row carries its own lifetime-stable ID.
+pub(crate) fn queued_entries()->Vec<QueueEntry>{SCHEDULER.lock().unwrap().entries()}
 pub(crate) fn clear_pending()->usize{
     let removed=std::mem::take(&mut SCHEDULER.lock().unwrap().pending);
     let count=removed.len();
@@ -161,10 +174,11 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Arc<Progress>) -> Result<(), St
 
 /// Runs the operation on a worker; the completion is posted to h as WM_JOB.
 fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: impl FnOnce(&Arc<Progress>) -> Result<(), String> + Send + 'static) -> bool {
-    schedule(h,what,cut,false,f)
+    schedule(h,what,cut,None,f)
 }
-fn schedule(h:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,queueable:bool,f:impl FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static)->bool{
-    let admission=SCHEDULER.lock().unwrap().admit(JobSpec{owner:h,what,cut,work:Box::new(f),queued:false},queueable);
+fn schedule(h:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,queue_route:Option<(String,String)>,f:impl FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static)->bool{
+    let queueable=queue_route.is_some();
+    let admission=SCHEDULER.lock().unwrap().admit(JobSpec{owner:h,what,cut,work:Box::new(f),queued:false,ticket:0,queue_route},queueable);
     match admission{
         Admission::Start(job)=>{launch_job(job);true}
         Admission::Queued(n)=>{
@@ -175,7 +189,7 @@ fn schedule(h:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,queueable:bool,f:
     }
 }
 fn launch_job(job:JobSpec){
-    let JobSpec{owner:h,what,cut,work:f,queued}=job;
+    let JobSpec{owner:h,what,cut,work:f,queued,..}=job;
     let p=Progress::new(what);
     *JOB.lock().unwrap() = Some(p.clone());
     let delayed=p.clone();
@@ -1559,12 +1573,16 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
     if from.is_empty() { return false; }
     let what = if moving { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制") }.to_string();
     let cut = cut_seq.filter(|_| moving).map(|seq| (from.clone(),seq));
-    // Only already-resolved local file copies are eligible to wait. The
-    // clipboard's virtual namespace, directory trees, cuts and deletes remain
-    // immediate-only. Revalidate before a queued copy touches the destination.
+    // Only guarded, already-resolved local file/folder copies may wait.
+    // Virtual items, cuts and deletes remain immediate-only. Revalidate
+    // before a queued copy touches its destination.
     let guard=if !moving&&busy(){QueueGuard::capture(&from,&to)}else{None};
-    let queueable=guard.is_some();
-    schedule(h,what,cut,queueable,move |p| {
+    let queue_route=guard.as_ref().map(|_|{
+        let mut source=from[0].display().to_string();
+        if from.len()>1{source+=&format!(" (+{} more)",from.len()-1);}
+        (source,to.display().to_string())
+    });
+    schedule(h,what,cut,queue_route,move |p| {
         if let Some(guard)=guard{
             if !guard.unchanged(&to){return Err("Queued copy skipped: source or destination changed while waiting.".into())}
         }
@@ -3445,7 +3463,7 @@ mod shell_transfer_tests {
 #[cfg(test)]
 mod queue_tests{
     use super::*;
-    fn spec(label:&str)->JobSpec{JobSpec{owner:0,what:label.into(),cut:None,work:Box::new(|_|Ok(())),queued:false}}
+    fn spec(label:&str)->JobSpec{JobSpec{owner:0,what:label.into(),cut:None,work:Box::new(|_|Ok(())),queued:false,ticket:0,queue_route:Some((label.into(),"destination".into()))}}
     #[test]
     fn scheduler_serializes_only_explicitly_safe_jobs(){
         let mut q=Scheduler::default();
@@ -3461,27 +3479,43 @@ mod queue_tests{
         assert!(q.complete().is_none());assert!(!q.running);
     }
     #[test]
-    fn scheduler_lists_waiting_labels_in_run_order(){
+    fn scheduler_lists_waiting_routes_in_run_order(){
         let mut q=Scheduler::default();
-        assert!(q.labels(3).is_empty());
+        assert!(q.entries().is_empty());
         assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
-        assert!(q.labels(3).is_empty());
         for name in ["one","two","three"]{assert!(matches!(q.admit(spec(name),true),Admission::Queued(_)));}
-        assert_eq!(q.labels(2),vec!["one","two"]);
-        assert_eq!(q.labels(9),vec!["one","two","three"]);
+        let entries=q.entries();
+        assert_eq!(entries.iter().map(|e|e.source.as_str()).collect::<Vec<_>>(),vec!["one","two","three"]);
+        assert!(entries.iter().all(|e|e.destination=="destination"));
+        assert!(entries.windows(2).all(|w|w[0].ticket<w[1].ticket));
         assert_eq!(q.complete().unwrap().what,"one");
-        assert_eq!(q.labels(9),vec!["two","three"]);
+        assert_eq!(q.entries(),entries[1..].to_vec());
     }
     #[test]
-    fn scheduler_drops_only_the_next_waiting_job(){
+    fn scheduler_cancels_exact_waiting_ticket_and_rejects_stale_click(){
         let mut q=Scheduler::default();
-        assert!(q.drop_first().is_none());
         assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
-        assert!(q.drop_first().is_none()&&q.running);
-        for name in ["one","two"]{assert!(matches!(q.admit(spec(name),true),Admission::Queued(_)));}
-        assert_eq!(q.drop_first().unwrap().what,"one");
-        assert_eq!(q.labels(9),vec!["two"]);assert!(q.running);
-        assert_eq!(q.complete().unwrap().what,"two");
+        for name in ["one","two","three"]{assert!(matches!(q.admit(spec(name),true),Admission::Queued(_)));}
+        let entries=q.entries();
+        assert_eq!(q.drop_ticket(entries[1].ticket).unwrap().what,"two");
+        assert_eq!(q.complete().unwrap().what,"one");
+        assert!(q.drop_ticket(entries[0].ticket).is_none()); // now running
+        assert!(q.drop_ticket(entries[1].ticket).is_none()); // already cancelled
+        assert!(matches!(q.admit(spec("four"),true),Admission::Queued(2)));
+        let remaining=q.entries();
+        assert_eq!(remaining[0],entries[2]);
+        assert!(remaining[1].ticket>entries[2].ticket);
+        assert_eq!(q.complete().unwrap().what,"three");
+        assert_eq!(q.complete().unwrap().what,"four");
+        assert!(q.complete().is_none());
+    }
+    #[test]
+    fn exhausted_ticket_range_rejects_instead_of_reusing_id(){
+        let mut q=Scheduler::default();
+        assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
+        q.last_ticket=i32::MAX;
+        assert!(matches!(q.admit(spec("next"),true),Admission::Rejected));
+        assert!(q.entries().is_empty()&&q.running);
     }
     #[test]
     fn scheduler_caps_and_can_clear_waiting_copies(){

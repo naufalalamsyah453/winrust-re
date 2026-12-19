@@ -3,7 +3,8 @@ use std::{sync::{Arc,atomic::Ordering::Relaxed},time::Instant,collections::VecDe
 use crate::jobs::Progress;
 use winrust_ui::{core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},look,field::{self,FieldStyle},field_model::{TextField,Ev}},window::{Options,run}};
 pub(crate) const TICK:u32=0x8000+76;
-const HIDE:Id=10;const CANCEL:Id=11;const PAUSE:Id=12;const CLEAR_QUEUE:Id=13;const SKIP_NEXT:Id=14;
+const HIDE:Id=10;const CANCEL:Id=11;const PAUSE:Id=12;const CLEAR_QUEUE:Id=13;const OPEN_QUEUE:Id=14;const QUEUE_BACK:Id=15;const QUEUE_PREV:Id=16;const QUEUE_NEXT:Id=17;
+const QUEUE_PAGE_SIZE:usize=3;
 /// Explicit clicks reveal the existing window. The delayed automatic request
 /// never reopens a popup the user has already hidden.
 pub fn show(p:Arc<Progress>){show_impl(p,true)}
@@ -28,15 +29,40 @@ fn show_impl(p:Arc<Progress>,explicit:bool){
     let p2=p.clone();
     if std::thread::Builder::new().name("transfer-popup".into()).spawn(move||{
         if !p2.done.load(Relaxed){
-            let _=run(Box::new(Transfer::new(p2.clone())),Options{class:"WinRustTransferPopup",size:(510.0,350.0),icon:0,place_file:None});
+            let _=run(Box::new(Transfer::new(p2.clone())),Options{class:"WinRustTransferPopup",size:(510.0,380.0),icon:0,place_file:None});
         }
         p2.popup_hwnd.store(0,std::sync::atomic::Ordering::Release);
         p2.popup_open.store(false,std::sync::atomic::Ordering::Release);
     }).is_err(){p.popup_open.store(false,std::sync::atomic::Ordering::Release);}
 }
-struct Transfer{p:Arc<Progress>,last:Instant,bytes:u64,speed:f64,history:VecDeque<f64>}
+struct Transfer{p:Arc<Progress>,last:Instant,bytes:u64,speed:f64,history:VecDeque<f64>,queue_page:Option<usize>}
 impl Transfer{
-    fn new(p:Arc<Progress>)->Self{let bytes=if p.total_bytes.load(Relaxed)==0 {p.files.load(Relaxed)} else {p.bytes.load(Relaxed)};Self{p,last:Instant::now(),bytes,speed:0.0,history:VecDeque::new()}}
+    fn new(p:Arc<Progress>)->Self{let bytes=if p.total_bytes.load(Relaxed)==0 {p.files.load(Relaxed)} else {p.bytes.load(Relaxed)};Self{p,last:Instant::now(),bytes,speed:0.0,history:VecDeque::new(),queue_page:None}}
+    fn draw_queue(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>,entries:&[crate::jobs::QueueEntry]){
+        let(w,h)=f.size;let count=entries.len();
+        let last=count.saturating_sub(1)/QUEUE_PAGE_SIZE;
+        let page=self.queue_page.unwrap_or(0).min(last);
+        self.queue_page=Some(page);
+        c.text_fit("Waiting copies",Rect::new(20.0,14.0,w-40.0,38.0),Font::new(24.0,600),look::T1,Align::Start);
+        c.text_fit(&format!("{count} waiting · the active transfer continues"),Rect::new(20.0,53.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+        if count==0{
+            c.text_fit("No copies waiting.",Rect::new(20.0,112.0,w-40.0,40.0),look::BODY,look::T2,Align::Center);
+        }
+        for (i,entry) in entries.iter().skip(page*QUEUE_PAGE_SIZE).take(QUEUE_PAGE_SIZE).enumerate(){
+            let y=86.0+i as f32*66.0;
+            c.fill(Rect::new(20.0,y,w-40.0,60.0),8.0,look::CARD);
+            c.text_fit(&format!("{}. {}",page*QUEUE_PAGE_SIZE+i+1,entry.source),Rect::new(30.0,y+5.0,w-150.0,24.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(&format!("To: {}",entry.destination),Rect::new(30.0,y+30.0,w-150.0,24.0),look::BODY,look::T2,Align::Start);
+            button(c,f,entry.ticket,Rect::new(w-108.0,y+16.0,78.0,28.0),"Cancel",Kind::Quiet);
+        }
+        if count>QUEUE_PAGE_SIZE{
+            if page>0{button(c,f,QUEUE_PREV,Rect::new(20.0,288.0,90.0,28.0),"Previous",Kind::Quiet);}
+            c.text_fit(&format!("Page {} of {}",page+1,last+1),Rect::new(115.0,288.0,w-230.0,28.0),look::BODY,look::T2,Align::Center);
+            if page<last{button(c,f,QUEUE_NEXT,Rect::new(w-110.0,288.0,90.0,28.0),"Next",Kind::Quiet);}
+        }
+        button(c,f,QUEUE_BACK,Rect::new(20.0,h-46.0,100.0,30.0),"Back",Kind::Quiet);
+        if count>0{button(c,f,CLEAR_QUEUE,Rect::new(w-152.0,h-46.0,132.0,30.0),"Clear waiting",Kind::Quiet);}
+    }
     fn sample(&mut self){
         let b=if self.p.total_bytes.load(Relaxed)==0 {self.p.files.load(Relaxed)} else {self.p.bytes.load(Relaxed)};let now=Instant::now();let dt=now.duration_since(self.last).as_secs_f64().max(0.01);
         let rate=b.saturating_sub(self.bytes) as f64/dt;
@@ -52,14 +78,17 @@ impl App for Transfer{
     fn min_size(&self)->(f32,f32){(450.0,380.0)}
     fn start(&mut self,h:isize){self.p.popup_hwnd.store(h,std::sync::atomic::Ordering::Release);winrust_ui::window::post(h,TICK,0,0);}
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
-        let(w,h)=f.size;let p=&self.p;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        let(w,h)=f.size;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        let entries=crate::jobs::queued_entries();
+        if self.queue_page.is_some(){self.draw_queue(c,f,&entries);return}
+        let p=&self.p;
         let total=p.total_bytes.load(Relaxed);let b=p.bytes.load(Relaxed);let files=p.files.load(Relaxed);let tf=p.total_files.load(Relaxed);
         let frac=p.fraction();let system=p.system_assisted.load(Relaxed);
         let title=if p.finalizing.load(Relaxed){"Finishing operation…"}else if p.cancel.load(Relaxed){"Cancelling…"}else if p.paused.load(Relaxed){"Paused"}else{p.what.as_str()};
         c.text_fit(title,Rect::new(20.0,14.0,w-40.0,38.0),Font::new(24.0,600),look::T1,Align::Start);
-        let queued=crate::jobs::queued_count();
+        let queued=entries.len();
         c.text_fit(&p.route.lock().unwrap(),Rect::new(20.0,53.0,w-40.0-if queued>0{142.0}else{0.0},24.0),look::BODY,look::T2,Align::Start);
-        if queued>0{button(c,f,CLEAR_QUEUE,Rect::new(w-156.0,51.0,136.0,28.0),&format!("Clear {queued} queued"),Kind::Quiet);}
+        if queued>0{button(c,f,OPEN_QUEUE,Rect::new(w-156.0,51.0,136.0,28.0),&format!("Queue ({queued})"),Kind::Quiet);}
         let percent=frac.map_or(if system {"Working…".into()}else{"Preparing…".into()},|n|format!("{:.0}%",n*100.0));
         c.text_fit(&percent,Rect::new(20.0,80.0,w/2.0,36.0),Font::new(28.0,600),look::accent(),Align::Start);
         let rate=if system {"System-assisted".into()}else if total==0 {format!("{:.1} items/s",self.speed)} else {format!("{}/s",crate::size_text(self.speed as u64))};
@@ -80,10 +109,10 @@ impl App for Transfer{
         c.text_fit(&counts,Rect::new(20.0,214.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
         c.text_fit(&eta,Rect::new(20.0,240.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&p.current.lock().unwrap(),Rect::new(20.0,266.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
-        if let Some(next)=crate::jobs::queued_labels(1).first(){
+        if let Some(next)=entries.first(){
             let more=if queued>1{format!(" (+{} more)",queued-1)}else{String::new()};
-            c.text_fit(&format!("Next in queue: {next}{more}"),Rect::new(20.0,292.0,w-40.0-136.0,25.0),look::BODY,look::T2,Align::Start);
-            button(c,f,SKIP_NEXT,Rect::new(w-156.0,290.0,136.0,28.0),"Skip next",Kind::Quiet);
+            c.text_fit(&format!("Next: {}{more}",next.source),Rect::new(20.0,292.0,w-40.0-136.0,25.0),look::BODY,look::T2,Align::Start);
+            button(c,f,next.ticket,Rect::new(w-156.0,290.0,136.0,28.0),"Skip next",Kind::Quiet);
         }
         button(c,f,HIDE,Rect::new(20.0,h-46.0,90.0,30.0),"Hide",Kind::Quiet);
         if !p.finalizing.load(Relaxed)&&!p.cancel.load(Relaxed){
@@ -92,9 +121,9 @@ impl App for Transfer{
         }
     }
     fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
-        match id{HIDE=>cx.close_window(),CLEAR_QUEUE=>{crate::jobs::clear_pending();},SKIP_NEXT=>{crate::jobs::skip_next();},CANCEL if !self.p.finalizing.load(Relaxed)=>{self.p.request_cancel();},PAUSE if !self.p.finalizing.load(Relaxed)&&self.p.pausable.load(Relaxed)=>{self.p.toggle_pause();},_=>{}}cx.invalidate();
+        match id{HIDE=>cx.close_window(),OPEN_QUEUE=>{self.queue_page=Some(0);},QUEUE_BACK=>{self.queue_page=None;},QUEUE_PREV=>{self.queue_page=self.queue_page.map(|n|n.saturating_sub(1));},QUEUE_NEXT=>{self.queue_page=self.queue_page.map(|n|n.saturating_add(1));},CLEAR_QUEUE=>{crate::jobs::clear_pending();},ticket if ticket>=crate::jobs::QUEUE_TICKET_BASE=>{crate::jobs::skip_ticket(ticket);},CANCEL if !self.p.finalizing.load(Relaxed)=>{self.p.request_cancel();},PAUSE if !self.p.finalizing.load(Relaxed)&&self.p.pausable.load(Relaxed)=>{self.p.toggle_pause();},_=>{}}cx.invalidate();
     }
-    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
+    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{if self.queue_page.take().is_some(){cx.invalidate();}else{cx.close_window();}true}else{false}}
     fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){
         if msg==TICK{
             if self.p.done.load(Relaxed){cx.close_window()}
