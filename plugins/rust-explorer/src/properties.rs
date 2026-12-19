@@ -542,7 +542,7 @@ impl Props{
         self.tab==2&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_disable_inheritance())
     }
     fn can_enable_inheritance(&self)->bool{
-        self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_enable_inheritance())
+        self.tab==2&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_enable_inheritance())
     }
     fn review_enable_inheritance(&mut self,cx:&mut Cx){
         if !self.can_enable_inheritance(){return}
@@ -557,6 +557,7 @@ impl Props{
         if !matches!(&self.acl_edit,Some(AclState::EnableInheritance(_))){return}
         if !matches!(&self.acl_edit,Some(AclState::EnableInheritance(edit)) if edit.page+1==edit.pages()){return}
         let Some(AclState::EnableInheritance(edit))=self.acl_edit.take()else{return};
+        if edit.folder(){self.stop_scan();}
         let result=edit.save();drop(edit);
         self.refresh();self.start_scan();
         match result{Ok(())=>cx.toast("Inheritance enabled; reviewed parent rules verified.",None),Err(e)=>cx.toast(e,None)}
@@ -939,14 +940,19 @@ impl App for Props{
             let (direct,inherited)=edit.counts();
             c.text_fit(&format!("{direct} direct rules kept · {inherited} rules from parent"),Rect::new(16.0,76.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
             if inherited==0{
-                c.text_fit("No parent rules currently apply to files.",Rect::new(16.0,128.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
+                c.text_fit(if edit.folder(){"No parent rules currently apply to this folder."}else{"No parent rules currently apply to files."},Rect::new(16.0,128.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
             }
-            for (i,rule) in edit.rules().iter().skip(edit.page*3).take(3).enumerate(){
-                let y=106.0+i as f32*70.0;
-                c.fill(Rect::new(12.0,y,w-24.0,64.0),6.0,look::CARD);
-                c.text_fit(&rule.inheritance_caption(),Rect::new(20.0,y+4.0,w-40.0,20.0),Font::new(12.0,600),look::T1,Align::Start);
+            let limit=edit.page_size();
+            for (i,rule) in edit.rules().iter().skip(edit.page*limit).take(limit).enumerate(){
+                let folder=edit.folder();
+                let y=106.0+i as f32*(if folder{102.0}else{70.0});
+                c.fill(Rect::new(12.0,y,w-24.0,if folder{94.0}else{64.0}),6.0,look::CARD);
+                c.text_fit(&rule.inheritance_caption(folder),Rect::new(20.0,y+4.0,w-40.0,20.0),Font::new(12.0,600),look::T1,Align::Start);
+                if folder{
+                    c.text_fit(&rule.folder_inheritance_scope(),Rect::new(20.0,y+24.0,w-40.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
+                }
                 for (line,chunk) in rule.sid.as_bytes().chunks(48).enumerate(){
-                    c.text_fit(std::str::from_utf8(chunk).unwrap_or("Unsupported SID"),Rect::new(20.0,y+24.0+line as f32*17.0,w-40.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
+                    c.text_fit(std::str::from_utf8(chunk).unwrap_or("Unsupported SID"),Rect::new(20.0,y+(if folder{44.0}else{24.0})+line as f32*17.0,w-40.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
                 }
             }
             if edit.pages()>1{
@@ -954,7 +960,12 @@ impl App for Props{
                 if edit.page+1<edit.pages(){button(c,f,ACL_INHERIT_NEXT,Rect::new(w-90.0,319.0,78.0,26.0),"Next",Kind::Quiet);}
                 c.text_fit(&format!("{} / {}",edit.page+1,edit.pages()),Rect::new(96.0,319.0,w-192.0,26.0),look::BODY,look::T2,Align::Center);
             }
-            c.text_fit("Future changes in the parent may change this file's access.",Rect::new(16.0,351.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            if edit.folder(){
+                c.text_fit("Existing child ACLs stay; new children may inherit.",Rect::new(16.0,346.0,w-32.0,19.0),Font::new(12.0,400),look::T2,Align::Start);
+                c.text_fit("Access may change now and with future parent updates.",Rect::new(16.0,365.0,w-32.0,19.0),Font::new(12.0,400),look::T2,Align::Start);
+            }else{
+                c.text_fit("Future changes in the parent may change this file's access.",Rect::new(16.0,351.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             if edit.page+1==edit.pages(){
                 button(c,f,ACL_ENABLE_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Enable",Kind::Accent);
@@ -975,7 +986,7 @@ impl App for Props{
             c.text_fit(if edit.folder(){"to this folder automatically."}else{"to this file automatically."},Rect::new(16.0,244.0,w-32.0,22.0),look::BODY,look::T1,Align::Start);
             c.text_fit(if edit.folder(){"Existing child permissions are not rewritten."}else{"This affects one file only."},Rect::new(16.0,279.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
             c.text_fit(if edit.folder(){"New children may still inherit these retained rules."}else{"Re-enable later to review and add eligible parent rules."},Rect::new(16.0,307.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
-            if edit.folder(){c.text_fit("Re-enable for folders is not yet supported in WinRust.",Rect::new(16.0,333.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);}
+            if edit.folder(){c.text_fit("Re-enable later to review eligible parent rules.",Rect::new(16.0,333.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);}
             button(c,f,ACL_CANCEL,Rect::new(w-252.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_INHERIT_CONFIRM,Rect::new(w-148.0,h-46.0,132.0,30.0),"Keep & disable",Kind::Accent);
             return
