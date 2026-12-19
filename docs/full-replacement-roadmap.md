@@ -537,12 +537,13 @@ release version or replace the signed latest release before the gates pass.
   in pure derivation/edit tests and disposable NTFS Allow/Deny fixtures,
   exact initial descriptor retention, immediate candidate counts, bounded
   Allow Apply, synthetic-user recursive Deny refusal, and first-level-only
-  inheritance with unchanged grandchild descriptors. Windows CI pending;
-  separate real local/domain user and desktop acceptance still required.
+  inheritance with unchanged grandchild descriptors. Windows CI passed
+  (50476822059), publish skipped; separate real local/domain user and desktop
+  acceptance still required.
   See [ACE inheritance rules](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules).
   Next: validate the selected rights, immediate-child scopes and both bounded
   Apply flows, evaluate remaining account/rights variants and unsupported
-  ACE types; then Sharing coverage.
+  ACE types; Sharing development proceeds in parallel with acceptance.
   Effective Access increment: on an ordinary local fixed NTFS file/folder,
   open the selected item's verified path with READ_CONTROL/FILE_READ_ATTRIBUTES
   only; hold ordinary ancestor and item handles, recheck exact identity and
@@ -615,8 +616,28 @@ release version or replace the signed latest release before the gates pass.
   rolled back. No firewall, service, NTFS or privilege/elevation changes.
   Other shares, parent/DFS/remote/cluster shares, roots, long-path folders,
   arbitrary account selection and arbitrary share ACL editing remain out
-  of scope for this increment. Real authenticated share create/remove
-  tests are still required. Previous Versions now queries existing
+  of scope for the first increment. Real authenticated share create/remove
+  tests are still required.
+  Share permissions increment: inspect the returned SMB security descriptor
+  without touching NTFS permissions; parse up to 128 ACEs, display standard
+  Allow/Deny with exact mask, flags and SID, represent advanced entries as
+  opaque, distinguish absent/NULL/empty/unavailable/oversized DACLs; provide
+  paginated Details and copyable review. Do not infer effective network
+  access. Default Read; explicitly select Change (0x001301bf, read/execute,
+  write, DELETE, excluding WRITE_DAC, WRITE_OWNER and FILE_DELETE_CHILD).
+  Separate confirmation displays share name, UNC, current SID, scope and
+  deletion warning. A restrictive single explicit Allow is validated before
+  NetShareAdd and re-read afterward; neither mode changes NTFS ACLs/firewall/
+  service state. Distinct exact markers identify managed Read/Change shares;
+  removal remains restricted to matching SID/marker/mask and zero connections
+  with full ACE-byte snapshot comparison and verified folder/ancestor locks.
+  Other/advanced ACLs are inspection-only. Descriptor tests evaluate both
+  modes, no broad grant, marker mismatch, active connection refusal, empty,
+  absent and NULL DACL and multiple-entry inspection. Windows CI pending;
+  live SMB service, actual authenticated access/denial and competing-client
+  acceptance remain required. Next: exact named-user share selection, guarded
+  permission changes and client acceptance. See [SHARE_INFO_502](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/ns-lmshare-share_info_502).
+  Previous Versions now queries existing
   client-accessible local VSS snapshots through WMI Win32_ShadowCopy in
   a bounded background enumeration (no backup creation/mount/deletion or
   elevation). Match the live handle's volume GUID and ordinary relative

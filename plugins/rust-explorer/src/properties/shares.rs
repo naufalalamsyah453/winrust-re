@@ -5,7 +5,7 @@ use std::{fs::{File, OpenOptions}, os::windows::{fs::OpenOptionsExt, io::AsRawHa
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree, HANDLE},
     NetworkManagement::NetManagement::{NetApiBufferFree, NetApiBufferSize},
-    Security::{GetAce, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl, IsValidSecurityDescriptor, ACE_HEADER, ACCESS_ALLOWED_ACE, ACL, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    Security::{GetAce, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl, IsValidSecurityDescriptor, ACE_HEADER, ACL, TOKEN_QUERY, TOKEN_USER, TokenUser,
         Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1}},
     Storage::FileSystem::{NetShareAdd, NetShareDel, NetShareEnum, NetShareGetInfo, SHARE_INFO_502, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
@@ -13,7 +13,17 @@ use windows_sys::Win32::{
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 const MARKER: &str = "WinRust managed read-only share";
-const READ_EXECUTE: u32 = 0x0012_00a9;
+const CHANGE_MARKER:&str="WinRust managed change share";
+const READ_EXECUTE:u32=0x0012_00a9;
+const CHANGE:u32=0x0013_01bf; // read/execute, write, DELETE; no WRITE_DAC/WRITE_OWNER.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum Access{Read,Change}
+impl Access{
+    fn mask(self)->u32{match self{Self::Read=>READ_EXECUTE,Self::Change=>CHANGE}}
+    fn marker(self)->&'static str{match self{Self::Read=>MARKER,Self::Change=>CHANGE_MARKER}}
+    pub(super) fn label(self)->&'static str{match self{Self::Read=>"Read",Self::Change=>"Change"}}
+    pub(super) fn description(self)->&'static str{match self{Self::Read=>"Read and execute",Self::Change=>"Read, create, modify and delete"}}
+}
 const NOT_FOUND: u32 = 2310; // NERR_NetNameNotFound
 const MORE_DATA: u32 = 234;
 const MAX_SHARES: usize = 4096;
@@ -117,14 +127,14 @@ pub(super) fn current_sid() -> Result<String, String> {
     sid_string(user.User.Sid).ok_or("Current account SID unavailable.".into())
 }
 // This deliberately accepts only numeric SIDs returned by Windows, never arbitrary SDDL.
-fn share_sddl(sid: &str) -> Option<String> {
+fn share_sddl(sid: &str,access:Access) -> Option<String> {
     let tail = sid.strip_prefix("S-1-")?;
     let parts: Vec<_> = tail.split('-').collect();
     if parts.len() < 2 || parts.len() > 16 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) { return None; }
-    Some(format!("D:P(A;;0x{READ_EXECUTE:08x};;;{sid})"))
+    Some(format!("D:P(A;;0x{:08x};;;{sid})",access.mask()))
 }
-fn descriptor(sid: &str) -> Result<Local, String> {
-    let sddl = share_sddl(sid).ok_or("Unsupported account SID.")?;
+fn descriptor(sid: &str,access:Access) -> Result<Local, String> {
+    let sddl = share_sddl(sid,access).ok_or("Unsupported account SID.")?;
     let sddl = winrust_common::wide(&sddl);
     let mut sd = std::ptr::null_mut();
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 || sd.is_null() {
@@ -132,26 +142,75 @@ fn descriptor(sid: &str) -> Result<Local, String> {
     }
     Ok(Local(sd.cast()))
 }
-// Only a single explicit read/execute allow ACE for precisely one SID is managed.
-// A null, empty, unknown or more permissive DACL never qualifies.
-fn managed_sid(sd: *mut std::ffi::c_void) -> Option<String> {
-    if sd.is_null() || unsafe { IsValidSecurityDescriptor(sd) } == 0 { return None; }
-    let mut present = 0;
-    let mut defaulted = 0;
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    unsafe {
-        if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
-            || present == 0 || dacl.is_null() || IsValidAcl(dacl) == 0 || (*dacl).AceCount != 1 { return None; }
-        let mut ace = std::ptr::null_mut();
-        if GetAce(dacl, 0, &mut ace) == 0 || ace.is_null() { return None; }
-        let header = &*ace.cast::<ACE_HEADER>();
-        if header.AceType != 0 || header.AceFlags != 0 || header.AceSize < 16 { return None; }
-        let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
-        if ace.Mask != READ_EXECUTE { return None; }
-        sid_string((&ace.SidStart as *const u32).cast_mut().cast())
-    }
+// A share DACL is separate from the underlying NTFS DACL. The exact raw
+// ACE payload is retained for stale-review comparison; advanced ACEs are
+// shown as opaque, never decoded as standard Allow/Deny or edited.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct Rule{
+    kind:u8,flags:u8,mask:Option<u32>,pub(super) sid:Option<String>,raw:Vec<u8>,
 }
-
+impl Rule{
+    pub(super) fn caption(&self)->String{
+        let kind=match self.kind{0=>"Allow".into(),1=>"Deny".into(),n=>format!("Advanced type {n}")};
+        let rights=match self.mask{
+            Some(READ_EXECUTE)=>"Read".into(),Some(CHANGE)=>"Change".into(),
+            Some(0x001f01ff)=>"Full control".into(),Some(m)=>format!("Custom 0x{m:08X}"),None=>"Unsupported ACE".into(),
+        };
+        format!("{kind} · {rights} · flags 0x{:02X}",self.flags)
+    }
+    pub(super) fn mask_label(&self)->String{self.mask.map_or_else(||"Mask unavailable".into(),|v|format!("Mask 0x{v:08X}"))}
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum ShareAcl{Unavailable,Absent,Null,Rules(Vec<Rule>),Limit}
+impl ShareAcl{
+    fn read(sd:*mut std::ffi::c_void)->Self{
+        if sd.is_null()||unsafe{IsValidSecurityDescriptor(sd)}==0{return Self::Unavailable}
+        let(mut present,mut defaulted)=(0,0);let mut dacl:*mut ACL=std::ptr::null_mut();
+        unsafe{
+            if GetSecurityDescriptorDacl(sd,&mut present,&mut dacl,&mut defaulted)==0{return Self::Unavailable}
+            if present==0{return Self::Absent}
+            if dacl.is_null(){return Self::Null}
+            if IsValidAcl(dacl)==0{return Self::Unavailable}
+            if (*dacl).AceCount>128{return Self::Limit}
+            let mut rules=Vec::new();
+            for index in 0..u32::from((*dacl).AceCount){
+                let mut ace=std::ptr::null_mut();
+                if GetAce(dacl,index,&mut ace)==0||ace.is_null(){return Self::Unavailable}
+                let h=&*ace.cast::<ACE_HEADER>();
+                let size=usize::from(h.AceSize);
+                if size<4{return Self::Unavailable}
+                let raw=std::slice::from_raw_parts(ace.cast::<u8>(),size).to_vec();
+                let(kind,flags)=(h.AceType,h.AceFlags);
+                let(mut mask,mut sid)=(None,None);
+                if matches!(kind,0|1){
+                    // Standard ACE = header, mask, exact SID. Validate the
+                    // subauthority count and complete length before passing
+                    // its aligned native pointer to the SID conversion API.
+                    if size<16||raw[8]!=1||raw[9]>15||size!=16+4*usize::from(raw[9]){return Self::Unavailable}
+                    mask=Some(u32::from_le_bytes(raw[4..8].try_into().unwrap()));
+                    sid=sid_string(ace.cast::<u8>().add(8).cast());
+                    if sid.is_none(){return Self::Unavailable}
+                }
+                rules.push(Rule{kind,flags,mask,sid,raw});
+            }
+            Self::Rules(rules)
+        }
+    }
+    fn single_access(&self,sid:&str)->Option<Access>{
+        let Self::Rules(rules)=self else{return None};
+        let [rule]=rules.as_slice()else{return None};
+        if rule.kind!=0||rule.flags!=0||rule.sid.as_deref()!=Some(sid){return None}
+        match rule.mask{Some(READ_EXECUTE)=>Some(Access::Read),Some(CHANGE)=>Some(Access::Change),_=>None}
+    }
+    fn note(&self)->String{match self{
+        Self::Unavailable=>"Share permissions unavailable; do not infer access.".into(),
+        Self::Absent=>"No DACL present in the returned descriptor.".into(),
+        Self::Null=>"NULL DACL: share layer does not restrict access.".into(),
+        Self::Rules(r) if r.is_empty()=>"Empty DACL: no Allow entries.".into(),
+        Self::Rules(r)=>format!("{} permission entries · share layer only",r.len()),
+        Self::Limit=>"Permission list exceeds the 128-entry review limit.".into(),
+    }}
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Share {
     pub(super) name: String,
@@ -159,16 +218,26 @@ pub(super) struct Share {
     comment: String,
     kind: u32,
     pub(super) connections: u32,
-    readonly_sid: Option<String>,
+    acl:ShareAcl,
 }
 impl Share {
-    fn managed(&self, target: &Target, sid: &str) -> bool {
-        self.kind == 0 && valid_name(&self.name) && self.comment == MARKER
-            && path_equal(&self.path, &target.path) && self.readonly_sid.as_deref() == Some(sid)
+    pub(super) fn managed_access(&self,target:&Target,sid:&str)->Option<Access>{
+        if self.kind!=0||!valid_name(&self.name)||!path_equal(&self.path,&target.path){return None}
+        let access=self.acl.single_access(sid)?;
+        (self.comment==access.marker()).then_some(access)
     }
-    pub(super) fn removable(&self, target: &Target, sid: &str) -> bool {
-        self.managed(target, sid) && self.connections == 0
+    pub(super) fn removable(&self,target:&Target,sid:&str)->bool{self.managed_access(target,sid).is_some()&&self.connections==0}
+    pub(super) fn rules(&self)->&[Rule]{if let ShareAcl::Rules(r)=&self.acl{r}else{&[]}}
+    pub(super) fn acl_note(&self)->String{self.acl.note()}
+    pub(super) fn pages(&self)->usize{self.rules().len().div_ceil(2).max(1)}
+    pub(super) fn copy_text(&self)->String{
+        let mut out=format!("{}\r\nFolder: {}\r\nConnections: {}\r\n{}\r\nShare layer only; NTFS and logon context also apply.\r\n",unc(&self.name),self.path,self.connections,self.acl_note());
+        for (i,rule) in self.rules().iter().enumerate(){
+            out.push_str(&format!("{}: {} · {} · {}\r\n",i+1,rule.caption(),rule.mask_label(),rule.sid.as_deref().unwrap_or("Advanced / unavailable principal")));
+        }
+        out
     }
+
 }
 #[derive(Clone, Debug)]
 pub(super) struct Inspection {
@@ -180,12 +249,8 @@ impl Inspection {
     pub(super) fn rows(&self) -> Rows {
         let mut rows = vec![row("Folder",self.target.path.clone()), row("Active shares",self.shares.len().to_string())];
         rows.extend(self.shares.iter().map(|s| row(&s.name,format!("{} · {} connections · {}",
-            unc(&s.name),s.connections,if s.managed(&self.target,&self.sid) {"WinRust read-only"}else{"Other / read-only view"}))));
+            unc(&s.name),s.connections,if let Some(access)=s.managed_access(&self.target,&self.sid){format!("WinRust {}",access.label())}else{"Other / inspect only".into()}))));
         rows
-    }
-    pub(super) fn removable_row(&self, i: usize) -> Option<usize> {
-        let index=i.checked_sub(2)?;
-        self.shares.get(index)?.removable(&self.target,&self.sid).then_some(index)
     }
 }
 
@@ -220,7 +285,7 @@ fn read_wide(p: *const u16) -> Option<String> {
 fn read_share(s: &SHARE_INFO_502) -> Option<Share> {
     Some(Share { name:read_wide(s.shi502_netname)?, path:read_wide(s.shi502_path)?,
         comment:read_wide(s.shi502_remark)?, kind:s.shi502_type, connections:s.shi502_current_uses,
-        readonly_sid:managed_sid(s.shi502_security_descriptor) })
+        acl:ShareAcl::read(s.shi502_security_descriptor) })
 }
 fn err(op: &str, code: u32) -> String {
     if code == 5 { format!("{op}: access denied. Windows requires authorized share management; no elevation attempted.") }
@@ -257,6 +322,7 @@ fn enum_shares(target:&Target) -> Result<Vec<Share>,String> {
     Err("Share enumeration did not complete.".into())
 }
 pub(super) fn inspect(path:&Path)->Result<Inspection,String>{
+    let (_verified,_live,_locks)=super::versions::target(path)?;
     let (_file,target)=directory(path,false)?;
     let sid=current_sid()?;
     let shares=enum_shares(&target)?;
@@ -272,22 +338,24 @@ fn get(name:&str)->Result<Option<Share>,String>{
     let share=read_share(&buf.records(1)?[0]).ok_or("Could not read share details.")?;
     Ok(Some(share))
 }
-fn verify_target(path:&Path,expected:&Inspection)->Result<(File,Target),String>{
+fn verify_target(path:&Path,expected:&Inspection)->Result<(Vec<File>,Target),String>{
+    let (verified,live,mut locks)=super::versions::target(path)?;
     let (file,target)=directory(path,true)?;
-    if !same_target(&target,&expected.target) || current_sid()?!=expected.sid {
+    if verified.path.as_path()!=Path::new(&target.path)||!same_target(&target,&expected.target)||current_sid()?!=expected.sid {
         return Err("Folder identity or Windows account changed. Refresh and review again.".into());
     }
-    Ok((file,target))
+    locks.push(live);locks.push(file);
+    Ok((locks,target))
 }
-pub(super) fn create(path:&Path,expected:&Inspection,name:&str)->Result<String,String>{
+pub(super) fn create(path:&Path,expected:&Inspection,name:&str,access:Access)->Result<String,String>{
     if !valid_name(name){return Err("Use 1–64 letters, digits, underscore or hyphen.".into());}
     let (_file,target)=verify_target(path,expected)?;
     if get(name)?.is_some(){return Err("A share with that name already exists. Nothing was replaced.".into());}
-    let sd=descriptor(&expected.sid)?;
+    let sd=descriptor(&expected.sid,access)?;
     // Verify the restrictive descriptor before it reaches the API. No NULL DACL.
-    if managed_sid(sd.0).as_deref()!=Some(expected.sid.as_str()){return Err("Cannot verify the read-only share descriptor.".into());}
+    if ShareAcl::read(sd.0).single_access(&expected.sid)!=Some(access){return Err("Cannot verify the reviewed share descriptor.".into());}
     let mut netname=winrust_common::wide(name);
-    let mut comment=winrust_common::wide(MARKER);
+    let mut comment=winrust_common::wide(access.marker());
     let mut folder=winrust_common::wide(&target.path);
     let mut info=SHARE_INFO_502{
         shi502_netname:netname.as_mut_ptr(),shi502_type:0,shi502_remark:comment.as_mut_ptr(),
@@ -298,7 +366,7 @@ pub(super) fn create(path:&Path,expected:&Inspection,name:&str)->Result<String,S
     let code=unsafe{NetShareAdd(std::ptr::null_mut(),502,(&mut info as *mut SHARE_INFO_502).cast(),&mut parm)};
     if code!=0{return Err(format!("{} Parameter: {parm}.",err("Could not create share",code)));}
     match get(name){
-        Ok(Some(s)) if s.name.eq_ignore_ascii_case(name) && s.managed(&target,&expected.sid) && share_target(&s.path,&target).is_ok()=>Ok(format!("Share created: {}",unc(name))),
+        Ok(Some(s)) if s.name.eq_ignore_ascii_case(name) && s.managed_access(&target,&expected.sid)==Some(access) && share_target(&s.path,&target).is_ok()=>Ok(format!("Share created: {}",unc(name))),
         _=>Err("Windows accepted creation, but the resulting share could not be verified. Review the SMB share before using it; no automatic deletion.".into()),
     }
 }
@@ -324,7 +392,10 @@ pub(super) fn remove(path:&Path,expected:&Inspection,share:&Share)->Result<Strin
 mod tests{
     use super::*;
     fn target()->Target{Target{path:r"C:\Test folder".into(),volume:1,index:2,created:3}}
-    fn share()->Share{Share{name:"Test_1".into(),path:r"c:\Test folder".into(),comment:MARKER.into(),kind:0,connections:0,readonly_sid:Some("S-1-5-21-1-2-3-1001".into())}}
+    fn share()->Share{
+        let sd=descriptor("S-1-5-21-1-2-3-1001",Access::Read).unwrap();
+        Share{name:"Test_1".into(),path:r"c:\Test folder".into(),comment:MARKER.into(),kind:0,connections:0,acl:ShareAcl::read(sd.0)}
+    }
     #[test]fn names_and_exact_scope(){
         for bad in ["","C$","ADMIN$","IPC$","hello/world","a\\b","a b","a:","..","é"]{assert!(!valid_name(bad),"{bad}");}
         assert!(valid_name("Project-2026_1"));
@@ -337,21 +408,50 @@ mod tests{
         assert_eq!(suggestion("A B?"),"A_B_");
     }
     #[test]fn removal_is_only_idle_verified_current_account_managed_share(){
-        let target=target();let share=share();let sid=share.readonly_sid.as_deref().unwrap();
+        let target=target();let share=share();let sid="S-1-5-21-1-2-3-1001";
         assert!(share.removable(&target,sid));
         let mut changed=share.clone();changed.connections=1;assert!(!changed.removable(&target,sid));
         changed=share.clone();changed.comment="Other".into();assert!(!changed.removable(&target,sid));
         changed=share.clone();changed.kind=0x8000_0000;assert!(!changed.removable(&target,sid));
         changed=share.clone();changed.path.push_str(r"\child");assert!(!changed.removable(&target,sid));
-        changed=share.clone();changed.readonly_sid=None;assert!(!changed.removable(&target,sid));
+        changed=share.clone();changed.acl=ShareAcl::Unavailable;assert!(!changed.removable(&target,sid));
         assert!(!share.removable(&target,"S-1-5-18"));
     }
-    #[test]fn descriptor_has_exactly_one_read_execute_ace_without_broad_grant(){
+    #[test]fn share_acl_inspection_separates_empty_missing_and_multiple_rules(){
+        fn parse(text:&str)->ShareAcl{
+            let text=winrust_common::wide(text);
+            let mut sd=std::ptr::null_mut();
+            assert_ne!(unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(),SDDL_REVISION_1,&mut sd,std::ptr::null_mut())},0);
+            let sd=Local(sd.cast());ShareAcl::read(sd.0)
+        }
+        assert!(matches!(parse("O:SY"),ShareAcl::Absent));
+        assert!(matches!(parse("D:"),ShareAcl::Rules(r) if r.is_empty()));
+        assert!(matches!(parse("D:NO_ACCESS_CONTROL"),ShareAcl::Null));
+        let acl=parse("D:(D;;0x00130000;;;WD)(A;;0x001f01ff;;;SY)");
+        assert_eq!(acl.single_access("S-1-5-18"),None);
+        let ShareAcl::Rules(rules)=acl else{panic!("Expected rules")};
+        assert_eq!(rules.len(),2);assert_eq!((rules[0].kind,rules[0].mask,rules[0].sid.as_deref()),(1,Some(0x00130000),Some("S-1-1-0")));
+        assert_eq!((rules[1].kind,rules[1].mask,rules[1].sid.as_deref()),(0,Some(0x001f01ff),Some("S-1-5-18")));
+        let mut candidate=share();candidate.acl=ShareAcl::Rules(rules);
+        assert!(!candidate.removable(&target(),"S-1-5-18"));
+        assert!(candidate.copy_text().contains("S-1-1-0"));
+    }
+    #[test]fn descriptors_have_exactly_one_reviewed_ace_without_broad_grant(){
         let sid="S-1-5-21-1-2-3-1001";
-        assert!(share_sddl("S-1-5-21)(A;;FA;;;WD").is_none());
-        let sd=descriptor(sid).unwrap();
-        assert_eq!(managed_sid(sd.0).as_deref(),Some(sid));
-        assert!(managed_sid(std::ptr::null_mut()).is_none());
-        assert_eq!(READ_EXECUTE&0x000d_0116,0); // no delete, WRITE_DAC, WRITE_OWNER or write-specific file rights
+        assert!(share_sddl("S-1-5-21)(A;;FA;;;WD",Access::Read).is_none());
+        for access in [Access::Read,Access::Change]{
+            let sd=descriptor(sid,access).unwrap();let acl=ShareAcl::read(sd.0);
+            assert_eq!(acl.single_access(sid),Some(access));
+            assert_eq!(acl.single_access("S-1-1-0"),None);
+            let mut candidate=share();candidate.acl=acl;
+            assert_eq!(candidate.managed_access(&target(),sid),(access==Access::Read).then_some(access));
+            candidate.comment=access.marker().into();
+            assert!(candidate.removable(&target(),sid));
+            candidate.connections=1;assert!(!candidate.removable(&target(),sid));
+        }
+        assert!(matches!(ShareAcl::read(std::ptr::null_mut()),ShareAcl::Unavailable));
+        assert_eq!(READ_EXECUTE&0x000d_0116,0);
+        assert_eq!(CHANGE&0x000c_0040,0); // no management rights or delete children
+        assert_eq!(CHANGE&0x0001_0116,0x0001_0116);
     }
 }

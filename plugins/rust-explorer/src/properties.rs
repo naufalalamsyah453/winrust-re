@@ -46,7 +46,6 @@ const ACL_OWNER:Id=138;
 const ACL_OWNER_CONFIRM:Id=139;
 const ACL_LOOKUP_MESSAGE:u32=0x8000+57;
 const SHARE_CREATE:Id=140;
-const SHARE_REMOVE:Id=150;
 const SHARE_NAME:Id=160;
 const SHARE_CONFIRM:Id=161;
 const SHARE_CANCEL:Id=162;
@@ -80,6 +79,14 @@ const ACL_PROPAGATION_BACK:Id=208;
 const ACL_ADVANCED:Id=209;
 const ACL_EXTRA_RIGHT:Id=210;
 const ACL_SCOPE_DEPTH:Id=214;
+const SHARE_READ:Id=215;
+const SHARE_CHANGE:Id=216;
+const SHARE_DETAILS_PREV:Id=217;
+const SHARE_DETAILS_NEXT:Id=218;
+const SHARE_DETAILS_CLOSE:Id=219;
+const SHARE_DETAILS:Id=220;
+const SHARE_DETAILS_REMOVE:Id=229;
+const SHARE_DETAILS_COPY:Id=230;
 const ACL_PROPAGATION_APPLY_MESSAGE:u32=0x8000+60;
 const ACL_PROPAGATION_MESSAGE:u32=0x8000+59;
 const ACL_EFFECTIVE_MESSAGE:u32=0x8000+58;
@@ -227,7 +234,7 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 }
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
-enum ShareEdit{Create(TextField),Remove(shares::Share)}
+enum ShareEdit{Create(TextField,shares::Access),CreateConfirm(String,shares::Access),Details(shares::Share,usize),Remove(shares::Share)}
 enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),AllowScope(acl::Edit),AllowConfirm(acl::Edit),DenyReview(acl::DenyEdit),DenyScope(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveChoice,EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize},PropagationLoading,PropagationError(String),Propagation{report:acl::PropagationReport,page:usize},PropagationConfirm{report:acl::PropagationReport,page:usize},PropagationApplying{total:usize,deny:bool},PropagationResult(Result<acl::PropagationOutcome,String>)}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 type EffectiveLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::AccessReport,String>>>>;
@@ -322,34 +329,43 @@ impl Props{
         self.sharing=ShareState::Loading;let p=self.path.clone();let hwnd=self.hwnd;let generation=self.share_generation;
         std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,SHARE_MESSAGE,(generation,ShareMessage::Inspected(shares::inspect(&p)))));
     }
-    fn share_row(&self,row:usize)->Option<usize>{
+    fn share_detail_row(&self,row:usize)->Option<usize>{
         if self.tab!=3||self.share_working||self.dirty(){return None}
         let ShareState::Ready(info)=&self.sharing else{return None};
-        info.removable_row(row)
+        let index=row.checked_sub(2)?;
+        info.shares.get(index).map(|_|index)
     }
     fn new_share(&mut self,cx:&mut Cx){
         if self.tab!=3||self.dirty()||self.share_working||!matches!(&self.sharing,ShareState::Ready(_)){return}
         let mut name=TextField::new();name.set_text(&shares::suggestion(&label(&self.path)));
-        self.share_edit=Some(ShareEdit::Create(name));cx.invalidate();
+        self.share_edit=Some(ShareEdit::Create(name,shares::Access::Read));cx.invalidate();
     }
-    fn remove_share(&mut self,row:usize,cx:&mut Cx){
-        let Some(i)=self.share_row(row)else{return};
+    fn share_details(&mut self,row:usize,cx:&mut Cx){
+        let Some(i)=self.share_detail_row(row)else{return};
         let ShareState::Ready(info)=&self.sharing else{return};
-        self.share_edit=Some(ShareEdit::Remove(info.shares[i].clone()));cx.invalidate();
+        self.share_edit=Some(ShareEdit::Details(info.shares[i].clone(),0));cx.invalidate();
+    }
+    fn review_share_remove(&mut self,cx:&mut Cx){
+        let Some(ShareEdit::Details(share,_))=&self.share_edit else{return};
+        let ShareState::Ready(info)=&self.sharing else{return};
+        if self.dirty()||self.share_working||!share.removable(&info.target,&info.sid){return}
+        self.share_edit=Some(ShareEdit::Remove(share.clone()));cx.invalidate();
     }
     fn confirm_share(&mut self,cx:&mut Cx){
         if self.share_working||self.dirty(){return}
-        if let Some(ShareEdit::Create(field))=&self.share_edit{
+        if let Some(ShareEdit::Create(field,access))=&self.share_edit{
             if !shares::valid_name(&field.text){cx.toast("Use 1–64 letters, digits, underscore or hyphen.",None);return}
+            self.share_edit=Some(ShareEdit::CreateConfirm(field.text.clone(),*access));cx.invalidate();return
         }
+        if !matches!(&self.share_edit,Some(ShareEdit::CreateConfirm(..)|ShareEdit::Remove(_))){return}
         let ShareState::Ready(info)=&self.sharing else{return};
         let info=info.clone();let Some(edit)=self.share_edit.take()else{return};
         // Move only plain data to the worker; no UI or handle borrowed across threads.
-        let action=match edit{ShareEdit::Create(field)=>Ok(field.text),ShareEdit::Remove(share)=>Err(share)};
+        let action=match edit{ShareEdit::CreateConfirm(name,access)=>Ok((name,access)),ShareEdit::Remove(share)=>Err(share),_=>return};
         self.share_working=true;self.share_generation=self.share_generation.wrapping_add(1);
         let generation=self.share_generation;let hwnd=self.hwnd;let path=self.path.clone();
         std::thread::spawn(move||{
-            let result=match action{Ok(name)=>shares::create(&path,&info,&name),Err(share)=>shares::remove(&path,&info,&share)};
+            let result=match action{Ok((name,access))=>shares::create(&path,&info,&name,access),Err(share)=>shares::remove(&path,&info,&share)};
             let latest=shares::inspect(&path);
             crate::fm::live::post_boxed(hwnd,SHARE_MESSAGE,(generation,ShareMessage::Done(result,latest)));
         });cx.invalidate();
@@ -851,19 +867,60 @@ impl App for Props{
         }
         if let Some(edit)=&mut self.share_edit{
             let ShareState::Ready(info)=&self.sharing else{return};
-            let create=matches!(&*edit,ShareEdit::Create(_));
-            c.text_fit(if create{"Create SMB share"}else{"Remove SMB share"},Rect::new(16.0,12.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            let heading=match edit{ShareEdit::Create(..)=>"Create SMB share",ShareEdit::CreateConfirm(..)=>"Review network access",ShareEdit::Details(..)=>"Share permissions",ShareEdit::Remove(_)=>"Remove SMB share"};
+            let details=matches!(edit,ShareEdit::Details(..));
+            c.text_fit(heading,Rect::new(16.0,12.0,if details{w-142.0}else{w-32.0},36.0),Font::new(20.0,600),look::T1,Align::Start);
+            if details{button(c,f,SHARE_DETAILS_COPY,Rect::new(w-112.0,16.0,96.0,28.0),"Copy details",Kind::Quiet);}
             c.text_fit("Folder",Rect::new(16.0,56.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
             c.text_fit(&info.target.path,Rect::new(16.0,80.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
             match edit{
-                ShareEdit::Create(field)=>{
+                ShareEdit::Create(field,access)=>{
                     c.text_fit("Share name",Rect::new(16.0,116.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
                     field::field(c,f,SHARE_NAME,Rect::new(16.0,143.0,w-32.0,34.0),field,"Share name");
                     c.text_fit(&shares::unc(&field.text),Rect::new(16.0,183.0,w-32.0,25.0),look::BODY,look::T1,Align::Start);
-                    c.text_fit("Read and execute · current Windows account only",Rect::new(16.0,215.0,w-32.0,25.0),look::BODY,look::T1,Align::Start);
-                    c.text_fit(&info.sid,Rect::new(16.0,243.0,w-32.0,25.0),look::BODY,look::T2,Align::Start);
-                    c.text_fit("NTFS permissions still apply.",Rect::new(16.0,278.0,w-32.0,25.0),look::BODY,look::T2,Align::Start);
-                    c.text_fit("No firewall or Windows service changes.",Rect::new(16.0,306.0,w-32.0,25.0),look::BODY,look::T2,Align::Start);
+                    let bw=(w-40.0)/2.0;
+                    button(c,f,SHARE_READ,Rect::new(16.0,216.0,bw,34.0),if *access==shares::Access::Read{"● Read"}else{"○ Read"},if *access==shares::Access::Read{Kind::Accent}else{Kind::Quiet});
+                    button(c,f,SHARE_CHANGE,Rect::new(24.0+bw,216.0,bw,34.0),if *access==shares::Access::Change{"● Change"}else{"○ Change"},if *access==shares::Access::Change{Kind::Accent}else{Kind::Quiet});
+                    c.text_fit(access.description(),Rect::new(16.0,255.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+                    c.text_fit("Current Windows account only. NTFS permissions still apply.",Rect::new(16.0,284.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+                    c.text_fit("No firewall or Windows service changes.",Rect::new(16.0,309.0,w-32.0,23.0),look::BODY,look::T2,Align::Start);
+                    button(c,f,SHARE_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Review share",Kind::Accent);
+                }
+                ShareEdit::CreateConfirm(name,access)=>{
+                    c.text_fit(&shares::unc(name),Rect::new(16.0,116.0,w-32.0,30.0),Font::new(17.0,600),look::T1,Align::Start);
+                    c.text_fit(&format!("{} · {}",access.label(),access.description()),Rect::new(16.0,151.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+                    c.text_fit("Only the reviewed current Windows account:",Rect::new(16.0,181.0,w-32.0,23.0),look::BODY,look::T2,Align::Start);
+                    for (i,line) in info.sid.as_bytes().chunks(48).take(4).enumerate(){
+                        c.text_fit(std::str::from_utf8(line).unwrap_or("Unavailable"),Rect::new(16.0,205.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T1,Align::Start);
+                    }
+                    c.text_fit(if *access==shares::Access::Change{"Change may allow file deletion over the network."}else{"Read does not grant write or delete access."},Rect::new(16.0,282.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+                    c.text_fit("NTFS permissions still apply; no NTFS ACL changes.",Rect::new(16.0,310.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+                    button(c,f,SHARE_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Create share",Kind::Accent);
+                }
+                ShareEdit::Details(share,page)=>{
+                    c.text_fit(&shares::unc(&share.name),Rect::new(16.0,114.0,w-32.0,25.0),Font::new(15.0,600),look::T1,Align::Start);
+                    c.text_fit(&format!("{} connections · {}",share.connections,share.acl_note()),Rect::new(16.0,140.0,w-32.0,25.0),Font::new(12.0,400),look::T2,Align::Start);
+                    *page=(*page).min(share.pages()-1);
+                    for (i,rule) in share.rules().iter().skip(*page*2).take(2).enumerate(){
+                        let y=169.0+i as f32*82.0;
+                        c.fill(Rect::new(12.0,y,w-24.0,77.0),6.0,look::CARD);
+                        c.text_fit(&rule.caption(),Rect::new(20.0,y+4.0,w-40.0,21.0),Font::new(12.0,600),look::T1,Align::Start);
+                        c.text_fit(&rule.mask_label(),Rect::new(20.0,y+26.0,w-40.0,17.0),Font::new(11.0,400),look::T2,Align::Start);
+                        if let Some(sid)=&rule.sid{
+                            for (n,line) in sid.as_bytes().chunks(48).take(2).enumerate(){
+                                c.text_fit(std::str::from_utf8(line).unwrap_or("Unavailable"),Rect::new(20.0,y+43.0+n as f32*15.0,w-40.0,15.0),Font::new(11.0,400),look::T1,Align::Start);
+                            }
+                        }else{c.text_fit("Advanced principal · inspect only",Rect::new(20.0,y+43.0,w-40.0,20.0),Font::new(11.0,400),look::T2,Align::Start);}
+                    }
+                    c.text_fit("Share layer only; NTFS also applies. Copy for full SIDs.",Rect::new(16.0,336.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+                    if share.pages()>1{
+                        if *page>0{button(c,f,SHARE_DETAILS_PREV,Rect::new(16.0,h-46.0,38.0,30.0),"‹",Kind::Quiet);}
+                        c.text_fit(&format!("{} / {}",*page+1,share.pages()),Rect::new(56.0,h-46.0,64.0,30.0),look::BODY,look::T2,Align::Center);
+                        if *page+1<share.pages(){button(c,f,SHARE_DETAILS_NEXT,Rect::new(122.0,h-46.0,38.0,30.0),"›",Kind::Quiet);}
+                    }
+                    if share.removable(&info.target,&info.sid){button(c,f,SHARE_DETAILS_REMOVE,Rect::new(w-225.0,h-46.0,112.0,30.0),"Remove share…",Kind::Quiet);}
+                    button(c,f,SHARE_DETAILS_CLOSE,Rect::new(w-104.0,h-46.0,88.0,30.0),"Close",Kind::Accent);
+                    return
                 }
                 ShareEdit::Remove(share)=>{
                     c.text_fit(&shares::unc(&share.name),Rect::new(16.0,130.0,w-32.0,34.0),Font::new(17.0,600),look::T1,Align::Start);
@@ -871,10 +928,10 @@ impl App for Props{
                     c.text_fit("The folder and its files will not be deleted.",Rect::new(16.0,211.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
                     c.text_fit("Active connections are rechecked before removal.",Rect::new(16.0,244.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
                     c.text_fit("A connection could still arrive during removal.",Rect::new(16.0,277.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
+                    button(c,f,SHARE_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Remove share",Kind::Accent);
                 }
             }
-            button(c,f,SHARE_CANCEL,Rect::new(w-224.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
-            button(c,f,SHARE_CONFIRM,Rect::new(w-120.0,h-46.0,104.0,30.0),if create{"Create share"}else{"Remove share"},Kind::Accent);
+            button(c,f,SHARE_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             return
         }
         // Read the selected item type before borrowing the account input mutably.
@@ -1406,9 +1463,9 @@ impl App for Props{
             let change_owner=row_index==0&&self.can_change_owner();
             let disable_inherit=row_index==2&&self.can_disable_inheritance();
             let enable_inherit=row_index==2&&self.can_enable_inheritance();
-            let remove_share=self.share_row(self.page*PAGE+i).is_some();
+            let share_details=self.share_detail_row(self.page*PAGE+i).is_some();
             let copy_version=self.version_row(row_index).is_some();
-            let reserve=if change_app||edit_time.is_some()||edit_acl||change_owner||disable_inherit||enable_inherit||remove_share||copy_version{70.0}else{0.0};
+            let reserve=if change_app||edit_time.is_some()||edit_acl||change_owner||disable_inherit||enable_inherit||share_details||copy_version{70.0}else{0.0};
             c.text_fit(v,Rect::new(20.0+kw,y,w-40.0-kw-reserve,24.0),look::BODY,look::T1,Align::Start);
             if change_app{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if let Some(kind)=edit_time{button(c,f,kind.id(),Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
@@ -1416,7 +1473,7 @@ impl App for Props{
             if change_owner{button(c,f,ACL_OWNER,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if disable_inherit{button(c,f,ACL_DISABLE_INHERIT,Rect::new(w-85.0,y+1.0,64.0,22.0),"Disable…",Kind::Quiet);}
             if enable_inherit{button(c,f,ACL_ENABLE_INHERIT,Rect::new(w-85.0,y+1.0,64.0,22.0),"Enable…",Kind::Quiet);}
-            if remove_share{button(c,f,SHARE_REMOVE+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Remove…",Kind::Quiet);}
+            if share_details{button(c,f,SHARE_DETAILS+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Details…",Kind::Quiet);}
             if copy_version{button(c,f,VERSION_COPY+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Copy…",Kind::Quiet);}
         }
         if self.tab==0&&self.editable(){
@@ -1452,7 +1509,16 @@ impl App for Props{
         }
         if self.share_edit.is_some(){
             if b!=Button::Left{return}
-            match id{SHARE_CONFIRM=>self.confirm_share(cx),SHARE_CANCEL=>{self.share_edit=None;cx.invalidate();},_=>{}}
+            match id{
+                SHARE_CONFIRM=>self.confirm_share(cx),
+                SHARE_CANCEL|SHARE_DETAILS_CLOSE=>{self.share_edit=None;cx.invalidate();}
+                SHARE_READ|SHARE_CHANGE=>{if let Some(ShareEdit::Create(_,access))=&mut self.share_edit{*access=if id==SHARE_READ{shares::Access::Read}else{shares::Access::Change};cx.invalidate();}}
+                SHARE_DETAILS_PREV=>{if let Some(ShareEdit::Details(_,page))=&mut self.share_edit{*page=page.saturating_sub(1);cx.invalidate();}}
+                SHARE_DETAILS_NEXT=>{if let Some(ShareEdit::Details(share,page))=&mut self.share_edit{*page=(*page+1).min(share.pages()-1);cx.invalidate();}}
+                SHARE_DETAILS_REMOVE=>self.review_share_remove(cx),
+                SHARE_DETAILS_COPY=>{if let Some(ShareEdit::Details(share,_))=&self.share_edit{cx.set_clipboard_text(share.copy_text());}},
+                _=>{}
+            }
             return
         }
         if self.acl_edit.is_some(){
@@ -1560,7 +1626,7 @@ impl App for Props{
             ACL_OWNER if b==Button::Left=>self.choose_owner(cx),
             ACL_DISABLE_INHERIT if b==Button::Left=>self.review_inheritance(cx),
             ACL_ENABLE_INHERIT if b==Button::Left=>self.review_enable_inheritance(cx),
-            i if b==Button::Left&&(SHARE_REMOVE..SHARE_REMOVE+PAGE as Id).contains(&i)=>self.remove_share(self.page*PAGE+(i-SHARE_REMOVE)as usize,cx),
+            i if b==Button::Left&&(SHARE_DETAILS..SHARE_DETAILS+PAGE as Id).contains(&i)=>self.share_details(self.page*PAGE+(i-SHARE_DETAILS)as usize,cx),
             i if b==Button::Left&&(ACL_EDIT..ACL_EDIT+PAGE as Id).contains(&i)=>self.open_acl(self.page*PAGE+(i-ACL_EDIT)as usize,cx),
             EDIT_MODIFIED=>self.edit_timestamp(TimeField::Modified,cx),
             EDIT_CREATED=>self.edit_timestamp(TimeField::Created,cx),
@@ -1585,7 +1651,7 @@ impl App for Props{
             _=>{}
         }cx.invalidate();
     }
-    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if self.share_working||self.version_working{return}if let Some(edit)=&mut self.version_edit{if id==VERSION_NAME{edit.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field)=edit{if id==SHARE_NAME{field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}return}if let Some(edit)=&mut self.acl_edit{if let AclState::Sid(field)=edit{if id==ACL_SID{field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}return}if let Some(edit)=&mut self.time_edit{if id==TIME_FIELD{edit.field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}else if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
+    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){if self.share_working||self.version_working{return}if let Some(edit)=&mut self.version_edit{if id==VERSION_NAME{edit.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field,_)=edit{if id==SHARE_NAME{field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}return}if let Some(edit)=&mut self.acl_edit{if let AclState::Sid(field)=edit{if id==ACL_SID{field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}return}if let Some(edit)=&mut self.time_edit{if id==TIME_FIELD{edit.field.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}else if id==NAME{self.name.mouse_down(x,cx.mods.shift,winrust_ui::anim::now_ms());}}
     fn key(&mut self,vk:u32,mods:Mods,cx:&mut Cx)->bool{
         if self.share_working||self.version_working{return true}
         if matches!(&self.acl_edit,Some(AclState::PropagationApplying{..})){if vk==0x1b{self.cancel_propagation();cx.invalidate();}return true}
@@ -1596,7 +1662,7 @@ impl App for Props{
         }
         if self.share_edit.is_some(){
             if vk==0x1b{self.share_edit=None;cx.invalidate();return true}
-            if cx.focus==Some(SHARE_NAME){if let Some(ShareEdit::Create(field))=&mut self.share_edit{
+            if cx.focus==Some(SHARE_NAME){if let Some(ShareEdit::Create(field,_))=&mut self.share_edit{
                 let ev=field::key(field,cx,vk,mods,winrust_ui::anim::now_ms());cx.invalidate();return ev.used()
             }}
             return false
@@ -1623,7 +1689,7 @@ impl App for Props{
             cx.invalidate();return ev.used();
         }false
     }
-    fn text(&mut self,s:&str,cx:&mut Cx){if self.share_working||self.version_working{return}if let Some(edit)=&mut self.version_edit{if cx.focus==Some(VERSION_NAME){field::text(&mut edit.name,s,winrust_ui::anim::now_ms());cx.invalidate();}return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field)=edit{if cx.focus==Some(SHARE_NAME){field::text(field,s,winrust_ui::anim::now_ms());cx.invalidate();}}return}if let Some(edit)=&mut self.acl_edit{if let AclState::Sid(sid)=edit{if cx.focus==Some(ACL_SID){field::text(sid,s,winrust_ui::anim::now_ms());cx.invalidate();}}return}if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
+    fn text(&mut self,s:&str,cx:&mut Cx){if self.share_working||self.version_working{return}if let Some(edit)=&mut self.version_edit{if cx.focus==Some(VERSION_NAME){field::text(&mut edit.name,s,winrust_ui::anim::now_ms());cx.invalidate();}return}if let Some(edit)=&mut self.share_edit{if let ShareEdit::Create(field,_)=edit{if cx.focus==Some(SHARE_NAME){field::text(field,s,winrust_ui::anim::now_ms());cx.invalidate();}}return}if let Some(edit)=&mut self.acl_edit{if let AclState::Sid(sid)=edit{if cx.focus==Some(ACL_SID){field::text(sid,s,winrust_ui::anim::now_ms());cx.invalidate();}}return}if let Some(edit)=&mut self.time_edit{if cx.focus==Some(TIME_FIELD){field::text(&mut edit.field,s,winrust_ui::anim::now_ms());cx.invalidate();}}else if self.tab==0&&cx.focus==Some(NAME){field::text(&mut self.name,s,winrust_ui::anim::now_ms());self.extension_confirm=None;cx.invalidate();}}
     fn message(&mut self,msg:u32,wp:usize,_:isize,cx:&mut Cx){
         if msg==SCAN{
             // Wake only: read the active worker's latest totals. A delayed
