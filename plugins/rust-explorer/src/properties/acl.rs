@@ -295,7 +295,7 @@ impl Snapshot {
         rows
     }
     pub(super) fn can_change_owner(&self) -> bool {
-        self.identity.attributes&0x10==0 && self.acl.is_some() &&
+        self.acl.is_some() &&
             self.owner_sid.as_deref().and_then(sid_bytes).is_some() && self.group_sid.is_some()
     }
     pub(super) fn can_add(&self) -> bool {
@@ -387,11 +387,11 @@ fn fixed_ntfs_file(file: &File, id: Identity) -> bool {
 
 // Request only WRITE_OWNER, not WRITE_DAC; Windows checks the current token
 // and the requested new SID. Never enable SeTakeOwnership/SeRestorePrivilege.
-fn open_owner(path:&Path)->Result<File,String>{
+fn open_owner(path:&Path,folder:bool)->Result<File,String>{
     OpenOptions::new().access_mode(READ_CONTROL|FILE_READ_ATTRIBUTES|WRITE_OWNER)
         .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path).map_err(|e|format!("Cannot open file with change-owner permission: {e}"))
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if folder{FILE_FLAG_BACKUP_SEMANTICS}else{0})
+        .open(path).map_err(|e|format!("Cannot open item with change-owner permission: {e}"))
 }
 fn owner_set(file:&File,sid:&str)->Result<(),String>{
     let bytes=sid_bytes(sid).ok_or("Unsupported owner SID.")?;
@@ -411,17 +411,24 @@ fn verified_owner_change(before:&Snapshot,after:&Snapshot,wanted:&str)->bool{
         && before.group_sid==after.group_sid && (before.control^after.control)&!0x1==0
         && same_acl(&before.acl,&after.acl)
 }
-pub(super) struct OwnerEdit{file:File,expected:Snapshot,pub(super) account:Account}
+pub(super) struct OwnerEdit{file:File,expected:Snapshot,pub(super) account:Account,_parent_locks:Vec<File>}
 impl OwnerEdit{
     pub(super) fn begin(path:&Path,expected:&Snapshot,account:Account)->Result<Self,String>{
         if !expected.can_change_owner()||sid_bytes(&account.sid).is_none(){return Err("Owner editing is not supported for this item or identity.".into())}
-        if expected.owner_sid.as_deref()==Some(account.sid.as_str()){return Err("This account already owns the file.".into())}
-        let file=open_owner(path)?;
+        if expected.owner_sid.as_deref()==Some(account.sid.as_str()){return Err("This account already owns the selected item.".into())}
+        // Shared verified-path guard rejects volume roots and reparse points
+        // in every path component. Keep the ancestor and attribute handles
+        // without delete sharing until the same-handle owner review finishes.
+        let (target,live,mut parent_locks)=super::versions::target(path)?;
+        if identity(&live)?!=expected.identity{return Err("Selected item changed. Refresh Properties.".into())}
+        let folder=expected.identity.attributes&0x10!=0;
+        let file=open_owner(&target.path,folder)?;
         let now=snapshot(&file)?;
-        if !expected.same(&now){return Err("File identity or permissions changed. Refresh Properties.".into())}
-        if !fixed_ntfs_file(&file,now.identity){return Err("Only ordinary files on local fixed NTFS volumes support owner changes.".into())}
-        Ok(Self{file,expected:now,account})
+        if identity(&live)?!=now.identity||!expected.same(&now){return Err("Item identity or permissions changed. Refresh Properties.".into())}
+        parent_locks.push(live);
+        Ok(Self{file,expected:now,account,_parent_locks:parent_locks})
     }
+    pub(super) fn folder(&self)->bool{self.expected.identity.attributes&0x10!=0}
     pub(super) fn old_sid(&self)->&str{self.expected.owner_sid.as_deref().unwrap_or("")}
     pub(super) fn save(&self)->Result<(),String>{
         let now=snapshot(&self.file)?;
@@ -656,7 +663,7 @@ mod tests {
         // eligible owner only on our scratch file, without enabling privileges.
         let mut before=initial.clone();
         if old==current.sid{
-            let Ok(handle)=open_owner(&path)else{
+            let Ok(handle)=open_owner(&path,false)else{
                 std::fs::remove_dir_all(root).unwrap();
                 eprintln!("Runner does not grant WRITE_OWNER; mutation not exercised");return
             };
@@ -678,6 +685,73 @@ mod tests {
         assert!(OwnerEdit::begin(&path,&before,current.clone()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(),b"owner fixture");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test] fn folder_owner_review_and_nonrecursive_change_when_allowed() {
+        let root=std::env::temp_dir().join(format!("wr-props-folder-owner-{}",std::process::id()));
+        let folder=root.join("folder");let nested=folder.join("nested");let child=nested.join("file.txt");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&child,b"child content must not change").unwrap();
+        let current=process_account().unwrap();
+        let initial=inspect(&folder).unwrap();
+        let child_before=inspect(&child).unwrap();let nested_before=inspect(&nested).unwrap();
+        let Ok((_,root_handle,locks))=super::super::versions::target(&folder)else{
+            std::fs::remove_dir_all(root).unwrap();
+            eprintln!("Folder owner fixture requires ordinary local fixed NTFS");return
+        };
+        drop(root_handle);drop(locks);
+        assert!(initial.can_change_owner());
+        let old=initial.owner_sid.clone().unwrap();
+        let same=Account{name:"Existing owner".into(),kind:"Test",sid:old.clone()};
+        assert!(OwnerEdit::begin(&folder,&initial,same).is_err());
+        let mut before=initial.clone();
+        if old==current.sid {
+            let Ok(handle)=open_owner(&folder,true)else{
+                std::fs::remove_dir_all(root).unwrap();eprintln!("Runner denies WRITE_OWNER for folder fixture");return
+            };
+            let result=owner_set(&handle,"S-1-5-32-544");drop(handle);
+            if result.is_err(){
+                assert!(initial.same(&inspect(&folder).unwrap()));
+                assert!(child_before.same(&inspect(&child).unwrap()));
+                assert!(nested_before.same(&inspect(&nested).unwrap()));
+                std::fs::remove_dir_all(root).unwrap();
+                eprintln!("Runner cannot assign alternate folder owner; mutation not exercised");return
+            }
+            before=inspect(&folder).unwrap();
+            assert!(verified_owner_change(&initial,&before,"S-1-5-32-544"));
+        }
+        assert!(child_before.same(&inspect(&child).unwrap()));
+        assert!(nested_before.same(&inspect(&nested).unwrap()));
+        // A cancelled review opens and closes handles only.
+        let cancelled=OwnerEdit::begin(&folder,&before,current.clone()).unwrap();
+        assert!(cancelled.folder());drop(cancelled);
+        assert!(before.same(&inspect(&folder).unwrap()));
+        let edit=OwnerEdit::begin(&folder,&before,current.clone()).unwrap();
+        edit.save().unwrap();drop(edit);
+        let after=inspect(&folder).unwrap();
+        assert!(verified_owner_change(&before,&after,&current.sid));
+        assert!(child_before.same(&inspect(&child).unwrap()));
+        assert!(nested_before.same(&inspect(&nested).unwrap()));
+        assert_eq!(std::fs::read(&child).unwrap(),b"child content must not change");
+        assert!(OwnerEdit::begin(&folder,&before,current).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test] fn owner_review_refuses_reparse_ancestor() {
+        let root=std::env::temp_dir().join(format!("wr-props-owner-link-{}",std::process::id()));
+        let actual=root.join("real");let link=root.join("link");let nested=actual.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        if std::os::windows::fs::symlink_dir(&actual,&link).is_err(){
+            std::fs::remove_dir_all(root).unwrap();eprintln!("Runner cannot create directory link; reparse fixture skipped");return
+        }
+        let path=link.join("nested");
+        let snapshot=inspect(&path).unwrap();
+        let mut account=process_account().unwrap();
+        if snapshot.owner_sid.as_deref()==Some(account.sid.as_str()){account.sid="S-1-5-32-544".into();}
+        let problem=OwnerEdit::begin(&path,&snapshot,account).err().expect("must refuse redirected parent");
+        assert!(problem.contains("Reparse")||problem.contains("parent"),"{problem}");
+        assert!(snapshot.same(&inspect(&nested).unwrap()));
+        std::fs::remove_dir(&link).unwrap();std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test] fn real_ntfs_edit_verifies_one_mask_and_refuses_stale_review() {

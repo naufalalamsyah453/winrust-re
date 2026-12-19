@@ -438,7 +438,7 @@ impl Props{
         self.acl_owner_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
     }
     fn can_change_owner(&self)->bool{
-        self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_change_owner())
+        self.tab==2&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_change_owner())
     }
     fn choose_owner(&mut self,cx:&mut Cx){
         if !self.can_change_owner(){return}
@@ -516,7 +516,7 @@ impl Props{
         let result=edit.save();
         drop(edit);
         self.refresh();self.start_scan();
-        match result{Ok(())=>cx.toast("File owner changed and verified.",None),Err(e)=>cx.toast(e,None)}
+        match result{Ok(())=>cx.toast("Owner changed and verified.",None),Err(e)=>cx.toast(e,None)}
         cx.invalidate();
     }
     fn save_acl(&mut self,cx:&mut Cx){
@@ -632,7 +632,7 @@ impl App for Props{
             return
         }
         if let Some(AclState::Sid(sid))=&mut self.acl_edit{
-            c.text_fit(if self.acl_owner_mode{"Choose a new file owner"}else{"Choose who gets access"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(if self.acl_owner_mode{if self.folder(){"Choose a new folder owner"}else{"Choose a new file owner"}}else{"Choose who gets access"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
             c.text_fit(if self.acl_owner_mode{"Windows account or group"}else{"Windows account, group, or exact SID"},Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
             field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,if self.acl_owner_mode{r"PC\username or DOMAIN\group"}else{r"PC\username, DOMAIN\group, or S-1-…"});
@@ -674,7 +674,7 @@ impl App for Props{
             return
         }
         if let Some(AclState::Owner(edit))=&self.acl_edit{
-            c.text_fit("Review file owner change",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(if edit.folder(){"Review folder owner change"}else{"Review file owner change"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
             c.text_fit("Current owner SID",Rect::new(16.0,87.0,w-32.0,22.0),look::BODY,look::T2,Align::Start);
             for (i,line) in edit.old_sid().as_bytes().chunks(48).enumerate(){
@@ -684,9 +684,9 @@ impl App for Props{
             for (i,line) in edit.account.sid.as_bytes().chunks(48).enumerate(){
                 c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,186.0+i as f32*20.0,w-32.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
             }
-            c.text_fit("Only the owner of this file is requested to change.",Rect::new(16.0,245.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(if edit.folder(){"This folder only. Files and subfolders are not changed."}else{"Only the owner of this file is requested to change."},Rect::new(16.0,245.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
             c.text_fit("Existing access rules and primary group are verified.",Rect::new(16.0,272.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
-            c.text_fit("The new owner may be able to manage file permissions.",Rect::new(16.0,299.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("The new owner may be able to manage access rules.",Rect::new(16.0,299.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             c.text_fit("Windows may refuse the change. No automatic elevation.",Rect::new(16.0,326.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_OWNER_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Change owner",Kind::Accent);
@@ -784,7 +784,7 @@ impl App for Props{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
             c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · Versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · View only"}else{"Manage owner and supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){if self.can_change_owner(){"Change folder owner · Access rules view only"}else{"Folder permissions · View only"}}else{"Manage owner and supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
