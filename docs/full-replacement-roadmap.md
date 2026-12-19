@@ -516,13 +516,33 @@ release version or replace the signed latest release before the gates pass.
   Tests cover inappropriate scope, protected principals, unrelated ACE
   preservation, Deny strengthening refusal, direct file Allow and scoped
   folder Allow/Deny saved masks, existing child preservation and future
-  subfolder-only inheritance on NTFS. CI for this increment pending;
-  real desktop/account acceptance remains required. References:
+  subfolder-only inheritance on NTFS. Windows CI passed (50472343281),
+  including build and workspace tests; publish skipped. Real desktop/account
+  acceptance remains required. References:
   [File access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
   and [ACE inheritance rules](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules).
-  Next: validate the selected rights and both bounded Apply flows, evaluate
-  remaining account/rights variants and no-propagate/advanced flags;
-  then Sharing coverage.
+  Immediate-child inheritance increment: retain the seven ordinary scopes
+  and add six NO_PROPAGATE variants for the selected folder plus immediate
+  files/subfolders or immediate files/subfolders only, on a separate compact
+  scope page. Changing pages never changes the selected rule; a scope choice
+  still requires review and explicit confirmation. Existing-child ACLs are
+  not rewritten during the folder-only save. New immediate children inherit
+  effective entries with propagation flags cleared, so their children do
+  not inherit this rule. Use the same concrete principal, canonical ACL,
+  verified-user Deny and folder-only Delete children constraints.
+  Existing-child preview and bounded Apply stop at immediate children for
+  these scopes; grandchildren are outside the selected rule and are not
+  enumerated. Strict inherited suffix/mask/order verification and separate
+  authorization checks remain required. Tests cover all six flag combinations
+  in pure derivation/edit tests and disposable NTFS Allow/Deny fixtures,
+  exact initial descriptor retention, immediate candidate counts, bounded
+  Allow Apply, synthetic-user recursive Deny refusal, and first-level-only
+  inheritance with unchanged grandchild descriptors. Windows CI pending;
+  separate real local/domain user and desktop acceptance still required.
+  See [ACE inheritance rules](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules).
+  Next: validate the selected rights, immediate-child scopes and both bounded
+  Apply flows, evaluate remaining account/rights variants and unsupported
+  ACE types; then Sharing coverage.
   Effective Access increment: on an ordinary local fixed NTFS file/folder,
   open the selected item's verified path with READ_CONTROL/FILE_READ_ATTRIBUTES
   only; hold ordinary ancestor and item handles, recheck exact identity and

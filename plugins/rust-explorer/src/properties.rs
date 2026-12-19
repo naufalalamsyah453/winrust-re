@@ -79,6 +79,7 @@ const ACL_PROPAGATION_CONFIRM:Id=207;
 const ACL_PROPAGATION_BACK:Id=208;
 const ACL_ADVANCED:Id=209;
 const ACL_EXTRA_RIGHT:Id=210;
+const ACL_SCOPE_DEPTH:Id=214;
 const ACL_PROPAGATION_APPLY_MESSAGE:u32=0x8000+60;
 const ACL_PROPAGATION_MESSAGE:u32=0x8000+59;
 const ACL_EFFECTIVE_MESSAGE:u32=0x8000+58;
@@ -1094,7 +1095,7 @@ impl App for Props{
         if let Some(AclState::DenyScope(edit))=&self.acl_edit{
             c.text_fit("Choose Deny scope",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            for (i,(flags,name)) in acl::FOLDER_SCOPES.iter().enumerate(){
+            for (i,(flags,name)) in acl::folder_scope_options(edit.scope_immediate).iter().enumerate(){
                 let rect=Rect::new(12.0,82.0+i as f32*32.0,w-24.0,29.0);
                 let selected=edit.selected_scope()==*flags;
                 if edit.scope_available(*flags){
@@ -1103,8 +1104,8 @@ impl App for Props{
                     c.text_fit(&format!("Unavailable · {name}"),rect,look::BODY,look::T2,Align::Center);
                 }
             }
-            c.text_fit("Deny may block access, even through a group Allow.",Rect::new(16.0,315.0,w-32.0,23.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("Existing child ACLs stay; new children may inherit Deny.",Rect::new(16.0,341.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_SCOPE_DEPTH,Rect::new(12.0,310.0,w-24.0,28.0),if edit.scope_immediate{"Show all descendant scopes ↔"}else{"Show direct-child-only scopes ↔"},Kind::Quiet);
+            c.text_fit(if edit.scope_immediate{"Direct-child scope stops after one level. Choose an option."}else{"Existing child ACLs stay; Deny may block access."},Rect::new(16.0,341.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_SCOPE_BACK,Rect::new(w-134.0,h-46.0,118.0,30.0),"Back",Kind::Quiet);
             return
@@ -1263,7 +1264,7 @@ impl App for Props{
         if let Some(AclState::AllowScope(edit))=&self.acl_edit{
             c.text_fit("Choose permission scope",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            for (i,(flags,name)) in acl::FOLDER_SCOPES.iter().enumerate(){
+            for (i,(flags,name)) in acl::folder_scope_options(edit.scope_immediate).iter().enumerate(){
                 let rect=Rect::new(12.0,82.0+i as f32*32.0,w-24.0,29.0);
                 let selected=edit.selected_scope()==Some(*flags);
                 if edit.scope_available(*flags){
@@ -1272,8 +1273,8 @@ impl App for Props{
                     c.text_fit(&format!("Unavailable · {name}"),rect,look::BODY,look::T2,Align::Center);
                 }
             }
-            c.text_fit("Only the folder ACL changes now.",Rect::new(16.0,315.0,w-32.0,23.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("Existing child ACLs stay; new children may inherit.",Rect::new(16.0,341.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_SCOPE_DEPTH,Rect::new(12.0,310.0,w-24.0,28.0),if edit.scope_immediate{"Show all descendant scopes ↔"}else{"Show direct-child-only scopes ↔"},Kind::Quiet);
+            c.text_fit(if edit.scope_immediate{"Direct-child scope stops after one level. Choose an option."}else{"Existing child ACLs stay; new children may inherit."},Rect::new(16.0,341.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_SCOPE_BACK,Rect::new(w-134.0,h-46.0,118.0,30.0),"Back",Kind::Quiet);
             return
@@ -1461,9 +1462,9 @@ impl App for Props{
                 ACL_SCOPE_CONFIRM=>{if matches!(&self.acl_edit,Some(AclState::AllowConfirm(_))){self.save_acl(cx)}},
                 ACL_SCOPE_OPEN=>{
                     if matches!(&self.acl_edit,Some(AclState::Review(e)) if e.can_choose_scope()){
-                        if let Some(AclState::Review(edit))=self.acl_edit.take(){self.acl_edit=Some(AclState::AllowScope(edit));cx.invalidate();}
+                        if let Some(AclState::Review(mut edit))=self.acl_edit.take(){edit.scope_immediate=edit.selected_scope().is_some_and(|f|f&4!=0);self.acl_edit=Some(AclState::AllowScope(edit));cx.invalidate();}
                     }else if matches!(&self.acl_edit,Some(AclState::DenyReview(e)) if e.can_choose_scope()){
-                        if let Some(AclState::DenyReview(edit))=self.acl_edit.take(){self.acl_edit=Some(AclState::DenyScope(edit));cx.invalidate();}
+                        if let Some(AclState::DenyReview(mut edit))=self.acl_edit.take(){edit.scope_immediate=edit.selected_scope()&4!=0;self.acl_edit=Some(AclState::DenyScope(edit));cx.invalidate();}
                     }
                 },
                 ACL_SCOPE_BACK=>{
@@ -1473,17 +1474,21 @@ impl App for Props{
                         if let Some(AclState::DenyScope(edit))=self.acl_edit.take(){self.acl_edit=Some(AclState::DenyReview(edit));cx.invalidate();}
                     }
                 },
+                ACL_SCOPE_DEPTH=>{
+                    if let Some(AclState::AllowScope(edit))=&mut self.acl_edit{edit.scope_immediate=!edit.scope_immediate;cx.invalidate();}
+                    if let Some(AclState::DenyScope(edit))=&mut self.acl_edit{edit.scope_immediate=!edit.scope_immediate;cx.invalidate();}
+                },
                 i if (ACL_SCOPE_CHOICE..ACL_SCOPE_CHOICE+acl::FOLDER_SCOPES.len() as Id).contains(&i)=>{
-                    let flags=acl::FOLDER_SCOPES[(i-ACL_SCOPE_CHOICE)as usize].0;
+                    let index=(i-ACL_SCOPE_CHOICE)as usize;
                     if matches!(&self.acl_edit,Some(AclState::AllowScope(_))){
                         if let Some(AclState::AllowScope(mut edit))=self.acl_edit.take(){
-                            if edit.scope_available(flags){edit.choose_scope(flags);self.acl_edit=Some(AclState::Review(edit));}
+                            if let Some(&(flags,_))=acl::folder_scope_options(edit.scope_immediate).get(index).filter(|(flags,_)|edit.scope_available(*flags)){edit.choose_scope(flags);self.acl_edit=Some(AclState::Review(edit));}
                             else{self.acl_edit=Some(AclState::AllowScope(edit));}
                             cx.invalidate();
                         }
                     }else if matches!(&self.acl_edit,Some(AclState::DenyScope(_))){
                         if let Some(AclState::DenyScope(mut edit))=self.acl_edit.take(){
-                            if edit.scope_available(flags){edit.choose_scope(flags);self.acl_edit=Some(AclState::DenyReview(edit));}
+                            if let Some(&(flags,_))=acl::folder_scope_options(edit.scope_immediate).get(index).filter(|(flags,_)|edit.scope_available(*flags)){edit.choose_scope(flags);self.acl_edit=Some(AclState::DenyReview(edit));}
                             else{self.acl_edit=Some(AclState::DenyScope(edit));}
                             cx.invalidate();
                         }
