@@ -32,9 +32,14 @@ impl App for View {
 
     fn wake(&mut self, cx: &mut Cx) {
         self.find_tick(cx);
+        if let Some(flow) = &mut self.picker {
+            flow.picker.poll(cx);
+            if flow.picker.loading() { cx.wake_in(50); }
+        }
     }
 
     fn down(&mut self, id: Id, _b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(flow) = &mut self.picker { flow.picker.down(id, x, cx); return; }
         let (shift, now) = (cx.mods.shift, now_ms());
         if let Some(tf) = self.field_mut(id) {
             tf.mouse_down(x, shift, now);
@@ -50,7 +55,8 @@ impl App for View {
         }
     }
 
-    fn drag(&mut self, id: Id, x: f32, y: f32, _cx: &mut Cx) {
+    fn drag(&mut self, id: Id, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(flow) = &mut self.picker { flow.picker.drag(id, x, cx); return; }
         let now = now_ms();
         if let Some(tf) = self.field_mut(id) {
             tf.mouse_drag(x, now);
@@ -64,6 +70,7 @@ impl App for View {
     }
 
     fn release(&mut self, id: Id, _cx: &mut Cx) {
+        if let Some(flow) = &mut self.picker { flow.picker.release(id); return; }
         if let Some(tf) = self.field_mut(id) {
             tf.mouse_up();
         }
@@ -73,6 +80,7 @@ impl App for View {
     }
 
     fn wheel(&mut self, _id: Option<Id>, _dx: f32, dy: f32, _mods: Mods, cx: &mut Cx) {
+        if let Some(flow) = &mut self.picker { flow.picker.wheel(dy, cx); return; }
         let now = now_ms();
         if self.dlg.is_some() {
             scroll::wheel(&mut self.dlg_scroll, cx.pointer, dy, 38.0, now);
@@ -82,6 +90,10 @@ impl App for View {
     }
 
     fn click(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(flow) = &mut self.picker {
+            if let Some(choice) = flow.picker.click(id,b,cx) { self.picker_choice(choice,cx); }
+            return;
+        }
         if self.dlg.is_some() {
             return self.dlg_click(id, cx);
         }
@@ -146,7 +158,7 @@ impl App for View {
     }
 
     fn double(&mut self, id: Id, cx: &mut Cx) {
-        if self.dlg.is_some() {
+        if self.picker.is_some() || self.dlg.is_some() {
             return;
         }
         if (ID_ROW..ID_CHEV).contains(&id) {
@@ -161,6 +173,11 @@ impl App for View {
     }
 
     fn key(&mut self, vk: u32, mods: Mods, cx: &mut Cx) -> bool {
+        if let Some(flow) = &mut self.picker {
+            let (used, choice) = flow.picker.key(vk,mods,cx);
+            if let Some(choice) = choice { self.picker_choice(choice,cx); }
+            return used;
+        }
         if self.dlg.is_some() {
             return self.dlg_key(vk, mods, cx);
         }
@@ -234,6 +251,7 @@ impl App for View {
     }
 
     fn text(&mut self, s: &str, cx: &mut Cx) {
+        if let Some(flow) = &mut self.picker { flow.picker.text(s,cx); return; }
         let now = now_ms();
         if self.dlg.is_some() {
             return self.dlg_text(s, cx);
@@ -254,6 +272,7 @@ impl App for View {
     }
 
     fn command(&mut self, tag: u32, choice: usize, cx: &mut Cx) {
+        if self.picker.is_some() || self.dlg.is_some() { return; }
         if tag == TAG_RESTORE {
             if let Some(f) = self.last_backup.clone() {
                 self.restore(&f, cx);

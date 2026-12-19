@@ -20,6 +20,7 @@ use winrust_ui::{
         caption::{Caption, caption},
         look as ui_look,
         overlay::MenuItem,
+        picker::{Choice as PickChoice,Mode as PickMode,Picker},
     },
 };
 
@@ -47,6 +48,7 @@ const ID_STAGE: Id = 10;
 const ID_PREV: Id = 11;
 const ID_NEXT: Id = 12;
 const ID_BROWSE: Id = 13;
+const ID_BROWSE_FOLDER: Id = 17;
 const ID_ERR_SHOW: Id = 14;
 const ID_ERR_NEXT: Id = 15;
 const ID_PANEL: Id = 16;
@@ -147,6 +149,7 @@ pub struct Viewer {
     posted: Arc<AtomicBool>,
     dec: Decoder,
     folder: Option<Folder>,
+    picker: Option<Picker>,
     where_: String,
     /// Pictures finished off the screen thread, waiting for the next frame to put them on the GPU.
     inbox: Vec<(PathBuf, Decoded)>,
@@ -272,6 +275,7 @@ impl Viewer {
             posted,
             dec,
             folder: None,
+            picker: None,
             where_: String::new(),
             inbox: Vec::new(),
             gpu: HashMap::new(),
@@ -443,7 +447,7 @@ impl Viewer {
     /// The one timer of the window is set for what is due first: the zoom hint's end, a deleted picture's turn to go.
     fn rearm(&mut self, cx: &mut Cx) {
         let now = anim::now_ms();
-        let due = [self.hud.as_ref().map(|h| h.until), self.pending.as_ref().map(|p| p.due)].into_iter().flatten().min();
+        let due = [self.hud.as_ref().map(|h| h.until), self.pending.as_ref().map(|p| p.due), self.picker.as_ref().filter(|p|p.loading()).map(|_|now+50)].into_iter().flatten().min();
         if let Some(d) = due {
             cx.wake_in(d.saturating_sub(now).max(1) as u32);
         }
@@ -538,6 +542,9 @@ impl Viewer {
             MenuItem::sep(),
             MenuItem::new("Rotate left").icon(look::ICON_ROTATE_LEFT).kbd("Shift+R"),
             MenuItem::new("Move to Recycle Bin").icon(look::ICON_TRASH).kbd("Del"),
+            MenuItem::sep(),
+            MenuItem::new("Open picture").kbd("Ctrl+O"),
+            MenuItem::new("Open folder").icon(look::ICON_FOLDER).kbd("Ctrl+Shift+O"),
         ]
     }
 
@@ -599,6 +606,33 @@ impl Viewer {
         if self.strip_shown() { 92.0 } else { 18.0 }
     }
 
+    fn begin_picker(&mut self,mode:PickMode,cx:&mut Cx){
+        if self.picker.is_some(){return}
+        if !self.live {
+            if let Some(p)=demo::folder("pictures"){self.open_path(&p.join("."),cx);}
+            return
+        }
+        self.drag=None;self.drop_on=false;
+        let near=self.current().map(|e|e.path.clone());
+        let picker=if mode==PickMode::Folder{Picker::new(mode,near.as_deref(),None,cx)}else{
+            Picker::open_images(near.as_deref(),&crate::EXTS,cx)
+        };
+        self.picker=Some(picker);self.rearm(cx);cx.invalidate();
+    }
+    fn finish_picker(&mut self,choice:PickChoice,cx:&mut Cx){
+        let Some(picker)=self.picker.take()else{return};
+        let picked=match choice{
+            PickChoice::Open(mut paths)=>paths.pop(),
+            PickChoice::Folder(folder)=>Some(folder),
+            // For the folder mode the system fallback chooses a picture from
+            // that folder and starts the viewer at that picture instead.
+            PickChoice::System=>shell::browse(cx.hwnd()),
+            _=>None,
+        };
+        if let Some(p)=picked{self.open_path(&p,cx);}
+        cx.focus(ID_STAGE);self.sync_title(cx);self.rearm(cx);cx.invalidate();
+        drop(picker);
+    }
     fn open_path(&mut self, p: &Path, cx: &mut Cx) {
         let Some(f) = Folder::open(p) else {
             self.drop_on = false;
@@ -722,6 +756,14 @@ impl App for Viewer {
             self.snap = true;
             self.wants = true;
         }
+        if let Some(picker)=&mut self.picker {
+            let title=Rect::new(0.0,0.0,w,CAPTION);
+            c.fill(title,0.0,ui_look::MENU_SOLID);
+            let right=winrust_ui::widgets::caption::window_buttons(c,f,title);
+            c.text_fit("PhotoView",Rect::new(14.0,0.0,(right-28.0).max(1.0),CAPTION),ui_look::BODY,ui_look::T1,Align::Start);
+            picker.draw(c,f,Rect::new(0.0,CAPTION,w,h-CAPTION));
+            return;
+        }
         self.absorb(c);
         self.settle();
 
@@ -738,6 +780,7 @@ impl App for Viewer {
     }
 
     fn click(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(p)=&mut self.picker{let choice=p.click(id,b,cx);if let Some(choice)=choice{self.finish_picker(choice,cx);}self.rearm(cx);return}
         self.click_at = (x, y);
         match id {
             ID_MORE => self.open_menu(None, cx),
@@ -753,16 +796,8 @@ impl App for Viewer {
             ID_ZOOM => self.toggle_fit(None, cx),
             ID_PREV => self.next(-1, cx),
             ID_NEXT | ID_ERR_NEXT => self.next(1, cx),
-            ID_BROWSE => {
-                let picked = if self.live {
-                    shell::browse(cx.hwnd())
-                } else {
-                    demo::folder("pictures").map(|d| d.join("."))
-                };
-                if let Some(p) = picked {
-                    self.open_path(&p, cx);
-                }
-            }
+            ID_BROWSE => self.begin_picker(PickMode::Open,cx),
+            ID_BROWSE_FOLDER => self.begin_picker(PickMode::Folder,cx),
             ID_WALL => self.set_wallpaper(cx),
             ID_SHOW | ID_ERR_SHOW => self.show_in_folder(cx),
             ID_STAGE if b == Button::Right => self.open_menu(Some((x, y)), cx),
@@ -775,6 +810,7 @@ impl App for Viewer {
     }
 
     fn double(&mut self, id: Id, cx: &mut Cx) {
+        if self.picker.is_some(){return}
         if id == ID_STAGE {
             let st = self.stage_rect();
             let (x, y) = self.click_at;
@@ -782,7 +818,8 @@ impl App for Viewer {
         }
     }
 
-    fn down(&mut self, id: Id, b: Button, x: f32, y: f32, _cx: &mut Cx) {
+    fn down(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(p)=&mut self.picker{if b==Button::Left{p.down(id,x,cx);}return}
         if id == ID_STAGE && b == Button::Left
             && let (Some(z), Some(geo)) = (self.zm, self.geo())
         {
@@ -791,6 +828,7 @@ impl App for Viewer {
     }
 
     fn drag(&mut self, id: Id, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(p)=&mut self.picker{p.drag(id,x,cx);return}
         let (Some(d), Some(geo)) = (self.drag.as_ref(), self.geo()) else { return };
         if id != ID_STAGE {
             return;
@@ -801,13 +839,15 @@ impl App for Viewer {
         cx.invalidate();
     }
 
-    fn release(&mut self, _id: Id, cx: &mut Cx) {
+    fn release(&mut self, id: Id, cx: &mut Cx) {
+        if let Some(p)=&mut self.picker{p.release(id);return}
         if self.drag.take().is_some() {
             cx.invalidate();
         }
     }
 
     fn wheel_at(&mut self, _id: Option<Id>, x: f32, y: f32, _dx: f32, dy: f32, _m: Mods, cx: &mut Cx) {
+        if let Some(p)=&mut self.picker{p.wheel(dy,cx);return}
         if self.info_shown() && x >= self.win.0 - INFO_W && y >= CAPTION {
             self.info_scroll = (self.info_scroll - dy * 54.0).clamp(0.0, self.info_max);
             return cx.invalidate();
@@ -819,6 +859,8 @@ impl App for Viewer {
     }
 
     fn key(&mut self, vk: u32, m: Mods, cx: &mut Cx) -> bool {
+        if let Some(p)=&mut self.picker{let (used,choice)=p.key(vk,m,cx);if let Some(choice)=choice{self.finish_picker(choice,cx);}self.rearm(cx);return used}
+        if m.ctrl && vk==u32::from('O') {self.begin_picker(if m.shift{PickMode::Folder}else{PickMode::Open},cx);return true}
         const BACK: u32 = 0x08;
         const ESC: u32 = 0x1B;
         const SPACE: u32 = 0x20;
@@ -875,7 +917,9 @@ impl App for Viewer {
         true
     }
 
+    fn text(&mut self, value:&str,cx:&mut Cx){if let Some(p)=&mut self.picker{p.text(value,cx);}}
     fn command(&mut self, tag: u32, choice: usize, cx: &mut Cx) {
+        if self.picker.is_some() && tag!=TAG_UNDO{return}
         match (tag, choice) {
             (TAG_UNDO, _) => self.undo(cx),
             (TAG_MENU, 0) => self.set_wallpaper(cx),
@@ -884,6 +928,8 @@ impl App for Viewer {
             (TAG_MENU, 3) => self.show_in_folder(cx),
             (TAG_MENU, 4) => self.rotate(-90, cx),
             (TAG_MENU, 5) => self.delete(cx),
+            (TAG_MENU, 6) => self.begin_picker(PickMode::Open,cx),
+            (TAG_MENU, 7) => self.begin_picker(PickMode::Folder,cx),
             _ => {}
         }
         self.sync_title(cx);
@@ -911,6 +957,7 @@ impl App for Viewer {
     }
 
     fn wake(&mut self, cx: &mut Cx) {
+        if let Some(p)=&mut self.picker{p.poll(cx);}
         let now = anim::now_ms();
         if self.hud.as_ref().is_some_and(|h| now >= h.until) {
             self.hud = None;
@@ -923,6 +970,7 @@ impl App for Viewer {
     }
 
     fn drag_over(&mut self, paths: &[String], _x: f32, _y: f32) -> bool {
+        if self.picker.is_some(){return false}
         let ok = paths.iter().any(|p| is_pic(Path::new(p)) || Path::new(p).is_dir());
         if ok && !self.drop_on {
             self.drop_fresh = true;
@@ -936,6 +984,7 @@ impl App for Viewer {
     }
 
     fn drop(&mut self, paths: Vec<String>, _x: f32, _y: f32, cx: &mut Cx) {
+        if self.picker.is_some(){return}
         self.drop_on = false;
         match paths.iter().map(Path::new).find(|p| is_pic(p) || p.is_dir()) {
             Some(p) => self.open_path(p, cx),
@@ -944,7 +993,8 @@ impl App for Viewer {
         self.sync_title(cx);
     }
 
-    fn close(&mut self, _cx: &mut Cx) -> bool {
+    fn close(&mut self, cx: &mut Cx) -> bool {
+        if self.picker.is_some(){self.finish_picker(PickChoice::Cancel,cx);return false}
         // what was deleted goes to the Recycle Bin before the window is gone
         self.flush();
         for c in self.commits.drain(..) {
@@ -986,6 +1036,24 @@ mod tests {
 
     fn toasts(cx: &Cx) -> Vec<(String, Option<u32>)> {
         cx.reqs.iter().filter_map(|r| if let Req::Toast { text, undo, .. } = r { Some((text.clone(), *undo)) } else { None }).collect()
+    }
+
+    #[test]
+    fn native_folder_picker_cancel_and_select_preserve_viewer_state() {
+        let a=folder_of(&["a.png"],"pick-folder-a");
+        let b=folder_of(&["b.png"],"pick-folder-b");
+        let (mut v,_)=viewer(&a,"a.png");
+        let mut cx=Cx::default();
+        let near=a.join("a.png");
+        v.picker=Some(Picker::new(PickMode::Folder,Some(&near),None,&mut cx));
+        v.finish_picker(PickChoice::Cancel,&mut cx);
+        assert_eq!(name(&v),"a.png");
+        v.picker=Some(Picker::new(PickMode::Folder,Some(&near),None,&mut cx));
+        v.finish_picker(PickChoice::Folder(b.clone()),&mut cx);
+        assert_eq!(name(&v),"b.png");
+        assert!(v.picker.is_none());
+        drop(v);
+        let _=std::fs::remove_dir_all(a);let _=std::fs::remove_dir_all(b);
     }
 
     #[test]

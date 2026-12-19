@@ -342,6 +342,12 @@ pub fn export(r: &dyn Registry, path: &str, file: &Path) -> Result<(), String> {
     std::fs::write(file, regfile::export(&s)).map_err(|e| e.to_string())
 }
 
+/// Interactive export goes through the confirmed, guarded Save As target.
+pub fn export_guarded(r: &dyn Registry, path: &str, file: &Path, target: winrust_common::guarded_save::SaveTarget) -> Result<(), String> {
+    let s = sections(r, path, true).map_err(|e| e.to_string())?;
+    target.write(file, &regfile::export(&s)).map(|_| ()).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +376,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rs-regedit-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         T { f, b: Backups::new(dir) }
+    }
+
+    #[test]
+    fn guarded_export_refuses_late_and_changed_targets() {
+        use winrust_common::guarded_save::SaveTarget;
+        let t = setup("export-guarded");
+        std::fs::create_dir_all(&t.b.dir).unwrap();
+        let path = t.b.dir.join("export.reg");
+        let target = SaveTarget::capture(&path).unwrap();
+        std::fs::write(&path, b"late").unwrap();
+        assert!(export_guarded(&t.f, BAR, &path, target).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"late");
+        let target = SaveTarget::capture(&path).unwrap();
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(export_guarded(&t.f, BAR, &path, target).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"changed");
+        let target = SaveTarget::capture(&path).unwrap();
+        export_guarded(&t.f, BAR, &path, target).unwrap();
+        assert_eq!(regfile::parse(&regfile::decode(&std::fs::read(&path).unwrap())).unwrap(),
+                   regfile::sections_ops(&sections(&t.f, BAR, true).unwrap()));
+        let new = t.b.dir.join("new.reg");
+        export_guarded(&t.f, BAR, &new, SaveTarget::capture(&new).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&new).unwrap(), std::fs::read(&path).unwrap());
     }
 
     #[test]

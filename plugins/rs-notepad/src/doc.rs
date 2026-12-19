@@ -123,7 +123,10 @@ impl Doc {
     }
     /// Writes `bytes` to `path`, which is the document's file from then on.
     pub fn write(&mut self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        self.stamp = Some(save::save(path, bytes)?);
+        self.write_to(path, bytes, None)
+    }
+    pub fn write_to(&mut self, path: &Path, bytes: &[u8], target: Option<save::SaveTarget>) -> std::io::Result<()> {
+        self.stamp = Some(match target {Some(target)=>target.write(path,bytes)?,None=>save::save(path,bytes)?});
         self.path = Some(path.to_owned());
         self.hist.seal();
         self.saved = Some(self.now());

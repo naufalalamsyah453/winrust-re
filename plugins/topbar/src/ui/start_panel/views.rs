@@ -152,7 +152,8 @@ impl StartPanel {
         let (rows, sub) = (self.menu_rows(), self.sub_rect().zip(m.sub.as_ref()));
         let sub_rows = self.sub_rows();
         c.faded(open, |c| {
-            c.transformed(b.x, b.y, 0.95 + 0.05 * open, 0.0, 0.0, |c| {
+            let (ox, oy) = if matches!(&m.of, MenuOf::Power) { (b.x + b.w, b.y + b.h) } else { (b.x, b.y) };
+            c.transformed(ox, oy, 0.95 + 0.05 * open, 0.0, 0.0, |c| {
                 Self::draw_menu_box(c, f, accent, b, &m.rows, rows, MENU, sub.map(|s| s.1.0));
                 if let Some((sb, (_, srows))) = sub {
                     Self::draw_menu_box(c, f, accent, sb, srows, sub_rows, MENU_SUB, None);

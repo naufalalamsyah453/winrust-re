@@ -666,7 +666,8 @@ impl StartPanel {
         }
 
         for (id, r, glyph) in [(SETTINGS, settings, icons::GEAR), (POWER, power, icons::POWER)] {
-            c.fill(r, 12.0, Rgba::white(0.1 * f.hover(id, 200, EASE)));
+            let hot = f.hover(id, 200, EASE).max(f32::from(id == POWER && self.power_menu_open()));
+            c.fill(r, 12.0, Rgba::white(0.1 * hot));
             c.icon(glyph, (r.cx(), r.cy()), 18.0, 1.8, SOFT, 0.0);
         }
 

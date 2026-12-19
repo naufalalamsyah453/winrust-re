@@ -7,10 +7,10 @@
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use winrust_common::{from_wide, wide};
+use winrust_common::{from_wide, wide, wide_os};
 
 use crate::texts;
 
@@ -19,10 +19,10 @@ pub fn elevated() -> bool {
     winrust_common::proc::elevated()
 }
 
-/// Starts this program again through the UAC prompt; true once the user agreed and it runs.
-pub fn restart_elevated(owner: isize) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let (verb, file) = (wide("runas"), wide(&exe.to_string_lossy()));
+/// Starts this program again through Windows' actual elevation request.
+pub fn restart_elevated(owner: isize) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let (verb, file) = (wide("runas"), wide_os(&exe));
     // SAFETY: the strings live through the call; the structure is plain data.
     unsafe {
         let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
@@ -32,7 +32,7 @@ pub fn restart_elevated(owner: isize) -> bool {
         i.lpVerb = verb.as_ptr();
         i.lpFile = file.as_ptr();
         i.nShow = SW_SHOWNORMAL;
-        ShellExecuteExW(&mut i) != 0
+        if ShellExecuteExW(&mut i) != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
 }
 
@@ -56,7 +56,7 @@ fn dialog(owner: isize, name: &str, save: bool) -> Option<PathBuf> {
         o.nMaxFile = file.len() as u32;
         o.lpstrDefExt = ext.as_ptr();
         if save {
-            o.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+            o.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
             GetSaveFileNameW(&mut o) != 0
         } else {
             o.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
@@ -73,8 +73,13 @@ pub fn open_reg(owner: isize) -> Option<PathBuf> {
 
 /// "Export key…": where to write, named after the key at first.
 pub fn save_reg(owner: isize, leaf: &str) -> Option<PathBuf> {
-    let name: String = leaf.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
-    dialog(owner, &format!("{name}.reg"), true)
+    // The caller shows a single overwrite question bound to a captured file identity.
+    dialog(owner, &export_name(leaf), true)
+}
+
+pub fn export_name(leaf: &str) -> String {
+    let name: String = leaf.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).take(100).collect();
+    format!("{name}.reg")
 }
 
 /// Windows' regedit with the arguments it was given, started past the redirect that led here (Image File Execution Options). It asks

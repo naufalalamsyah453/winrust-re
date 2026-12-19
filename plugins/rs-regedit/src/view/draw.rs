@@ -154,6 +154,10 @@ impl View {
         let radius = if f.maximized() { 0.0 } else { 14.0 };
         c.fill(Rect::new(0.0, 0.0, w, h), radius, WIN);
         self.head(c, f, w);
+        if let Some(flow) = &mut self.picker {
+            flow.picker.draw(c, f, Rect::new(0.0, HEAD, w, h - HEAD));
+            return;
+        }
         self.tools(c, f, w);
         if self.find.is_some() {
             self.find_bar(c, f, w);
@@ -176,7 +180,7 @@ impl View {
         c.glyph(D_TILE, (22.0, 22.0), 12.0, Rgba::hex(0x3a2406));
         let right = window_buttons(c, f, Rect::new(0.0, 0.0, w, HEAD));
         let mut end = right - 8.0;
-        if !self.admin {
+        if !self.admin && self.picker.is_none() {
             let label = texts::admin_short();
             let bw = c.measure(label, Font::new(12.0, 400)) + 20.0 + 20.0;
             let r = Rect::new(end - bw, 8.0, bw, 28.0);

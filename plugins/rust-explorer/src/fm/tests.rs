@@ -619,6 +619,20 @@ fn the_status_line_counts_folders_files_and_what_is_picked() {
 }
 
 #[test]
+fn choose_another_app_dispatches_to_chooser_not_recycle_bin_restore() {
+    let mut t = T::new("folder");
+    t.fm.list.sel.clear();
+    let i = t.row("config.toml");
+    t.click(row_id(ID_LIST, i), Button::Right);
+    let (tag, items) = t.menu.take().expect("an item menu");
+    assert_eq!(tag, TAG_ITEM);
+    assert_ne!(I_CHOOSE_APP, I_BIN_RESTORE);
+    assert!(items.iter().any(|m| m.value == Some(I_CHOOSE_APP)));
+    t.fm.item_command(I_CHOOSE_APP, &mut Cx::default());
+    assert_eq!(t.calls(), [r#"ChooseApp("C:\\config.toml")"#]);
+}
+
+#[test]
 fn a_right_click_on_a_row_without_the_bar_shows_the_windows_own_menu_and_its_rows_ask_the_machine() {
     let mut t = T::new("folder");
     t.fm.list.sel.clear();
@@ -768,6 +782,22 @@ fn the_folders_menu_changes_the_view_the_sort_and_the_grouping() {
     t.fm.folder_command(F_TERMINAL, &mut cx);
     let calls = t.calls();
     assert!(calls.contains(&r#"Paste("C:\\")"#.to_string()) && calls.contains(&r#"Terminal("C:\\")"#.to_string()));
+}
+
+#[test]
+fn recovery_manager_is_a_folder_command_not_a_virtual_location_command(){
+    let mut t=T::new("folder");
+    t.click(ID_MORE,Button::Left);
+    let (_,items)=t.menu.take().unwrap();
+    assert!(items.iter().any(|m|m.value==Some(F_RECOVERY)));
+    t.fm.folder_command(F_RECOVERY,&mut Cx::default());
+    assert!(t.calls().contains(&r#"RecoveryManager("C:\\")"#.to_owned()));
+    let mut t=T::new("this-pc");
+    t.click(ID_MORE,Button::Left);
+    let (_,items)=t.menu.take().unwrap();
+    assert!(!items.iter().any(|m|m.value==Some(F_RECOVERY)));
+    t.fm.folder_command(F_RECOVERY,&mut Cx::default());
+    assert!(!t.calls().iter().any(|c|c.starts_with("RecoveryManager")));
 }
 
 #[test]
@@ -1135,6 +1165,24 @@ fn eject_is_asked_of_the_machine_and_the_user_is_told_what_happens() {
     t.click(ID_EJECT + k as Id, Button::Left);
     assert_eq!(t.calls(), [r#"Eject("E:\\")"#]);
     assert_eq!(t.toasts.len(), 1);
+    // This is a pending notification, never a premature success.
+    assert_eq!(t.toasts[0], "Проверка устройства перед безопасным извлечением…");
+    let mut cx=t.cx(false);
+    let veto="Files, apps or services are still using the device.".to_owned();
+    t.fm.message(super::live::MSG_SAY,Box::into_raw(Box::new(veto.clone())) as usize,0,&mut cx);
+    t.settle(cx);
+    assert_eq!(t.toasts.last(),Some(&veto));
+}
+
+#[test]
+fn eject_never_runs_for_a_fixed_disk_or_right_click() {
+    let mut t=T::new("folder");
+    let fixed=t.fm.places.drives.iter().position(|d|!d.removable).unwrap();
+    let removable=t.fm.places.drives.iter().position(|d|d.removable).unwrap();
+    t.click(ID_EJECT+fixed as Id,Button::Left);
+    t.click(ID_EJECT+removable as Id,Button::Right);
+    assert!(t.calls().is_empty());
+    assert!(t.toasts.is_empty());
 }
 
 #[test]
@@ -1931,4 +1979,15 @@ fn dropping_things_on_the_bins_own_list_does_nothing_and_a_deleted_folder_row_is
     assert!(t.calls().is_empty(), "{:?}", t.fake.take_calls());
     // a place of the sidebar is a place for them (the record is not there in this made-up bin: nothing is asked)
     assert!(t.fm.drag_over(&own, 20.0, 210.0));
+}
+
+#[test]
+fn network_drive_action_is_disconnect_not_eject(){
+    let mut t=T::new("folder");
+    let net=t.fm.places.drives.iter().position(|d|d.kind==super::look::DriveKind::Net).unwrap();
+    t.click(ID_EJECT+net as Id,Button::Right);
+    assert!(t.calls().is_empty());
+    t.click(ID_EJECT+net as Id,Button::Left);
+    assert_eq!(t.calls(),[r#"DisconnectDrive("Z:\\")"#]);
+    assert_eq!(t.toasts.last().map(String::as_str),Some("Checking network drive mapping…"));
 }

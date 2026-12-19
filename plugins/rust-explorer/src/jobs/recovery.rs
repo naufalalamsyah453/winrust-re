@@ -1,0 +1,676 @@
+//! Inspect and recover retained transfer files. Mutating operations require an
+//! explicit frozen review and never execute the paths from recovery plans.
+//! Recovery plans are untrusted display hints, NEVER instructions or targets.
+use super::{fixed_path,queue_dir,replace_stamp,replace_stamp_handle,QueueDir,ReplaceStamp};
+use std::{collections::HashMap,fs::{self,File,OpenOptions},io::{self,BufRead,BufReader,Read,Seek,SeekFrom},os::windows::{fs::OpenOptionsExt,io::AsRawHandle},path::{Component,Path,PathBuf,Prefix},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicIsize,Ordering::Relaxed}},time::Instant};
+use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
+use winrust_ui::{core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},field::{self,FieldStyle},field_model::{Ev,TextField},look},window::{Options,run}};
+
+const REPLACEMENT:&str="WinRust replacement backup";
+const ORIGINAL:&str="WinRust cross-volume source backup";
+const LIMIT:usize=100_000;
+const ROWS:usize=6;
+const SEARCH:Id=20;const TARGET:Id=30;const PREV:Id=22;const NEXT:Id=23;
+const CLOSE:Id=24;const COPY:Id=25;const PLAN:Id=26;const ROW:Id=40;
+const RESTORE:Id=27;const CLEANUP:Id=28;const CONFIRM:Id=29;const BACK:Id=31;const HINT:Id=32;
+const COMPLETE:u32=0x8000+79;
+static ACTIVE:AtomicBool=AtomicBool::new(false);
+static ACTIVE_HWND:AtomicIsize=AtomicIsize::new(0);
+static WORKING:AtomicBool=AtomicBool::new(false);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RootKind{Replacement,Original}
+fn root_kind(path:&Path)->Option<RootKind>{
+    let name=path.file_name()?.to_str()?;
+    for (base,kind) in [(REPLACEMENT,RootKind::Replacement),(ORIGINAL,RootKind::Original)]{
+        if name.eq_ignore_ascii_case(base){return Some(kind)}
+        let lower=name.to_ascii_lowercase();
+        let base=base.to_ascii_lowercase();
+        if let Some(n)=lower.strip_prefix(base.as_str()).and_then(|s|s.strip_prefix(" (")).and_then(|s|s.strip_suffix(')')){
+            if n.parse::<usize>().ok().is_some_and(|n| (2..=10_000).contains(&n)){return Some(kind)}
+        }
+    }
+    None
+}
+fn safe_name(s:&str)->bool{
+    if s.is_empty()||s.ends_with(['.',' '])||s.chars().any(|c|c<' '||"<>:\"/\\|?*".contains(c)){return false}
+    let stem=s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    !matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$")
+        &&!["COM","LPT"].iter().any(|p|stem.strip_prefix(*p).is_some_and(|s|matches!(s,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")))
+}
+fn safe_path(path:&Path)->bool{
+    path.is_absolute()&&fixed_path(path)&&matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))&&path.components().all(|c|match c{
+        Component::Prefix(_)|Component::RootDir=>true,
+        Component::Normal(s)=>s.to_str().is_some_and(safe_name),
+        _=>false,
+    })
+}
+fn err(s:&str)->String{s.to_owned()}
+
+/// Hold directory handles without delete sharing from the root down.
+/// Refuse junctions/symlinks anywhere along the path, not only at its leaf.
+fn lock_dirs(path:&Path)->Result<Vec<File>,String>{
+    if !safe_path(path){return Err(err("Only ordinary local fixed-disk paths are supported."))}
+    let chain:Vec<_>=path.ancestors().filter(|p|p.is_absolute()).collect();
+    let mut locks=Vec::with_capacity(chain.len());
+    for dir in chain.into_iter().rev(){
+        let f=OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(dir)
+            .map_err(|e|format!("Cannot lock folder {}: {e}",dir.display()))?;
+        let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+        if unsafe{GetFileInformationByHandle(f.as_raw_handle(),&mut info)}==0||info.dwFileAttributes&16==0||info.dwFileAttributes&0x400!=0{
+            return Err(format!("Not an ordinary folder: {}",dir.display()))
+        }
+        locks.push(f);
+    }
+    Ok(locks)
+}
+fn open_locked(path:&Path)->io::Result<File>{
+    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+}
+fn plan_path(root:&Path,kind:RootKind)->PathBuf{
+    root.join(if kind==RootKind::Original{"Cross-volume move plan.txt"}else{"Recovery plan.txt"})
+}
+/// Cap hint parsing; maps can be incomplete after a crash. Never trust the
+/// mapped name as a filesystem path to open, create, move, or delete.
+fn hints(plan:&Path)->HashMap<String,String>{
+    let mut result=HashMap::new();
+    let Ok(file)=open_locked(plan)else{return result};
+    if replace_stamp_handle(&file).is_none(){return result}
+    let mut input=BufReader::new(file.take(64*1024*1024));
+    let mut line=String::new();
+    let mut source=String::new();let mut dest=String::new();
+    loop{
+        line.clear();
+        // Limit allocations even for a malicious/malformed one-line plan.
+        let Ok(n)=(&mut input).take(64*1024).read_line(&mut line)else{break};
+        if n==0||!line.ends_with('\n'){break}
+        let line=line.trim_end_matches(['\r','\n']);
+        if let Some(s)=line.strip_prefix("Source: ").or_else(||line.strip_prefix("Original source: ")){
+            source=s.to_owned();dest.clear();
+        }else if let Some(s)=line.strip_prefix("Destination: "){dest=s.to_owned();}
+        else if let Some(s)=line.strip_prefix("Previous destination: "){
+            if !dest.is_empty()&&result.len()<LIMIT{result.insert(s.to_owned(),dest.clone());}
+        }else if let Some(s)=line.strip_prefix("Staged incoming: ").or_else(||line.strip_prefix("Staged copy: ")).or_else(||line.strip_prefix("Retained original: ")){
+            if !source.is_empty()&&result.len()<LIMIT{result.insert(s.to_owned(),source.clone());}
+        }
+    }
+    result
+}
+
+#[derive(Clone,Debug)]
+struct Entry{path:PathBuf,root:PathBuf,root_id:QueueDir,parent_id:QueueDir,plan:PathBuf,kind:&'static str,stamp:ReplaceStamp,hint:String}
+struct Catalog{entries:Vec<Entry>,omitted:usize,truncated:bool,roots:usize}
+fn scan(dir:&Path)->Result<Catalog,String>{
+    let _dirs=lock_dirs(dir)?;
+    let mut roots=Vec::new();
+    if let Some(kind)=root_kind(dir){roots.push((dir.to_path_buf(),kind));}
+    else if let Some((parent,kind))=dir.parent().and_then(|p|root_kind(p).map(|k|(p,k))) {
+        roots.push((parent.to_path_buf(),kind));
+    }else{
+        for f in fs::read_dir(dir).map_err(|e|e.to_string())?{
+            let f=f.map_err(|e|e.to_string())?;
+            if let Some(kind)=root_kind(&f.path()){roots.push((f.path(),kind));}
+        }
+    }
+    roots.sort_by(|a,b|a.0.cmp(&b.0));
+    let mut result=Catalog{entries:Vec::new(),omitted:0,truncated:false,roots:0};
+    for (root,kind) in roots{
+        let Ok(_root_locks)=lock_dirs(&root)else{result.omitted+=1;continue};
+        let Some(root_id)=queue_dir(&root)else{result.omitted+=1;continue};
+        let plan=plan_path(&root,kind);
+        // Also show incomplete staging after a failed plan write. Plans
+        // need not exist; no action is ever inferred from their contents.
+        let map=hints(&plan);
+        result.roots+=1;
+        let groups=if kind==RootKind::Original{vec![(root.clone(),"Retained original")]}else{
+            vec![(root.join("previous"),"Previous destination"),(root.join("incoming"),"Staged incoming")]
+        };
+        for (folder,label) in groups{
+            let Ok(_locks)=lock_dirs(&folder)else{result.omitted+=1;continue};
+            let Some(parent_id)=queue_dir(&folder)else{result.omitted+=1;continue};
+            let Ok(files)=fs::read_dir(&folder)else{result.omitted+=1;continue};
+            for f in files{
+                if result.entries.len()>=LIMIT{result.truncated=true;return Ok(result)}
+                let Ok(f)=f else{result.omitted+=1;continue};
+                let path=f.path();
+                if kind==RootKind::Original{
+                    let numbered=path.file_name().and_then(|n|n.to_str()).and_then(|s|s.strip_suffix(".file"))
+                        .is_some_and(|s|s.len()>=4&&s.bytes().all(|c|c.is_ascii_digit()));
+                    if !numbered{continue}
+                }
+                if !safe_path(&path){result.omitted+=1;continue}
+                let Some(stamp)=replace_stamp(&path)else{result.omitted+=1;continue};
+                let hint=map.get(&path.display().to_string()).cloned().unwrap_or_default();
+                result.entries.push(Entry{path,root:root.clone(),root_id:root_id.clone(),parent_id:parent_id.clone(),plan:plan.clone(),kind:label,stamp,hint});
+            }
+        }
+    }
+    result.entries.sort_by(|a,b|a.path.cmp(&b.path));
+    Ok(result)
+}
+
+/// Check both the spelling of the user's path and the actual parent folder.
+/// A DOS short name for a recovery folder must not bypass the exclusion.
+fn outside_path(path:&Path)->bool{
+    safe_path(path)&&path.file_name().is_some()&&!path.ancestors().any(|p|root_kind(p).is_some())
+}
+fn lock_external_parent(path:&Path)->Result<(Vec<File>,QueueDir),String>{
+    if !outside_path(path){return Err(err("Enter an ordinary full file path outside recovery folders."))}
+    let parent=path.parent().ok_or_else(||err("Missing parent folder."))?;
+    let locks=lock_dirs(parent)?;
+    let id=queue_dir(parent).ok_or_else(||err("Cannot verify parent folder."))?;
+    if id.canonical.ancestors().any(|p|root_kind(p).is_some()){return Err(err("The path resolves inside a recovery folder."))}
+    Ok((locks,id))
+}
+fn lock_entry_dirs(entry:&Entry)->Result<Vec<File>,String>{
+    let parent=entry.path.parent().ok_or_else(||err("Missing backup folder."))?;
+    let valid=match root_kind(&entry.root){
+        Some(RootKind::Original)=>parent==entry.root.as_path(),
+        Some(RootKind::Replacement)=>parent==entry.root.join("previous").as_path()||parent==entry.root.join("incoming").as_path(),
+        None=>false,
+    };
+    if !valid||!safe_path(&entry.path){return Err(err("Invalid recovery entry."))}
+    let locks=lock_dirs(parent)?;
+    if queue_dir(&entry.root).as_ref()!=Some(&entry.root_id)||queue_dir(parent).as_ref()!=Some(&entry.parent_id){
+        return Err(err("Recovery folder changed. Reopen Recovery Manager."))
+    }
+    Ok(locks)
+}
+fn checked_backup(entry:&Entry,mutating:bool)->Result<File,String>{
+    use windows_sys::Win32::{Foundation::GENERIC_READ,Storage::FileSystem::DELETE};
+    // For removal or rename keep DELETE plus read access on the very handle
+    // we verified. Never release the handle and perform a pathname mutation.
+    let f=if mutating{
+        OpenOptions::new().read(true).access_mode(GENERIC_READ|DELETE).share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&entry.path)
+    }else{open_locked(&entry.path)}.map_err(|e|format!("Cannot lock backup: {e}"))?;
+    if replace_stamp_handle(&f).as_ref()!=Some(&entry.stamp){return Err(err("Backup changed. Reopen Recovery Manager."))}
+    Ok(f)
+}
+fn compare_primary(left:&mut File,right:&mut File,size:u64)->io::Result<()>{
+    left.seek(SeekFrom::Start(0))?;right.seek(SeekFrom::Start(0))?;
+    let mut a=vec![0u8;256*1024];let mut b=vec![0u8;256*1024];
+    let mut remaining=size;
+    while remaining!=0{
+        let n=remaining.min(a.len() as u64) as usize;
+        left.read_exact(&mut a[..n])?;right.read_exact(&mut b[..n])?;
+        if a[..n]!=b[..n]{return Err(io::ErrorKind::InvalidData.into())}
+        remaining-=n as u64;
+    }
+    if left.read(&mut a[..1])?!=0||right.read(&mut b[..1])?!=0{return Err(io::ErrorKind::InvalidData.into())}
+    Ok(())
+}
+fn recover(entry:&Entry,target:&Path)->Result<(),String>{
+    let _source_dirs=lock_entry_dirs(entry)?;
+    let (_target_dirs,_target_id)=lock_external_parent(target)?;
+    let mut source=checked_backup(entry,false)?;
+    // create_new is the overwrite gate, not a separate existence check.
+    let mut dest=OpenOptions::new().read(true).write(true).create_new(true).share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(target).map_err(|e|format!("Cannot create a NEW file: {e}"))?;
+    let copy=(||->io::Result<()>{
+        if io::copy(&mut source,&mut dest)?!=entry.stamp.size{return Err(io::ErrorKind::InvalidData.into())}
+        dest.sync_all()?;
+        compare_primary(&mut source,&mut dest,entry.stamp.size)
+    })();
+    // On uncertain failure retain the partial new file and the original;
+    // never delete by pathname or claim a complete copy.
+    copy.map_err(|e|format!("Copy incomplete: {e}. A partial new file may remain; original backup unchanged."))
+}
+
+/// Same-volume restore moves the verified file object itself. This keeps its
+/// identity and named streams rather than copying only primary-stream bytes.
+/// FILE_RENAME_INFO with ReplaceIfExists=false makes collision refusal atomic.
+fn restore_original(entry:&Entry,target:&Path)->Result<(),String>{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO,FileRenameInfo,SetFileInformationByHandle};
+    let _source_dirs=lock_entry_dirs(entry)?;
+    let (_target_dirs,target_id)=lock_external_parent(target)?;
+    if target_id.volume!=entry.stamp.volume{return Err(err("Restore original requires the same volume. Use Recover copy for another disk."))}
+    if !super::destination_free(target){return Err(err("Target exists or cannot be checked. Choose a free name."))}
+    let source=checked_backup(entry,true)?;
+    let wide=crate::longpath::wide(target);
+    let offset=std::mem::offset_of!(FILE_RENAME_INFO,FileName);
+    let size=std::mem::size_of::<FILE_RENAME_INFO>()+wide.len()*2;
+    // Aligned variable-size FILE_RENAME_INFO. Zero flags mean NO replacement;
+    // a null root handle means the explicitly entered absolute path.
+    let mut data=vec![0u64;size.div_ceil(8)];
+    let info=data.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe{
+        std::ptr::addr_of_mut!((*info).FileNameLength).write(((wide.len()-1)*2) as u32);
+        std::ptr::copy_nonoverlapping(wide.as_ptr(),data.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),wide.len());
+        if SetFileInformationByHandle(source.as_raw_handle(),FileRenameInfo,data.as_ptr().cast(),size as u32)==0{
+            return Err(format!("Restore refused: {}",io::Error::last_os_error()))
+        }
+    }
+    drop(source);
+    if replace_stamp(target).is_some_and(|s|s.volume==entry.stamp.volume&&s.index==entry.stamp.index&&s.size==entry.stamp.size&&s.write==entry.stamp.write){
+        Ok(())
+    }else{Err(err("Rename reported success but the target changed or could not be confirmed. Inspect both locations; no rollback was attempted."))}
+}
+
+/// Check the stream table on the actual open file. Fail closed on unsupported
+/// filesystems, malformed information, large stream tables, or named streams.
+fn only_primary_stream(file:&File,size:u64)->bool{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_STREAM_INFO,FileStreamInfo,GetFileInformationByHandleEx};
+    let mut buf=[0u64;512];
+    if unsafe{GetFileInformationByHandleEx(file.as_raw_handle(),FileStreamInfo,buf.as_mut_ptr().cast(),4096)}==0{return false}
+    let info=unsafe{&*buf.as_ptr().cast::<FILE_STREAM_INFO>()};
+    let unnamed:Vec<u16>="::$DATA".encode_utf16().collect();
+    let offset=std::mem::offset_of!(FILE_STREAM_INFO,StreamName);
+    if info.NextEntryOffset!=0||info.StreamNameLength as usize!=unnamed.len()*2||info.StreamSize<0||info.StreamSize as u64!=size||offset+unnamed.len()*2>4096{return false}
+    let name=unsafe{std::slice::from_raw_parts(buf.as_ptr().cast::<u8>().add(offset).cast::<u16>(),unnamed.len())};
+    name==unnamed.as_slice()
+}
+
+/// Only one inspected backup, only after explicit user authorization.
+/// The comparison file is separately selected, outside recovery folders,
+/// read-locked, and is NOT deleted or modified. ADS are refused, not ignored.
+/// Filesystem metadata (ACL, timestamps, attributes, EAs) is not compared;
+/// the confirmation makes that limitation and permanent deletion explicit.
+fn cleanup_verified(entry:&Entry,peer_path:&Path)->Result<(),String>{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO,FileDispositionInfo,SetFileInformationByHandle};
+    let _source_dirs=lock_entry_dirs(entry)?;
+    let (_peer_dirs,_peer_id)=lock_external_parent(peer_path)?;
+    let mut source=checked_backup(entry,true)?;
+    let mut peer=open_locked(peer_path).map_err(|e|format!("Cannot lock comparison file: {e}"))?;
+    let peer_stamp=replace_stamp_handle(&peer).ok_or_else(||err("Comparison file is not an ordinary unlinked file."))?;
+    if peer_stamp.size!=entry.stamp.size||(peer_stamp.volume==entry.stamp.volume&&peer_stamp.index==entry.stamp.index){
+        return Err(err("Comparison file must be a distinct file of the same size. Backup kept."))
+    }
+    // Refuse encrypted files and cases where non-primary streams cannot be
+    // confidently enumerated; the original object may have extra data.
+    if (entry.stamp.attributes|peer_stamp.attributes)&0x4000!=0||!only_primary_stream(&source,entry.stamp.size)||!only_primary_stream(&peer,peer_stamp.size){
+        return Err(err("Named streams, encryption, or stream verification unavailable. Backup kept."))
+    }
+    compare_primary(&mut source,&mut peer,entry.stamp.size).map_err(|e|format!("Comparison failed: {e}. Backup kept."))?;
+    if replace_stamp_handle(&source).as_ref()!=Some(&entry.stamp)||replace_stamp_handle(&peer).as_ref()!=Some(&peer_stamp)
+        ||!only_primary_stream(&source,entry.stamp.size)||!only_primary_stream(&peer,peer_stamp.size){
+        return Err(err("A file or stream table changed during verification. Backup kept."))
+    }
+    let disposition=FILE_DISPOSITION_INFO{DeleteFile:true};
+    if unsafe{SetFileInformationByHandle(source.as_raw_handle(),FileDispositionInfo,(&disposition as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32)}==0{
+        return Err(format!("Cleanup refused: {}. Backup kept.",io::Error::last_os_error()))
+    }
+    drop(source);
+    // The comparison handle and both parent chains remain held through
+    // deletion. Do not retry by pathname if another entry appears.
+    if super::destination_free(&entry.path){Ok(())}else{Err(err("Deletion requested but the backup name is not confirmed free. Inspect the folder; comparison file kept."))}
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Action{Copy,Restore,Cleanup}
+#[derive(Clone)]
+struct Review{entry:Entry,target:PathBuf,action:Action}
+struct Outcome{message:String,removed:Option<PathBuf>}
+// Render the full reviewed paths rather than hiding the important tail with
+// an ellipsis. Longer paths still support non-destructive Recover copy.
+const REVIEW_CHUNK:usize=42;
+const REVIEW_LINES:usize=8;
+fn review_lines(path:&Path)->Option<Vec<String>>{
+    let text=path.to_str()?;
+    if text.chars().count()>REVIEW_CHUNK*REVIEW_LINES{return None}
+    let chars:Vec<char>=text.chars().collect();
+    Some(chars.chunks(REVIEW_CHUNK).map(|x|x.iter().collect()).collect())
+}
+
+pub(crate) fn show(owner:isize,dir:PathBuf){
+    if super::busy(){crate::transfer_popup::job_error("Finish the active transfer before inspecting recovery files.".into());return}
+    if ACTIVE.swap(true,Relaxed){let hwnd=ACTIVE_HWND.load(Relaxed);if hwnd!=0{winrust_ui::window::reveal_popup(hwnd);}return}
+    if std::thread::Builder::new().name("recovery-manager".into()).spawn(move||{
+        match scan(&dir){
+            Ok(catalog)=>{
+                let app=Manager::new(owner,dir,catalog);
+                let _=run(Box::new(app),Options{class:"WinRustRecoveryManager",size:(690.0,650.0),icon:0,place_file:None});
+            }
+            Err(e)=>crate::transfer_popup::job_error(format!("Recovery Manager: {e}")),
+        }
+        ACTIVE_HWND.store(0,Relaxed);
+        ACTIVE.store(false,Relaxed);
+    }).is_err(){ACTIVE.store(false,Relaxed);crate::transfer_popup::job_error("Could not open Recovery Manager.".into());}
+}
+struct Manager{owner:isize,dir:PathBuf,catalog:Catalog,filtered:Vec<usize>,selected:Option<usize>,page:usize,search:TextField,target:TextField,status:String,hwnd:isize,clock:Instant,working:bool,review:Option<Review>,result:Arc<Mutex<Option<Outcome>>>}
+impl Manager{
+    fn new(owner:isize,dir:PathBuf,catalog:Catalog)->Self{
+        let filtered=(0..catalog.entries.len()).collect();
+        Self{owner,dir,catalog,filtered,selected:None,page:0,search:TextField::new(),target:TextField::new(),status:String::new(),hwnd:0,clock:Instant::now(),working:false,review:None,result:Arc::new(Mutex::new(None))}
+    }
+    fn now(&self)->u64{self.clock.elapsed().as_millis() as u64}
+    fn pages(&self)->usize{self.filtered.len().div_ceil(ROWS).max(1)}
+    fn refilter(&mut self){
+        let q=self.search.text.trim().to_lowercase();
+        self.filtered=self.catalog.entries.iter().enumerate().filter(|(_,e)|q.is_empty()||e.path.to_string_lossy().to_lowercase().contains(&q)||e.hint.to_lowercase().contains(&q)||e.kind.to_lowercase().contains(&q)).map(|(i,_)|i).collect();
+        self.page=0;self.selected=None;
+    }
+    fn begin(&mut self,action:Action){
+        if self.working||self.review.is_some(){return}
+        let Some(i)=self.selected else{return};
+        if self.target.text.trim().is_empty(){return}
+        let target=PathBuf::from(self.target.text.trim());
+        let entry=self.catalog.entries[i].clone();
+        if action==Action::Copy{self.start_work(Review{entry,target,action});return}
+        // No filesystem mutation occurs here. Freeze the exact selected
+        // entry and typed path; the next click operates on this review.
+        if review_lines(&entry.path).is_none()||review_lines(&target).is_none(){
+            self.status="Path too long for full confirmation. Recover copy remains available.".into();return
+        }
+        if !outside_path(&target){self.status="Enter a full ordinary path outside recovery folders.".into();return}
+        self.review=Some(Review{entry,target,action});
+    }
+    fn start_work(&mut self,review:Review){
+        if self.working{return}
+        if super::busy()||WORKING.swap(true,Relaxed){self.status="A file operation is running. Try again.".into();return}
+        let Review{entry,target,action}=review;
+        let owner=self.owner;let hwnd=self.hwnd;let result=self.result.clone();
+        self.working=true;self.status=match action{
+            Action::Copy=>"Copying and verifying primary data…",
+            Action::Restore=>"Restoring the original file object…",
+            Action::Cleanup=>"Verifying a separate copy before cleanup…",
+        }.into();
+        if std::thread::Builder::new().name("recovery-operation".into()).spawn(move||{
+            let outcome=match action{Action::Copy=>recover(&entry,&target),Action::Restore=>restore_original(&entry,&target),Action::Cleanup=>cleanup_verified(&entry,&target)};
+            let (message,removed)=match outcome{
+                Ok(())=>(match action{
+                    Action::Copy=>"Recovered copy verified. Original backup kept.",
+                    Action::Restore=>"Original file restored to the reviewed path.",
+                    Action::Cleanup=>"Backup removed. Verified comparison file kept.",
+                }.to_owned(),if action==Action::Copy{None}else{Some(entry.path.clone())}),
+                Err(e)=>(e,None),
+            };
+            *result.lock().unwrap()=Some(Outcome{message:message.clone(),removed});
+            WORKING.store(false,Relaxed);
+            winrust_ui::window::post(hwnd,COMPLETE,0,0);
+            crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,message);
+            winrust_ui::window::post(owner,crate::fm::live::MSG_RELOAD,0,0);
+        }).is_err(){WORKING.store(false,Relaxed);self.working=false;self.status="Could not start recovery operation.".into();}
+    }
+    fn draw_review(&self,c:&mut Canvas<'_>,f:&mut Frame<'_>,review:&Review){
+        let(w,h)=f.size;let cleanup=review.action==Action::Cleanup;
+        c.text_fit(if cleanup{"Permanently remove this backup?"}else{"Restore original file?"},Rect::new(20.0,12.0,w-40.0,38.0),Font::new(24.0,600),look::T1,Align::Start);
+        c.text_fit("Selected backup",Rect::new(20.0,56.0,w-40.0,23.0),look::BODY,look::T2,Align::Start);
+        let mut y=81.0;
+        for line in review_lines(&review.entry.path).unwrap_or_default(){
+            c.text_fit(&line,Rect::new(24.0,y,w-48.0,20.0),look::BODY,look::T1,Align::Start);y+=20.0;
+        }
+        c.text_fit(if cleanup{"Separate comparison file to keep"}else{"New unused destination path"},Rect::new(20.0,y+8.0,w-40.0,23.0),look::BODY,look::T2,Align::Start);y+=34.0;
+        for line in review_lines(&review.target).unwrap_or_default(){
+            c.text_fit(&line,Rect::new(24.0,y,w-48.0,20.0),look::BODY,look::T1,Align::Start);y+=20.0;
+        }
+        y+=12.0;
+        let lines=if cleanup{[
+            "Only this backup is removed (not sent to Recycle Bin).",
+            "The comparison file must have identical primary bytes and no named streams.",
+            "ACL, timestamps and other metadata are not compared.",
+            "Cancel if original metadata is important. Restore original preserves the object.",
+        ]}else{[
+            "The original file object will move; the backup name will disappear.",
+            "Only the same volume is supported. Existing names cannot be replaced.",
+            "The plan is not proof of completion; check both paths above.",
+            "Use Recover copy instead if you need to keep the backup.",
+        ]};
+        for line in lines{c.text_fit(line,Rect::new(20.0,y,w-40.0,23.0),look::BODY,look::T2,Align::Start);y+=23.0;}
+        button(c,f,BACK,Rect::new(20.0,h-46.0,110.0,32.0),"Cancel",Kind::Quiet);
+        button(c,f,CONFIRM,Rect::new(w-220.0,h-46.0,200.0,32.0),if cleanup{"Verify and remove"}else{"Restore original"},if cleanup{Kind::Danger}else{Kind::Accent});
+    }
+}
+impl App for Manager{
+    fn title(&self)->String{"Recovery Manager".into()}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
+    fn min_size(&self)->(f32,f32){(690.0,650.0)}
+    fn start(&mut self,h:isize){self.hwnd=h;ACTIVE_HWND.store(h,Relaxed)}
+    fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
+        let(w,h)=f.size;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        if let Some(review)=&self.review{self.draw_review(c,f,review);return}
+        c.text_fit("Recovery Manager",Rect::new(20.0,12.0,w-40.0,36.0),Font::new(24.0,600),look::T1,Align::Start);
+        c.text_fit(&self.dir.display().to_string(),Rect::new(20.0,49.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        let count=format!("{} files · {} recovery folders · {} unavailable{}",self.catalog.entries.len(),self.catalog.roots,self.catalog.omitted,if self.catalog.truncated{" · limited list"}else{""});
+        c.text_fit(&count,Rect::new(20.0,72.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        field::field_with(c,f,SEARCH,Rect::new(20.0,100.0,w-40.0,30.0),&mut self.search,"Find backup, original path hint, or type…",&FieldStyle::SEARCH);
+        if self.filtered.is_empty(){c.text_fit("No available recovery files here.",Rect::new(20.0,146.0,w-40.0,28.0),look::BODY,look::T2,Align::Start);}
+        for (row,&i) in self.filtered.iter().skip(self.page*ROWS).take(ROWS).enumerate(){
+            let e=&self.catalog.entries[i];let y=140.0+row as f32*45.0;
+            c.fill(Rect::new(20.0,y,w-40.0,42.0),6.0,look::CARD);
+            c.text_fit(&format!("{} · {}",e.kind,e.path.file_name().unwrap_or_default().to_string_lossy()),Rect::new(29.0,y+1.0,w-170.0,20.0),look::BODY,look::T1,Align::Start);
+            let detail=if e.hint.is_empty(){e.path.display().to_string()}else{format!("Plan hint: {}",e.hint)};
+            c.text_fit(&format!("{} · {}",crate::size_text(e.stamp.size),detail),Rect::new(29.0,y+21.0,w-170.0,18.0),look::BODY,look::T2,Align::Start);
+            button(c,f,ROW+row as Id,Rect::new(w-125.0,y+5.0,96.0,31.0),if self.selected==Some(i){"Selected"}else{"Select"},if self.selected==Some(i){Kind::Accent}else{Kind::Quiet});
+        }
+        if self.page>0{button(c,f,PREV,Rect::new(20.0,412.0,94.0,27.0),"Previous",Kind::Quiet);}
+        if self.page+1<self.pages(){button(c,f,NEXT,Rect::new(w-114.0,412.0,94.0,27.0),"Next",Kind::Quiet);}
+        c.text_fit(&format!("Page {} of {} · {} matches",self.page+1,self.pages(),self.filtered.len()),Rect::new(120.0,412.0,w-240.0,27.0),look::BODY,look::T2,Align::Center);
+        if let Some(i)=self.selected{
+            let e=&self.catalog.entries[i];
+            c.text_fit(&e.path.display().to_string(),Rect::new(20.0,445.0,w-270.0,25.0),look::BODY,look::T1,Align::Start);
+            button(c,f,PLAN,Rect::new(w-145.0,445.0,125.0,25.0),"Copy plan path",Kind::Quiet);
+            if !e.hint.is_empty(){button(c,f,HINT,Rect::new(w-244.0,445.0,94.0,25.0),"Copy hint",Kind::Quiet);}
+        }else{c.text_fit("Select a file to recover. Plan hints are not proof of completion.",Rect::new(20.0,445.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);}
+        field::field_with(c,f,TARGET,Rect::new(20.0,477.0,w-40.0,32.0),&mut self.target,"Full path outside recovery folders (new target or comparison file)",&FieldStyle::INPUT);
+        c.text_fit("Copy or restore: enter an unused path. Cleanup: enter an existing comparison file.",Rect::new(20.0,514.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Restore moves the original object; cleanup permanently removes only a verified backup.",Rect::new(20.0,537.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(&self.status,Rect::new(20.0,562.0,w-40.0,24.0),look::BODY,look::T1,Align::Start);
+        button(c,f,CLOSE,Rect::new(20.0,h-38.0,90.0,30.0),if self.working{"Hide"}else{"Close"},Kind::Quiet);
+        if self.selected.is_some()&&!self.target.text.trim().is_empty()&&!self.working{
+            button(c,f,CLEANUP,Rect::new(w-420.0,h-38.0,120.0,30.0),"Review cleanup",Kind::Quiet);
+            button(c,f,RESTORE,Rect::new(w-295.0,h-38.0,130.0,30.0),"Restore original",Kind::Quiet);
+            button(c,f,COPY,Rect::new(w-160.0,h-38.0,140.0,30.0),"Recover copy",Kind::Accent);
+        }
+    }
+    fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
+        if b!=Button::Left{return}
+        if self.review.is_some(){
+            match id{BACK=>self.review=None,CONFIRM=>{if let Some(review)=self.review.take(){self.start_work(review);}},_=>{}}
+            cx.invalidate();return
+        }
+        match id{
+            CLOSE=>cx.close_window(),
+            id if id==SEARCH+1=>{self.search.set_text("");self.refilter();},
+            PREV=>self.page=self.page.saturating_sub(1),
+            NEXT=>self.page=(self.page+1).min(self.pages()-1),
+            COPY=>self.begin(Action::Copy),
+            RESTORE=>self.begin(Action::Restore),
+            CLEANUP=>self.begin(Action::Cleanup),
+            HINT=>if let Some(i)=self.selected{cx.set_clipboard_text(&self.catalog.entries[i].hint);self.status="Plan hint requested on clipboard; verify before using it.".into();},
+            PLAN=>if let Some(i)=self.selected{
+                crate::shellmenu::copy_paths_text(self.hwnd as _,&[self.catalog.entries[i].plan.clone()]);
+                self.status="Plan path requested on clipboard. Open as text; planned paths are hints.".into();
+            },
+            id if (ROW..ROW+ROWS as Id).contains(&id)=>self.selected=self.filtered.get(self.page*ROWS+(id-ROW)as usize).copied(),
+            _=>{}
+        }
+        cx.invalidate();
+    }
+    fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){
+        if self.review.is_some(){return}
+        let now=self.now();match id{SEARCH=>self.search.mouse_down(x,cx.mods.shift,now),TARGET=>self.target.mouse_down(x,cx.mods.shift,now),_=>return};cx.invalidate();
+    }
+    fn drag(&mut self,id:Id,x:f32,_:f32,cx:&mut Cx){
+        if self.review.is_some(){return}
+        let now=self.now();match id{SEARCH=>self.search.mouse_drag(x,now),TARGET=>self.target.mouse_drag(x,now),_=>return};cx.invalidate();
+    }
+    fn release(&mut self,id:Id,_:&mut Cx){match id{SEARCH=>self.search.mouse_up(),TARGET=>self.target.mouse_up(),_=>{}}}
+    fn key(&mut self,vk:u32,m:Mods,cx:&mut Cx)->bool{
+        if vk==0x1b{if self.review.take().is_some(){cx.invalidate()}else{cx.close_window()}return true}
+        if self.review.is_some(){return false}
+        let now=self.now();
+        match cx.focus{
+            Some(SEARCH)=>{let ev=field::key(&mut self.search,cx,vk,m,now);if ev==Ev::Edited{self.refilter()}if ev.used(){cx.invalidate();return true}},
+            Some(TARGET)=>{let ev=field::key(&mut self.target,cx,vk,m,now);if ev.used(){cx.invalidate();return true}},
+            _=>{}
+        }
+        false
+    }
+    fn text(&mut self,s:&str,cx:&mut Cx){
+        if self.review.is_some(){return}
+        let now=self.now();
+        match cx.focus{Some(SEARCH)=>{field::text(&mut self.search,s,now);self.refilter()},Some(TARGET)=>field::text(&mut self.target,s,now),_=>return};
+        cx.invalidate()
+    }
+    fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){
+        if msg==COMPLETE{
+            let outcome=self.result.lock().unwrap().take();
+            if let Some(outcome)=outcome{
+                self.status=outcome.message;self.working=false;
+                if let Some(path)=outcome.removed{self.catalog.entries.retain(|e|e.path!=path);self.refilter();}
+            }
+            cx.invalidate();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn scratch(tag:&str)->PathBuf{
+        let p=std::env::temp_dir().join(format!("winrust-recovery-{tag}-{}",std::process::id()));
+        let _=fs::remove_dir_all(&p);fs::create_dir_all(&p).unwrap();p
+    }
+    #[test]
+    fn recognises_only_generated_names_and_rejects_unsafe_leaf_names(){
+        assert_eq!(root_kind(Path::new(REPLACEMENT)),Some(RootKind::Replacement));
+        assert_eq!(root_kind(Path::new("WinRust cross-volume source backup (42)")),Some(RootKind::Original));
+        for n in ["WinRust replacement backup (1)","WinRust replacement backup (10001)","WinRust replacement backups","backup"]{assert_eq!(root_kind(Path::new(n)),None);}
+        for n in ["x:stream","..","a.","CON.txt","LPT1","a/b","a\\b","a "]{assert!(!safe_name(n),"{n}");}
+        assert!(safe_name("report (2).txt"));
+    }
+    #[test]
+    fn scan_and_copy_never_overwrite_or_remove_original(){
+        let d=scratch("copy");let root=d.join(REPLACEMENT);let previous=root.join("previous");let incoming=root.join("incoming");
+        fs::create_dir_all(&previous).unwrap();fs::create_dir_all(&incoming).unwrap();
+        let f=previous.join("0001.file");fs::write(&f,b"old backup").unwrap();
+        fs::write(incoming.join("0002.file"),b"staged").unwrap();
+        fs::write(root.join("Recovery plan.txt"),format!("Source: C:\\fake\\incoming.txt\nDestination: C:\\fake\\original.txt\nPrevious destination: {}\nStaged incoming: {}\n",f.display(),incoming.join("0002.file").display())).unwrap();
+        let c=scan(&d).unwrap();assert_eq!(c.entries.len(),2);
+        let e=c.entries.iter().find(|e|e.path==f).unwrap();
+        assert_eq!(e.hint,"C:\\fake\\original.txt");
+        let target=d.join("restored.txt");recover(e,&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(),b"old backup");assert_eq!(fs::read(&f).unwrap(),b"old backup");
+        fs::write(&target,b"competing").unwrap();assert!(recover(e,&target).is_err());assert_eq!(fs::read(&target).unwrap(),b"competing");
+        assert!(recover(e,&root.join("bad.txt")).is_err());
+        fs::write(&f,b"changed contents").unwrap();assert!(recover(e,&d.join("new.txt")).is_err());assert!(!d.join("new.txt").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn multi_link_backup_is_not_offered_as_a_recovery_file(){
+        let d=scratch("hardlink");let root=d.join(REPLACEMENT);let previous=root.join("previous");
+        fs::create_dir_all(&previous).unwrap();fs::create_dir(root.join("incoming")).unwrap();
+        let f=previous.join("0001.file");fs::write(&f,b"linked").unwrap();
+        fs::hard_link(&f,d.join("other.txt")).unwrap();
+        let c=scan(&root).unwrap();assert!(c.entries.is_empty());assert!(c.omitted>0);
+        assert_eq!(fs::read(d.join("other.txt")).unwrap(),b"linked");
+        fs::remove_dir_all(d).unwrap();
+    }
+    fn sample(tag:&str)->(PathBuf,PathBuf,PathBuf){
+        let d=scratch(tag);let root=d.join(REPLACEMENT);
+        fs::create_dir_all(root.join("previous")).unwrap();fs::create_dir(root.join("incoming")).unwrap();
+        let file=root.join("previous/0001.file");fs::write(&file,b"backup data").unwrap();
+        (d,root,file)
+    }
+    fn get_entry(root:&Path,file:&Path)->Entry{
+        scan(root).unwrap().entries.into_iter().find(|e|e.path==file).unwrap()
+    }
+    fn stream_path(path:&Path)->PathBuf{
+        PathBuf::from(format!("{}:winrust-extra",path.display()))
+    }
+    #[test]
+    fn restore_moves_exact_original_object_and_keeps_named_stream(){
+        let(d,root,file)=sample("restore-original");
+        fs::write(stream_path(&file),b"alternate stream").unwrap();
+        let entry=get_entry(&root,&file);
+        let dest=d.join("restored.txt");
+        fs::write(&dest,b"competing arrival").unwrap();
+        assert!(restore_original(&entry,&dest).is_err());
+        assert_eq!(fs::read(&dest).unwrap(),b"competing arrival");
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        fs::remove_file(&dest).unwrap();
+        restore_original(&entry,&dest).expect("handle rename must succeed on the local NTFS runner");
+        assert!(!file.exists());
+        let after=replace_stamp(&dest).unwrap();
+        assert_eq!((after.volume,after.index),(entry.stamp.volume,entry.stamp.index));
+        assert_eq!(fs::read(&dest).unwrap(),b"backup data");
+        assert_eq!(fs::read(stream_path(&dest)).unwrap(),b"alternate stream");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn cleanup_requires_distinct_equal_comparison_and_preserves_other_entries(){
+        let(d,root,file)=sample("cleanup-verified");
+        let sibling=root.join("previous/0002.file");fs::write(&sibling,b"unrelated!").unwrap();
+        let entry=get_entry(&root,&file);
+        let peer=d.join("confirmed-copy.txt");
+        assert!(cleanup_verified(&entry,&peer).is_err(),"missing peer");
+        fs::write(&peer,b"backup DATA").unwrap();
+        assert!(cleanup_verified(&entry,&peer).is_err(),"same length, different bytes");
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        fs::write(&peer,b"backup data").unwrap();
+        assert!(cleanup_verified(&entry,&file).is_err(),"cannot compare to the backup itself");
+        assert!(cleanup_verified(&entry,&sibling).is_err(),"cannot use another recovery slot as the kept copy");
+        let lock=open_locked(&file).unwrap();
+        assert!(cleanup_verified(&entry,&peer).is_err(),"locked backup cannot be removed");
+        drop(lock);
+        cleanup_verified(&entry,&peer).expect("identical, unlinked primary-only files on a local NTFS volume");
+        assert!(!file.exists());assert_eq!(fs::read(&peer).unwrap(),b"backup data");
+        assert_eq!(fs::read(&sibling).unwrap(),b"unrelated!");
+        assert!(root.exists(),"no recursive purge, plan/root not removed");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn cleanup_refuses_named_streams_on_either_file(){
+        let(d,root,file)=sample("cleanup-ads");
+        let peer=d.join("copy.txt");fs::write(&peer,b"backup data").unwrap();
+        fs::write(stream_path(&peer),b"peer extra").unwrap();
+        let entry=get_entry(&root,&file);
+        assert!(cleanup_verified(&entry,&peer).is_err());
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        fs::remove_file(stream_path(&peer)).unwrap();
+        fs::write(stream_path(&file),b"original extra").unwrap();
+        let entry=get_entry(&root,&file);
+        assert!(cleanup_verified(&entry,&peer).is_err());
+        assert_eq!(fs::read(stream_path(&file)).unwrap(),b"original extra");
+        assert_eq!(fs::read(&peer).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn mutated_recovery_parent_refuses_restore_and_cleanup_even_for_same_file_object(){
+        let(d,root,file)=sample("changed-parent");
+        let entry=get_entry(&root,&file);
+        let old=root.join("old-previous");
+        fs::rename(root.join("previous"),&old).unwrap();
+        fs::create_dir(root.join("previous")).unwrap();
+        fs::rename(old.join("0001.file"),&file).unwrap();
+        let peer=d.join("copy.txt");fs::write(&peer,b"backup data").unwrap();
+        assert_eq!(replace_stamp(&file).unwrap().index,entry.stamp.index);
+        assert!(restore_original(&entry,&d.join("restore.txt")).is_err());
+        assert!(cleanup_verified(&entry,&peer).is_err());
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        assert!(!d.join("restore.txt").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn review_is_frozen_and_cancel_never_starts_mutation(){
+        let(d,root,file)=sample("review");
+        let peer=d.join("copy.txt");fs::write(&peer,b"backup data").unwrap();
+        let mut m=Manager::new(0,root.clone(),scan(&root).unwrap());
+        m.selected=Some(0);m.target.set_text(peer.to_str().unwrap());
+        m.begin(Action::Cleanup);
+        let review=m.review.as_ref().unwrap();
+        assert_eq!(review.target,peer);assert_eq!(review.entry.path,file);
+        m.target.set_text(d.join("elsewhere.txt").to_str().unwrap());
+        assert_eq!(m.review.as_ref().unwrap().target,peer,"edited fields cannot retarget a pending review");
+        // Even if a stale main-page event is delivered, confirmation is the only operation.
+        m.click(COPY,Button::Left,0.0,0.0,&mut Cx::default());
+        assert!(!m.working);assert!(m.review.is_some());assert!(file.exists());
+        m.click(BACK,Button::Left,0.0,0.0,&mut Cx::default());
+        assert!(m.review.is_none());assert!(!m.working);
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        assert_eq!(fs::read(&peer).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn original_recovery_only_lists_numbered_slots_and_can_recover_without_plan(){
+        let d=scratch("original");let root=d.join(ORIGINAL);fs::create_dir(&root).unwrap();
+        fs::write(root.join("0012.file"),b"original").unwrap();fs::write(root.join("unrelated.txt"),b"untouched").unwrap();
+        let c=scan(&root).unwrap();assert_eq!(c.entries.len(),1);assert_eq!(c.entries[0].kind,"Retained original");
+        recover(&c.entries[0],&d.join("restored.bin")).unwrap();
+        assert_eq!(fs::read(d.join("restored.bin")).unwrap(),b"original");
+        assert_eq!(fs::read(root.join("0012.file")).unwrap(),b"original");
+        fs::remove_dir_all(d).unwrap();
+    }
+}

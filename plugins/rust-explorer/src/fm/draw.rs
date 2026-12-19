@@ -495,20 +495,24 @@ impl Fm {
                 let cur = dir == d.root && !searching;
                 let hot = f.item(ID_DRIVE + i as Id, b);
                 f.hand();
-                f.tip(format!("{} \u{00B7} {}", tf!("{} из {}", "{} of {}", ja: "{} / {}", pt: "{} de {}", zh: "{} / {}", text::free_text(d.free), text::gb(d.total)), d.fs));
+                if d.kind==DriveKind::Net&&d.total==0{f.tip("Mapped network share");}else{f.tip(format!("{} \u{00B7} {}", tf!("{} из {}", "{} of {}", ja: "{} / {}", pt: "{} de {}", zh: "{} / {}", text::free_text(d.free), text::gb(d.total)), d.fs));}
                 let drop = matches!(&hl, Some(DropAt::Place(q)) if *q == d.root);
                 plate(c, b, cur, hot.hover, drop);
                 let icol = if cur { accent() } else { T3 };
                 c.icon(drive_glyph(d.kind), (b.x + 10.0 + 8.0, b.y + 8.0 + 8.0), 16.0, 1.9, icol, 0.0);
-                let name_w = b.w - 36.0 - 10.0 - if d.removable { 16.0 } else { 0.0 };
+                let name_w = b.w - 36.0 - 10.0 - if d.removable||d.kind==DriveKind::Net { 16.0 } else { 0.0 };
                 c.text_fit(&d.label, Rect::new(b.x + 36.0, b.y + 7.0, name_w, 18.0), BODY_M, if cur { T1 } else { T2 }, Align::Start);
-                if d.removable {
+                if d.removable||d.kind==DriveKind::Net {
                     let eb = Rect::new(b.x + b.w - 10.0 - 22.0 + 6.0, b.y + 7.0 - 2.0, 22.0, 22.0);
                     let eh = f.item(ID_EJECT + i as Id, eb);
                     f.hand();
-                    f.tip(t!("Извлечь", "Eject", ja: "取り出し", pt: "Ejetar", zh: "弹出"));
+                    f.tip(if d.kind==DriveKind::Net{"Disconnect network drive"}else{t!("Извлечь", "Eject", ja: "取り出し", pt: "Ejetar", zh: "弹出")});
                     c.fill(eb, 6.0, ink(0.08 * eh.hover));
-                    c.icon("M5 14h14L12 6zM5 18.5h14", (eb.cx(), eb.cy()), 13.0, 2.2, T2, 0.0);
+                    c.icon(if d.kind==DriveKind::Net{"M6 6l12 12M18 6L6 18"}else{"M5 14h14L12 6zM5 18.5h14"}, (eb.cx(), eb.cy()), 13.0, 2.2, T2, 0.0);
+                }
+                if d.kind==DriveKind::Net&&d.total==0{
+                    c.text_fit("Mapped network share",Rect::new(b.x+36.0,b.y+29.0,b.w-46.0,16.0),Font::new(11.5,400),T3,Align::Start);
+                    places_geo.push((b,d.root.clone()));continue
                 }
                 // the bar of how full it is, and the free space
                 let used = d.used_pct();
