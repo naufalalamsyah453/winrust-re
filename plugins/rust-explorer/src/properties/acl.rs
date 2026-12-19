@@ -485,18 +485,24 @@ impl AccessRight {
 }
 pub(super) struct AccessReport {
     pub(super) sid:String,
+    pub(super) named_user:Option<String>,
     pub(super) rights:Vec<AccessRight>,
     pub(super) null_dacl:bool,
 }
 impl AccessReport{
     pub(super) fn pages(&self)->usize{self.rights.len().div_ceil(7).max(1)}
     pub(super) fn copy_text(&self)->String{
-        let mut out=format!("Effective access (descriptor only)\r\nCurrent WinRust process SID: {}\r\n",self.sid);
+        let mut out=String::from("Effective access (descriptor only)\r\n");
+        if let Some(name)=&self.named_user{
+            out.push_str(&format!("Named user: {name}\r\nWindows S4U authorization context SID: {}\r\nEstimate, not the user's actual logon token. No interactive/elevated token or privilege evaluation.\r\n",self.sid));
+        }else{
+            out.push_str(&format!("Current WinRust process SID: {}\r\n",self.sid));
+        }
         if self.null_dacl{out.push_str("Null/absent DACL: no discretionary restriction.\r\n");}
         for right in &self.rights{
             out.push_str(&format!("{} (0x{:08X}): {}\r\n",right.label,right.mask,right.status()));
         }
-        out.push_str("Not an actual file-open test. Excludes mandatory integrity, central policy, shares, parent access, encryption and file locks. Other user/logon tokens are not evaluated.");
+        out.push_str("Not an actual file-open test. Excludes mandatory integrity, central policy, shares, parent access, encryption and file locks. Results apply only to the indicated authorization context.");
         out
     }
 }
@@ -576,7 +582,100 @@ fn check_access_bit(sd:&Local,token:&AccessToken,mask:u32)->Result<(bool,bool),S
     }
     Err("Windows privilege result exceeded the review buffer.".into())
 }
+// Named-user evaluation is deliberately an S4U-based estimate. Windows
+// must obtain group information via S4U; never fall back to SID-only,
+// guessed groups or a partial directory account lookup.
+use windows_sys::Win32::Security::Authorization::{
+    AUTHZ_RESOURCE_MANAGER_HANDLE,AUTHZ_CLIENT_CONTEXT_HANDLE,AUTHZ_RM_FLAG_NO_AUDIT,
+    AUTHZ_RM_FLAG_NO_CENTRAL_ACCESS_POLICIES,AUTHZ_REQUIRE_S4U_LOGON,
+    AUTHZ_ACCESS_REQUEST,AUTHZ_ACCESS_REPLY,AuthzContextInfoUserSid,
+    AuthzInitializeResourceManager,AuthzInitializeContextFromSid,AuthzGetInformationFromContext,
+    AuthzAccessCheck,AuthzFreeContext,AuthzFreeResourceManager,
+};
+struct AuthzManager(AUTHZ_RESOURCE_MANAGER_HANDLE);
+impl Drop for AuthzManager{
+    fn drop(&mut self){if !self.0.is_null(){unsafe{AuthzFreeResourceManager(self.0);}}}
+}
+impl AuthzManager{
+    fn new()->Result<Self,String>{
+        let mut handle=std::ptr::null_mut();
+        let ok=unsafe{AuthzInitializeResourceManager(AUTHZ_RM_FLAG_NO_AUDIT|AUTHZ_RM_FLAG_NO_CENTRAL_ACCESS_POLICIES,
+            None,None,None,std::ptr::null(),&mut handle)};
+        if ok==0||handle.is_null(){return Err(format!("Windows authorization manager unavailable: {}",std::io::Error::last_os_error()))}
+        Ok(Self(handle))
+    }
+}
+struct AuthzClient(AUTHZ_CLIENT_CONTEXT_HANDLE);
+impl Drop for AuthzClient{
+    fn drop(&mut self){if !self.0.is_null(){unsafe{AuthzFreeContext(self.0);}}}
+}
+// Drop the context before its manager; both are created and used entirely
+// inside the checking worker. The application never obtains a logon session
+// token for impersonation or executes an operation as the named user.
+struct NamedAccessContext{client:AuthzClient,_manager:AuthzManager}
+pub(super) fn effective_account_candidate(account:&Account)->bool{
+    account.kind=="User"&&sid_bytes(&account.sid).is_some()
+}
+impl NamedAccessContext{
+    fn from_account(account:&Account)->Result<Self,String>{
+        if !effective_account_candidate(account){return Err("Choose a resolved Windows user. A group alone does not identify a user's access context.".into())}
+        let sid=sid_bytes(&account.sid).ok_or("Unsupported account SID.")?;
+        let mut aligned=vec![0u32;sid.len().div_ceil(4)];
+        unsafe{std::ptr::copy_nonoverlapping(sid.as_ptr(),aligned.as_mut_ptr().cast::<u8>(),sid.len());}
+        let manager=AuthzManager::new()?;
+        let mut handle=std::ptr::null_mut();
+        let identifier=windows_sys::Win32::Foundation::LUID{LowPart:0,HighPart:0};
+        let ok=unsafe{AuthzInitializeContextFromSid(AUTHZ_REQUIRE_S4U_LOGON,aligned.as_mut_ptr().cast(),manager.0,
+            std::ptr::null(),identifier,std::ptr::null(),&mut handle)};
+        if ok==0||handle.is_null(){
+            return Err(format!("Windows could not obtain the user's S4U group context: {}. No estimated rights are available.",std::io::Error::last_os_error()))
+        }
+        let result=Self{client:AuthzClient(handle),_manager:manager};
+        if result.sid()?!=account.sid{return Err("Windows authorization context has a different SID. No result shown.".into())}
+        Ok(result)
+    }
+    fn sid(&self)->Result<String,String>{
+        use windows_sys::Win32::Security::TOKEN_USER;
+        let mut len=0u32;
+        unsafe{AuthzGetInformationFromContext(self.client.0,AuthzContextInfoUserSid,0,&mut len,std::ptr::null_mut());}
+        if len==0||len>65536||(len as usize)<size_of::<TOKEN_USER>(){return Err("Windows could not verify the evaluated user SID.".into())}
+        let mut data=vec![0usize;(len as usize).div_ceil(size_of::<usize>())];
+        if unsafe{AuthzGetInformationFromContext(self.client.0,AuthzContextInfoUserSid,len,&mut len,data.as_mut_ptr().cast())}==0||
+            (len as usize)<size_of::<TOKEN_USER>(){return Err("Evaluated user SID unavailable.".into())}
+        let user=unsafe{&*data.as_ptr().cast::<TOKEN_USER>()};
+        descriptor_sid(user.User.Sid).filter(|sid|sid.len()<=96).ok_or("Unsupported evaluated user SID.".into())
+    }
+    fn check(&self,sd:&Local,mask:u32)->Result<(bool,bool),String>{
+        // Only specific rights and supported standard ACEs reach this call.
+        // Authz does not receive generic file masks or an object hierarchy.
+        let request=AUTHZ_ACCESS_REQUEST{DesiredAccess:mask,..Default::default()};
+        let mut granted=0u32;let mut sacl=0u32;let mut error=u32::MAX;
+        let mut reply=AUTHZ_ACCESS_REPLY{ResultListLength:1,GrantedAccessMask:&mut granted,
+            SaclEvaluationResults:&mut sacl,Error:&mut error};
+        let ok=unsafe{AuthzAccessCheck(0,self.client.0,&request,std::ptr::null_mut(),sd.0,
+            std::ptr::null(),0,&mut reply,std::ptr::null_mut())};
+        if ok==0{return Err(format!("Windows could not evaluate right 0x{mask:08X}: {}",std::io::Error::last_os_error()))}
+        // Authz's per-result error (not the API return) distinguishes denied
+        // access from a failed evaluation. We ask one specific access bit.
+        match error{
+            0 if granted&mask==mask=>Ok((true,false)),
+            5 if granted&mask==0=>Ok((false,false)),
+            _=>Err(format!("Windows returned an unavailable authorization result for right 0x{mask:08X} (error {error}).")),
+        }
+    }
+}
 pub(super) fn effective_current(path:&Path,expected:&Snapshot)->Result<AccessReport,String>{
+    let (token,sid)=current_access_token()?;
+    evaluate_effective(path,expected,sid,None,|sd,mask|check_access_bit(sd,&token,mask))
+}
+pub(super) fn effective_named(path:&Path,expected:&Snapshot,account:&Account)->Result<AccessReport,String>{
+    // May consult a domain. Complete context creation first, without holding
+    // no-delete locks or file handles during account/group resolution.
+    let context=NamedAccessContext::from_account(account)?;
+    evaluate_effective(path,expected,account.sid.clone(),Some(account.name.clone()),|sd,mask|context.check(sd,mask))
+}
+fn evaluate_effective(path:&Path,expected:&Snapshot,sid:String,named_user:Option<String>,
+    mut check:impl FnMut(&Local,u32)->Result<(bool,bool),String>)->Result<AccessReport,String>{
     let (target,live,_locks)=super::versions::target(path)?;
     if identity(&live)?!=expected.identity{return Err("Selected item changed. Refresh Properties.".into())}
     // No WRITE_DAC, WRITE_OWNER, data access or privilege enablement.
@@ -584,16 +683,18 @@ pub(super) fn effective_current(path:&Path,expected:&Snapshot)->Result<AccessRep
     let (now,sd)=read_security(&file)?;
     if !expected.same(&now)||identity(&live)?!=now.identity{return Err("Item permissions changed. Refresh Properties.".into())}
     if !effective_supported(&now){return Err("Advanced, generic or unsupported ACL rules cannot be evaluated safely in this view.".into())}
-    let (token,sid)=current_access_token()?;
+    if named_user.is_some()&&now.entries.iter().any(|a|a.sid=="S-1-5-10"&&a.flags&8==0){
+        return Err("An effective SELF principal needs an object-specific authorization context; no named-user result is available.".into())
+    }
     let mut rights=Vec::new();
     for (mask,label) in effective_rights(now.identity.attributes&0x10!=0){
-        let (granted,privilege)=check_access_bit(&sd,&token,mask)?;
+        let (granted,privilege)=check(&sd,mask)?;
         rights.push(AccessRight{label,mask,granted,privilege});
     }
     // The snapshot evaluated was the same descriptor returned by GetSecurityInfo.
     // Refuse stale results if a concurrent ACL edit is observed.
     if !now.same(&snapshot(&file)?){return Err("Permissions changed during the check. Refresh Properties.".into())}
-    Ok(AccessReport{sid,rights,null_dacl:now.acl.is_none()})
+    Ok(AccessReport{sid,named_user,rights,null_dacl:now.acl.is_none()})
 }
 
 fn fixed_ntfs_file(file: &File, id: Identity) -> bool {
@@ -1188,6 +1289,55 @@ mod tests {
         assert!(derive_enable_acl(&child,&creator).is_none());
         assert!(derive_enable_acl(&acl_of(&[(0,0x10,1,20)]),&parent).is_none());
         assert!(derive_enable_acl(&child,&acl_of(&[(0,1,1,21);33])).is_none());
+    }
+
+    #[test] fn authorization_context_checks_exact_sid_and_individual_rights(){
+        use windows_sys::Win32::Security::Authorization::{AuthzInitializeContextFromToken,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW};
+        // This token-backed context is test-only; the named-user production
+        // path must always require S4U, never substitute the current token.
+        let (token,sid)=current_access_token().unwrap();
+        let manager=AuthzManager::new().unwrap();let mut handle=std::ptr::null_mut();
+        let identifier=windows_sys::Win32::Foundation::LUID{LowPart:0,HighPart:0};
+        assert_ne!(unsafe{AuthzInitializeContextFromToken(0,token.0,manager.0,std::ptr::null(),identifier,
+            std::ptr::null(),&mut handle)},0,"{}",std::io::Error::last_os_error());
+        let context=NamedAccessContext{client:AuthzClient(handle),_manager:manager};
+        assert_eq!(context.sid().unwrap(),sid);
+        let descriptor=|s:&str|{
+            let text=winrust_common::wide(s);let mut raw=std::ptr::null_mut();
+            assert_ne!(unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(),SDDL_REVISION_1,&mut raw,std::ptr::null_mut())},0);
+            Local(raw.cast())
+        };
+        let desc=descriptor(&format!("O:{sid}G:SYD:(D;;0x2;;;{sid})(A;;0x3;;;{sid})"));
+        assert_eq!(context.check(&desc,1).unwrap(),(true,false));
+        assert_eq!(context.check(&desc,2).unwrap(),(false,false));
+        let group_grant=descriptor(&format!("O:{sid}G:SYD:(A;;0x1;;;WD)"));
+        assert_eq!(context.check(&group_grant,1).unwrap(),(true,false));
+        assert_eq!(context.check(&group_grant,2).unwrap(),(false,false));
+        let group=Account{name:"Group fixture".into(),kind:"Group",sid:sid.clone()};
+        assert!(!effective_account_candidate(&group));
+        assert!(NamedAccessContext::from_account(&group).is_err());
+        let user=Account{name:"Current test user".into(),kind:"User",sid:sid.clone()};
+        assert!(effective_account_candidate(&user));
+        let report=AccessReport{sid:sid.clone(),named_user:Some(user.name.clone()),null_dacl:false,
+            rights:vec![AccessRight{label:"Write data",mask:2,granted:false,privilege:false}]};
+        let copied=report.copy_text();
+        assert!(copied.contains("S4U authorization context SID"));assert!(copied.contains(&sid));
+        assert!(copied.contains("not the user's actual logon token"));assert!(copied.contains("Not granted"));
+        // Some local/domain CI environments prohibit S4U. Test the real
+        // path when available; otherwise require its explicit unavailable
+        // error rather than evaluating an incomplete or different context.
+        match NamedAccessContext::from_account(&user){
+            Ok(named)=>{
+                assert_eq!(named.sid().unwrap(),sid);
+                assert_eq!(named.check(&desc,1).unwrap(),(true,false));
+                assert_eq!(named.check(&desc,2).unwrap(),(false,false));
+            }
+            Err(e)=>{
+                assert!(e.contains("could not obtain the user's S4U group context"),"{e}");
+                eprintln!("S4U not available on this test runner; named-user result correctly unavailable: {e}");
+            }
+        }
     }
 
     #[test] fn effective_access_uses_real_token_and_distinguishes_null_from_empty(){

@@ -64,6 +64,8 @@ const ACL_EFFECTIVE:Id=186;
 const ACL_EFFECTIVE_PREV:Id=187;
 const ACL_EFFECTIVE_NEXT:Id=188;
 const ACL_EFFECTIVE_COPY:Id=189;
+const ACL_EFFECTIVE_CURRENT:Id=190;
+const ACL_EFFECTIVE_USER:Id=191;
 const ACL_EFFECTIVE_MESSAGE:u32=0x8000+58;
 const SHARE_MESSAGE:u32=0x8000+54;
 const VERSION_COPY:Id=170;
@@ -210,7 +212,7 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),DenyReview(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize}}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),DenyReview(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveChoice,EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize}}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 type EffectiveLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::AccessReport,String>>>>;
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
@@ -229,18 +231,18 @@ impl VersionChoice{
 struct VersionEdit{choice:VersionChoice,name:TextField}
 enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>),HistoryDone(Result<String,String>,file_history::View)}
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<size_scan::View>,scan_worker:Option<std::sync::Arc<size_scan::Worker>>,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_owner_mode:bool,acl_deny_mode:bool,acl_lookup:Option<AccountLookup>,effective_lookup:Option<EffectiveLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_owner_mode:bool,acl_deny_mode:bool,acl_effective_mode:bool,acl_lookup:Option<AccountLookup>,effective_lookup:Option<EffectiveLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
 
 impl Props{
     fn new(path:PathBuf)->Self{
         let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scan_worker:None,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_owner_mode:false,acl_deny_mode:false,acl_lookup:None,effective_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_owner_mode:false,acl_deny_mode:false,acl_effective_mode:false,acl_lookup:None,effective_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
         p.refresh();p
     }
     fn refresh(&mut self){
         self.stop_scan();self.scan=None;
         self.meta=std::fs::symlink_metadata(&self.path).ok();
-        self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;self.acl_edit=None;self.acl_owner_mode=false;self.acl_deny_mode=false;
+        self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;self.acl_edit=None;self.acl_owner_mode=false;self.acl_deny_mode=false;self.acl_effective_mode=false;
         self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&EDITABLE_FLAGS);self.flags=self.original_flags;
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=acl::inspect(&self.path);self.share_generation=self.share_generation.wrapping_add(1);self.sharing=ShareState::Idle;self.share_edit=None;
@@ -437,12 +439,26 @@ impl Props{
     fn start_effective_access(&mut self,cx:&mut Cx){
         if !self.can_effective_access(){return}
         if self.effective_lookup.is_some(){cx.toast("A previous access check is still finishing. Try again shortly.",None);return}
+        self.acl_owner_mode=false;self.acl_deny_mode=false;self.acl_effective_mode=false;
+        self.acl_edit=Some(AclState::EffectiveChoice);cx.invalidate();
+    }
+    fn choose_effective_user(&mut self,cx:&mut Cx){
+        if !matches!(&self.acl_edit,Some(AclState::EffectiveChoice)){return}
+        self.acl_owner_mode=false;self.acl_deny_mode=false;self.acl_effective_mode=true;
+        self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+    }
+    fn launch_effective(&mut self,account:Option<acl::Account>,cx:&mut Cx){
+        if !self.can_effective_access(){return}
+        if self.effective_lookup.is_some(){cx.toast("A previous access check is still finishing. Try again shortly.",None);return}
         let Ok(expected)=&self.security else{return};
         let expected=expected.clone();let path=self.path.clone();let hwnd=cx.hwnd();
         let slot:EffectiveLookup=std::sync::Arc::new(std::sync::Mutex::new(None));
         let worker=slot.clone();
         let spawned=std::thread::Builder::new().name("winrust-effective-access".into()).spawn(move||{
-            let result=acl::effective_current(&path,&expected);
+            let result=match account{
+                Some(account)=>acl::effective_named(&path,&expected,&account),
+                None=>acl::effective_current(&path,&expected),
+            };
             if let Ok(mut cell)=worker.lock(){*cell=Some(result);}
             // Wake only. No raw allocation is sent to a possibly closed dialog.
             unsafe{windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as *mut _,ACL_EFFECTIVE_MESSAGE,0,0);}
@@ -469,7 +485,7 @@ impl Props{
         if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
         let Some(index)=self.acl_row(row)else{return};
         let Ok(snapshot)=&self.security else{return};
-        self.acl_owner_mode=false;self.acl_deny_mode=false;
+        self.acl_owner_mode=false;self.acl_deny_mode=false;self.acl_effective_mode=false;
         if snapshot.entries.get(index).is_some_and(|a|a.is_deny()){
             match acl::DenyEdit::begin_existing(&self.path,snapshot,index){
                 Ok(edit)=>{self.acl_edit=Some(AclState::DenyReview(edit));cx.invalidate();}
@@ -488,7 +504,7 @@ impl Props{
     fn add_acl(&mut self,cx:&mut Cx){
         if !self.can_add_acl(){return}
         if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
-        self.acl_owner_mode=false;self.acl_deny_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+        self.acl_owner_mode=false;self.acl_deny_mode=false;self.acl_effective_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
     }
     fn can_add_deny(&self)->bool{
         self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_add_deny())
@@ -496,7 +512,7 @@ impl Props{
     fn choose_deny(&mut self,cx:&mut Cx){
         if !self.can_add_deny(){return}
         if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
-        self.acl_owner_mode=false;self.acl_deny_mode=true;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+        self.acl_owner_mode=false;self.acl_deny_mode=true;self.acl_effective_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
     }
     fn review_deny(&mut self,remove:bool,cx:&mut Cx){
         if !matches!(&self.acl_edit,Some(AclState::DenyReview(_))){return}
@@ -519,7 +535,7 @@ impl Props{
     fn choose_owner(&mut self,cx:&mut Cx){
         if !self.can_change_owner(){return}
         if self.dirty(){cx.toast("Apply or refresh pending properties before changing the owner.",None);return}
-        self.acl_owner_mode=true;self.acl_deny_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+        self.acl_owner_mode=true;self.acl_deny_mode=false;self.acl_effective_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
     }
     fn can_disable_inheritance(&self)->bool{
         self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_disable_inheritance())
@@ -573,6 +589,7 @@ impl Props{
         let Some(AclState::Sid(field))=&self.acl_edit else{return};
         let query=field.text.trim().to_owned();
         if query.starts_with("S-") {
+            if self.acl_effective_mode{cx.toast("Search for an exact Windows user name to evaluate its account context.",None);return}
             if self.acl_deny_mode{cx.toast("For a new or stronger Deny, search for the exact Windows user name.",None);return}
             if self.acl_owner_mode{cx.toast("Choose a resolvable account name or the current WinRust account for ownership.",None);return}
             self.begin_add_sid(&query,cx);return
@@ -594,7 +611,7 @@ impl Props{
         self.acl_edit=Some(AclState::Looking(query));cx.invalidate();
     }
     fn current_acl_account(&mut self,cx:&mut Cx){
-        if self.acl_deny_mode||!matches!(&self.acl_edit,Some(AclState::Sid(_))){return}
+        if self.acl_deny_mode||self.acl_effective_mode||!matches!(&self.acl_edit,Some(AclState::Sid(_))){return}
         match acl::process_account(){
             Ok(account)=>{self.acl_edit=Some(AclState::Account(account));cx.invalidate();}
             Err(e)=>cx.toast(e,None),
@@ -602,7 +619,10 @@ impl Props{
     }
     fn use_acl_account(&mut self,cx:&mut Cx){
         let Some(AclState::Account(account))=&self.acl_edit else{return};
-        if self.acl_owner_mode{
+        if self.acl_effective_mode{
+            if !acl::effective_account_candidate(account){cx.toast("Choose a Windows user. A group alone is not a user access context.",None);return}
+            let account=account.clone();self.launch_effective(Some(account),cx);
+        }else if self.acl_owner_mode{
             let account=account.clone();
             let Ok(snapshot)=&self.security else{return};
             match acl::OwnerEdit::begin(&self.path,snapshot,account){
@@ -759,16 +779,16 @@ impl App for Props{
         // Read the selected item type before borrowing the account input mutably.
         let owner_folder=self.folder();
         if let Some(AclState::Sid(sid))=&mut self.acl_edit{
-            c.text_fit(if self.acl_owner_mode{if owner_folder{"Choose a new folder owner"}else{"Choose a new file owner"}}else if self.acl_deny_mode{"Choose the user to restrict"}else{"Choose who gets access"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(if self.acl_owner_mode{if owner_folder{"Choose a new folder owner"}else{"Choose a new file owner"}}else if self.acl_deny_mode{"Choose the user to restrict"}else if self.acl_effective_mode{"Choose the user to evaluate"}else{"Choose who gets access"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit(if self.acl_deny_mode{"Exact Windows user name"}else if self.acl_owner_mode{"Windows account or group"}else{"Windows account, group, or exact SID"},Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
-            field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,if self.acl_deny_mode{r"PC\username or DOMAIN\username"}else if self.acl_owner_mode{r"PC\username or DOMAIN\group"}else{r"PC\username, DOMAIN\group, or S-1-…"});
+            c.text_fit(if self.acl_deny_mode||self.acl_effective_mode{"Exact Windows user name"}else if self.acl_owner_mode{"Windows account or group"}else{"Windows account, group, or exact SID"},Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,if self.acl_deny_mode||self.acl_effective_mode{r"PC\username or DOMAIN\username"}else if self.acl_owner_mode{r"PC\username or DOMAIN\group"}else{r"PC\username, DOMAIN\group, or S-1-…"});
             c.text_fit("A qualified name avoids choosing the wrong account.",Rect::new(16.0,181.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             c.text_fit("Windows may look up names in connected domains.",Rect::new(16.0,207.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
-            if !self.acl_deny_mode{button(c,f,ACL_CURRENT,Rect::new(16.0,249.0,192.0,32.0),"Current WinRust account",Kind::Quiet);}
-            c.text_fit(if self.acl_deny_mode{"New or stronger Deny rules are for another verified user."}else if self.acl_owner_mode{"Windows decides whether you may assign this owner."}else{"Manual SID entry does not verify an account name."},Rect::new(16.0,293.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            if !self.acl_deny_mode&&!self.acl_effective_mode{button(c,f,ACL_CURRENT,Rect::new(16.0,249.0,192.0,32.0),"Current WinRust account",Kind::Quiet);}
+            c.text_fit(if self.acl_effective_mode{"Windows must obtain this user's group context."}else if self.acl_deny_mode{"New or stronger Deny rules are for another verified user."}else if self.acl_owner_mode{"Windows decides whether you may assign this owner."}else{"Manual SID entry does not verify an account name."},Rect::new(16.0,293.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-224.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
-            let search=if !self.acl_owner_mode&&!self.acl_deny_mode&&sid.text.trim().starts_with("S-"){"Review SID"}else{"Find account"};
+            let search=if !self.acl_owner_mode&&!self.acl_deny_mode&&!self.acl_effective_mode&&sid.text.trim().starts_with("S-"){"Review SID"}else{"Find account"};
             button(c,f,ACL_REVIEW_ADD,Rect::new(w-120.0,h-46.0,104.0,30.0),search,Kind::Accent);
             return
         }
@@ -795,19 +815,33 @@ impl App for Props{
             for (i,line) in account.sid.as_bytes().chunks(48).enumerate(){
                 c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,226.0+i as f32*20.0,w-32.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
             }
-            c.text_fit(if account.kind=="Process token user"{"This may differ from your signed-in account after elevation."}else if self.acl_owner_mode{"Verify this identity before reviewing the owner change."}else if self.acl_deny_mode{"Verify this identity before choosing denied rights."}else{"Verify this identity before choosing its allowed rights."},Rect::new(16.0,281.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit(if account.kind=="Process token user"{"This may differ from your signed-in account after elevation."}else if self.acl_owner_mode{"Verify this identity before reviewing the owner change."}else if self.acl_deny_mode{"Verify this identity before choosing denied rights."}else if self.acl_effective_mode{"Verify this identity before evaluating its group context."}else{"Verify this identity before choosing its allowed rights."},Rect::new(16.0,281.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
-            if !self.acl_deny_mode||acl::deny_account_candidate(account){
-                button(c,f,ACL_USE_ACCOUNT,Rect::new(w-134.0,h-46.0,118.0,30.0),if self.acl_owner_mode{"Review change"}else{"Choose rights"},Kind::Accent);
+            if (!self.acl_deny_mode||acl::deny_account_candidate(account))&&(!self.acl_effective_mode||acl::effective_account_candidate(account)){
+                button(c,f,ACL_USE_ACCOUNT,Rect::new(w-134.0,h-46.0,118.0,30.0),if self.acl_effective_mode{"Check access"}else if self.acl_owner_mode{"Review change"}else{"Choose rights"},Kind::Accent);
             }else{
-                c.text_fit("Only ordinary user accounts are supported for new Deny rules.",Rect::new(16.0,309.0,w-32.0,25.0),Font::new(12.0,400),look::T2,Align::Start);
+                c.text_fit(if self.acl_effective_mode{"Choose a user; a group alone has no user access context."}else{"Only ordinary user accounts are supported for new Deny rules."},Rect::new(16.0,309.0,w-32.0,25.0),Font::new(12.0,400),look::T2,Align::Start);
             }
+            return
+        }
+        if matches!(&self.acl_edit,Some(AclState::EffectiveChoice)){
+            c.text_fit("Check effective access",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.fill(Rect::new(12.0,91.0,w-24.0,100.0),8.0,look::CARD);
+            c.text_fit("Use the current process token and its actual groups.",Rect::new(20.0,100.0,w-40.0,23.0),look::BODY,look::T2,Align::Start);
+            button(c,f,ACL_EFFECTIVE_CURRENT,Rect::new(20.0,138.0,w-40.0,35.0),"Current WinRust account",Kind::Accent);
+            c.fill(Rect::new(12.0,204.0,w-24.0,124.0),8.0,look::CARD);
+            c.text_fit("Estimate access for a local or domain Windows user.",Rect::new(20.0,212.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Requires an available Windows account group context.",Rect::new(20.0,240.0,w-40.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_EFFECTIVE_USER,Rect::new(20.0,274.0,w-40.0,35.0),"Another Windows user…",Kind::Quiet);
+            c.text_fit("Read-only check. Permissions are not changed.",Rect::new(16.0,342.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             return
         }
         if matches!(&self.acl_edit,Some(AclState::EffectiveLoading)){
             c.text_fit("Checking effective access…",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,53.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("Windows is evaluating the current WinRust process token.",Rect::new(16.0,103.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(if self.acl_effective_mode{"Windows is obtaining the user's authorization context."}else{"Windows is evaluating the current WinRust process token."},Rect::new(16.0,103.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
             c.text_fit("No permissions or file contents are changed.",Rect::new(16.0,140.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             return
@@ -830,9 +864,10 @@ impl App for Props{
             return
         }
         if let Some(AclState::Effective{report,page})=&self.acl_edit{
-            c.text_fit("Effective access · ACL review",Rect::new(16.0,10.0,w-32.0,34.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(if report.named_user.is_some(){"Effective access · User estimate"}else{"Effective access · ACL review"},Rect::new(16.0,10.0,w-32.0,34.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,46.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
-            c.text_fit(if report.null_dacl{"Current WinRust process · Null or absent DACL"}else{"Current WinRust process token"},Rect::new(16.0,72.0,w-32.0,21.0),look::BODY,look::T2,Align::Start);
+            let account=report.named_user.as_ref().map_or_else(||"Current WinRust process token".to_owned(),|name|format!("S4U: {name}"));
+            c.text_fit(&account,Rect::new(16.0,72.0,w-32.0,21.0),look::BODY,look::T2,Align::Start);
             for (i,line) in report.sid.as_bytes().chunks(48).enumerate(){
                 c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,94.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
             }
@@ -845,7 +880,7 @@ impl App for Props{
             if *page>0{button(c,f,ACL_EFFECTIVE_PREV,Rect::new(12.0,302.0,78.0,26.0),"Previous",Kind::Quiet);}
             if *page+1<report.pages(){button(c,f,ACL_EFFECTIVE_NEXT,Rect::new(w-90.0,302.0,78.0,26.0),"Next",Kind::Quiet);}
             c.text_fit(&format!("{} / {}",*page+1,report.pages()),Rect::new(96.0,302.0,w-192.0,26.0),look::BODY,look::T2,Align::Center);
-            c.text_fit("ACL result only; not an actual file-open test.",Rect::new(16.0,335.0,w-32.0,22.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit(if report.null_dacl{"Null/absent DACL: no discretionary restriction."}else if report.named_user.is_some(){"S4U estimate, not the user's actual logon token."}else{"ACL result only; not an actual file-open test."},Rect::new(16.0,335.0,w-32.0,22.0),Font::new(12.0,400),look::T2,Align::Start);
             c.text_fit("Excludes integrity, policy, shares, path, encryption and locks.",Rect::new(16.0,357.0,w-32.0,22.0),Font::new(11.0,400),look::T2,Align::Start);
             button(c,f,ACL_EFFECTIVE_COPY,Rect::new(16.0,h-46.0,118.0,30.0),"Copy result",Kind::Quiet);
             button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Close",Kind::Accent);
@@ -1096,6 +1131,8 @@ impl App for Props{
                 ACL_DENY_REVIEW=>self.review_deny(false,cx),
                 ACL_DENY_REMOVE=>self.review_deny(true,cx),
                 ACL_DENY_CONFIRM=>self.save_deny(cx),
+                ACL_EFFECTIVE_CURRENT=>{if matches!(&self.acl_edit,Some(AclState::EffectiveChoice)){self.launch_effective(None,cx);}},
+                ACL_EFFECTIVE_USER=>self.choose_effective_user(cx),
                 ACL_EFFECTIVE_PREV=>{if let Some(AclState::Effective{page,..})=&mut self.acl_edit{*page=page.saturating_sub(1);cx.invalidate();}},
                 ACL_EFFECTIVE_NEXT=>{if let Some(AclState::Effective{report,page})=&mut self.acl_edit{*page=(*page+1).min(report.pages()-1);cx.invalidate();}},
                 ACL_EFFECTIVE_COPY=>{if let Some(AclState::Effective{report,..})=&self.acl_edit{cx.set_clipboard_text(report.copy_text());}},
