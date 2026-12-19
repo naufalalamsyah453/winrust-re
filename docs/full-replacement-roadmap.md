@@ -303,6 +303,30 @@ release version or replace the signed latest release before the gates pass.
   does not yet create folders or browse virtual namespaces. Real visual/keyboard
   checks remain.
 
+### Cross-cutting P0 usability gate
+
+- [ ] Review WinRust dialogs for clear purpose, understandable labels, primary
+  actions, read-only/unavailable status, administrator requirements and
+  accessible keyboard navigation rather than raw registry terminology.
+  Preserve shared WinRust theme, spacing, buttons, DPI scaling, native UAC and
+  supported system fallback boundaries. No imitation of Windows dialog artwork.
+  Initial increment: Properties uses a Permissions tab, readable file/folder
+  ACE right summaries (not effective-access calculation), Direct/Inherited
+  origin, clear Add permission review and advanced raw SDDL for diagnostics.
+  System Properties (sysdm.cpl replacement) uses shorter navigation labels with
+  explanatory section headings, explicit policy-blocked/unknown states,
+  read-only remote status, contextual administrator requirements, current-user
+  versus all-users environment variable scope, labelled name/value inputs and
+  plain-language literal/expand reference selection. No privilege or backend
+  behavior changes in this UI increment.
+  Next: real desktop screenshots at small/default and mixed-DPI sizes,
+  keyboard/focus/error testing; audit MSConfig/System Configuration routing and
+  coverage (standalone WinRust implementation not confirmed), other native
+  control-panel replacements and confusing dialogs. Keep unsupported functions
+  visibly unavailable or explicit Windows fallback; never silently change boot
+  configuration or services. Do not mark a replacement as complete until its
+  features and safe privilege behavior are verified.
+
 ## P1 — settings and desktop shell (after v0.8.35)
 - [ ] Third-party Windows notifications (supported identity/permission path).
 - [ ] Emoji/GIF input picker, hotkey.
@@ -330,7 +354,7 @@ release version or replace the signed latest release before the gates pass.
 - [ ] Font viewer/settings, lightweight image editor.
 
 ## Gates before v0.8.35 release
-- [ ] Complete all ten P0 implementation groups and their manual acceptance matrix; P1–P3 remain follow-up work.
+- [ ] Complete all P0 implementation groups, the cross-cutting usability gate and manual acceptance matrix; P1–P3 remain follow-up work.
 - [ ] Windows CI builds and tests all crates, no publishing during development.
 - [ ] Manual clean Windows 11 VM install/upgrade/uninstall/rollback and reboot.
 - [ ] Real device/network and accessibility checks where required.
@@ -356,6 +380,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Recovery Manager | From More in the parent or recovery folder, inspect previous/incoming and retained-original slots, search hints, copy plan/hint text, recover a file to an explicit unused path. Verify original and recovered bytes, refusal of an existing output, changed/replaced source and slot folder, links, missing/partial plan, virtual folders and a failed copy. Confirm/cancel exact reviewed paths; restore one original on same volume and verify identity and named streams. Cleanup requires a distinct equal comparison copy outside recovery; test equal-length mismatch, locked source, missing copy, named streams on either file, and retained sibling/plan. No recursive or automated purge, metadata not compared. |
 | Large folder merge | Use scratch trees around 1,024, 10,000 and 42,807 files including many subfolders, large files, duplicate leaf names, matching folders, and mixed conflicts. Record scan/staging/verification/finalization times and peak memory, search for paths, test filtered Keep/Replace and page navigation, and verify byte/item counts and recovery maps. Test changed siblings and ancestors, late arrivals, cancellation during staging, rollback and cap/path-budget refusal. No publishing until physical-volume and real desktop checks pass. |
 | Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count and clear-queue. Modify a waiting source or replace its destination directory: it must be skipped. Confirm cut/delete are not silently queued. |
+| Properties / System Properties usability | At 100%, 125%, 150% and 200% DPI, confirm labels, card/row values, permission review SID/mask, add/remove and Cancel are readable and reachable; copy retains the diagnostic rights mask and SID. Verify System Properties tabs, policy unknown vs blocked, read-only remote status, user/system environment scope, name/value fields, literal/expand settings, admin prompts and keyboard navigation. Confirm no setting changes merely by viewing the pages. Audit MSConfig routing and verify safe explicit fallback if native coverage is absent. |
 | Properties | During a large nested folder scan, verify counts, logical and allocation totals update before completion; stop, recalculate, rename/refresh and close without stale results. Compare final totals with a scratch tree, verify empty folders are zero and unreadable/reparse paths report partial. A regular file's logical size must appear immediately. Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. On a disposable ordinary NTFS file, edit one explicit Allow ACE data right, verify the exact SID, other ACE bytes, owner/group and content stay unchanged; deny stale and unsupported writes. Add an explicit standard Allow for a disposable account SID; verify complete SID review, rights, insertion before inherited ACEs, no duplicate entry and exact preservation of other bytes. Cancel addition and removal; remove the reviewed entry and compare its former DACL. Refuse invalid SID, duplicate explicit Allow, zero mask, noncanonical/unsupported ACL insertion, protected built-in or last Allow removal and changed review. Verify denied WRITE_DAC and cancel on the real desktop. Query SMB with Server available/unavailable and with denied management rights; on a disposable folder create a unique current-account read-only share, confirm read works and remote writes are denied, duplicate name is refused, another account cannot use it, then remove after all connections close. Confirm file contents and NTFS ACL unchanged; do not run network mutations in CI. With a disposable file and an existing client-accessible VSS snapshot, verify same-volume/path matching, missing and inaccessible items, no false empty result on WMI error; save a separate version, compare all primary bytes, verify original and colliding target unchanged, and verify no snapshot mutation. Test a vanished snapshot and a denied destination. Without real VSS, exercise parser and same-handle copy publication on disposable files. |
 | VSS folder Save copy | On a real client-accessible VSS snapshot of a scratch folder, restore to a new sibling and compare nested primary bytes, exact names and empty directories; original and provider remain unchanged. Test dotted folder names, empty folder, size/entry/depth cap, named directory/file streams, reparse/unavailable items, existing and late destination conflicts, provider disappearance and staging interruption. Check that partial/uncertain results are not reported as completion. Windows CI tests disposable local NTFS directory publication and refusal; a real VSS provider still requires acceptance. |
 | File History direct candidates and Save copy | Use a disposable Windows user and configured local drive with at least two saved versions of a scratch file. Verify exact names, sizes, newest-first dates, unsupported folder/remote cases, disconnected or reused drive letter, mismatched config pairs/user ID, denied or locked files, reparse points and different stems/extensions. Backup and configuration remain unchanged; verify VSS actions stay mapped and no incomplete discovery is described as absence of backups. Include removable drive testing. On a distinct NTFS target, save a selected old copy to a new sibling and compare primary bytes. Verify original and backup stay unchanged; reject same/existing output names, modified/replaced candidate, changed mapped directory or config, named streams, locked files and an unplugged/reused drive. Non-NTFS and over-limit candidates remain list-only. Confirm source/date/size and catalog warning in the review; no in-place restoration. |

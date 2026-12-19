@@ -42,13 +42,33 @@ impl Ace {
             _ => self.sid.clone(),
         }
     }
-    fn description(&self) -> String {
-        let ty = match self.kind { 0 => "Allow".into(), 1 => "Deny".into(), n => format!("Type {n}") };
-        let origin = if self.flags & 0x10 != 0 { "inherited" } else { "explicit" };
-        format!("{ty} · {origin} · 0x{:08X} · flags 0x{:02X} · {}", self.mask, self.flags, self.sid)
+    fn description(&self,folder:bool) -> String {
+        let ty = match self.kind { 0 => "Allow".into(), 1 => "Deny".into(), n => format!("Advanced type {n}") };
+        let origin = if self.flags & 0x10 != 0 { "Inherited" } else { "Direct" };
+        let rights=if matches!(self.kind,0|1){rights_caption(self.mask,folder)}else{"Advanced rule".into()};
+        format!("{ty} · {origin} · {rights} · 0x{:08X} · flags 0x{:02X} · {}", self.mask, self.flags, self.sid)
     }
 }
 
+// Human-readable rights in this entry only, not a calculation of effective access.
+fn rights_caption(mask:u32,folder:bool)->String{
+    if mask==0{return "No rights".into()}
+    if mask==0x001f01ff{return "Full control".into()}
+    let mut labels=Vec::new();
+    for (bits,name) in [
+        (1,if folder{"List folder"}else{"Read data"}),
+        (2,if folder{"Create files"}else{"Write data"}),
+        (4,if folder{"Create folders"}else{"Append data"}),
+        (32,if folder{"Traverse"}else{"Execute"}),
+        (0x10000,"Delete"),(0x40000,"Change permissions"),(0x80000,"Change owner"),
+        (8,"Read EAs"),(16,"Write EAs"),(128,"Read attributes"),(256,"Write attributes"),
+        (0x20000,"Read permissions"),(0x100000,"Synchronize"),
+        (0x80000000,"Generic read"),(0x40000000,"Generic write"),(0x20000000,"Generic execute"),(0x10000000,"Generic all"),
+    ]{if mask&bits!=0{labels.push(name)}}
+    if mask&64!=0{labels.push(if folder{"Delete children"}else{"Other right"})}
+    if mask&!(0xf01f01ff)!=0{labels.push("Other rights")}
+    labels.join(", ")
+}
 fn u16_at(bytes: &[u8], i: usize) -> Option<u16> { Some(u16::from_le_bytes(bytes.get(i..i+2)?.try_into().ok()?)) }
 fn u32_at(bytes: &[u8], i: usize) -> Option<u32> { Some(u32::from_le_bytes(bytes.get(i..i+4)?.try_into().ok()?)) }
 fn sid_text(s: &[u8]) -> Option<String> {
@@ -191,10 +211,10 @@ impl Snapshot {
     pub(super) fn rows(&self) -> Rows {
         let (owner, group) = self.owner_group();
         let status = if self.acl.is_none() { "No DACL / null DACL (not editable)".to_owned() }
-            else { format!("{} entries · inheritance {}", self.entries.len(), if self.control & 0x1000 != 0 { "protected" } else { "not protected" }) };
-        let mut rows = vec![row("Owner", owner), row("Primary group", group), row("DACL", status)];
-        rows.extend(self.entries.iter().map(|a| row(&a.label(), a.description())));
-        rows.push(row("Raw SDDL", self.sddl.clone()));
+            else { format!("{} rules · {}", self.entries.len(), if self.control & 0x1000 != 0 { "Inheritance protected" } else { "Inheritance not protected" }) };
+        let mut rows = vec![row("Owner", owner), row("Primary group", group), row("Access rules", status)];
+        rows.extend(self.entries.iter().map(|a| row(&a.label(), a.description(self.identity.attributes&0x10!=0))));
+        rows.push(row("Advanced SDDL", self.sddl.clone()));
         rows
     }
     pub(super) fn can_add(&self) -> bool {
@@ -389,6 +409,13 @@ mod tests {
         assert!(changed_acl(&empty,0,1).is_none());
     }
 
+    #[test] fn rights_captions_distinguish_folder_and_file_bits() {
+        assert_eq!(rights_caption(0, false),"No rights");
+        assert_eq!(rights_caption(0x001f01ff,false),"Full control");
+        assert_eq!(rights_caption(1|2,false),"Read data, Write data");
+        assert_eq!(rights_caption(1|2,true),"List folder, Create files");
+        assert_eq!(rights_caption(0x80000,false),"Change owner");
+    }
     #[test] fn explicit_allow_insert_and_remove_canonical_order() {
         // Explicit deny, explicit allow, inherited deny/allow; preserve every
         // prior ACE byte and place the newly granted explicit ACE before inheritance.

@@ -8,7 +8,7 @@ mod shares;
 mod versions;
 mod file_history;
 mod size_scan;
-const TABS: [&str;5] = ["General","Details","Security","Sharing","Versions"];
+const TABS: [&str;5] = ["General","Details","Permissions","Sharing","Versions"];
 const TAB: Id = 30;
 const CLOSE: Id = 10;
 const COPY: Id = 11;
@@ -553,9 +553,9 @@ impl App for Props{
         if let Some(AclState::Sid(sid))=&mut self.acl_edit{
             c.text_fit("Add explicit Allow entry",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("Account or group SID",Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Account or group ID (SID)",Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
             field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,"S-1-5-…");
-            c.text_fit("Enter the exact numeric SID; account names are not resolved.",Rect::new(16.0,182.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("Enter an exact SID. Account name lookup is not yet available.",Rect::new(16.0,182.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             c.text_fit("Verify the principal before granting any rights.",Rect::new(16.0,209.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-224.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_REVIEW_ADD,Rect::new(w-120.0,h-46.0,104.0,30.0),"Review",Kind::Accent);
@@ -616,8 +616,8 @@ impl App for Props{
             c.text_fit("Name",Rect::new(16.0,69.0,62.0,30.0),look::BODY,look::T2,Align::Start);
             field::field(c,f,NAME,Rect::new(82.0,68.0,w-98.0,32.0),&mut self.name,"File or folder name");
         }else if self.can_add_acl(){
-            c.text_fit(&label(&self.path),Rect::new(16.0,68.0,w-150.0,32.0),Font::new(15.0,600),look::T1,Align::Start);
-            button(c,f,ACL_ADD,Rect::new(w-128.0,70.0,112.0,28.0),"Add Allow…",Kind::Quiet);
+            c.text_fit(&label(&self.path),Rect::new(16.0,68.0,w-170.0,32.0),Font::new(15.0,600),look::T1,Align::Start);
+            button(c,f,ACL_ADD,Rect::new(w-148.0,70.0,132.0,28.0),"Add permission…",Kind::Quiet);
         }else{c.text_fit(&label(&self.path),Rect::new(16.0,68.0,w-32.0,32.0),Font::new(15.0,600),look::T1,Align::Start);}
         let rows=self.rows();let pages=rows.len().div_ceil(PAGE).max(1);self.page=self.page.min(pages-1);
         let card=Rect::new(12.0,108.0,w-24.0,232.0);c.fill(card,8.0,look::CARD);
@@ -651,7 +651,7 @@ impl App for Props{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
             c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · Versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit Allow entries · supported files only"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · View only"}else{"View access rules; edit supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
