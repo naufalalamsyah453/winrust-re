@@ -151,8 +151,9 @@ the P0 gates and safety/acceptance matrix below.
   running job; Clear still removes all). Minimum popup height grew from 350 to
   380 px. Evidence: Windows CI passed for the label line (run 50483822984,
   `2b7adf1`: build success, publish skipped); the Scheduler label-order and
-  skip-next logic pass a standalone Linux test. Skip next is not yet
-  CI-verified; real popup rendering and click behaviour are still pending. Directory
+  skip-next logic pass a standalone Linux test. Skip next also passed Windows
+  CI (run 50484809157, `22b5dc6`: build success, publish skipped); real popup
+  rendering and click behaviour are still pending. Directory
   copies, cuts, deletes, and other destructive/virtual jobs remain immediate-only.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
   versions and sharing with capability/permission checks. General now edits
@@ -819,7 +820,9 @@ the P0 gates and safety/acceptance matrix below.
   exact identity review, retaining manual SID entry for advanced use.
   Next: real desktop screenshots at small/default and mixed-DPI sizes,
   keyboard/focus/error testing; audit MSConfig/System Configuration routing and
-  coverage (standalone WinRust implementation not confirmed), other native
+  coverage (code audit 19 Dec 2026: `msconfig` has no WinRust window; it is only a
+  launcher/search entry that opens Windows' own `msconfig.exe`, so it stays a
+  documented Windows fallback and is not claimed as a replacement), other native
   control-panel replacements and confusing dialogs. Keep unsupported functions
   visibly unavailable or explicit Windows fallback; never silently change boot
   configuration or services. Do not mark a replacement as complete until its
