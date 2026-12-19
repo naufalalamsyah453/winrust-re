@@ -844,9 +844,20 @@ impl QueuedRecycle{
             &&self.source.parent().and_then(queue_dir).as_ref()==Some(&self.parent)
             &&replace_stamp(&self.source).as_ref()==Some(&self.stamp)
     }
-    fn execute(&self,p:&Arc<Progress>,review:impl FnOnce()->bool,commit:impl FnOnce(&Self,&Arc<Progress>)->Result<(),String>)->Result<(),String>{
+    fn lock_source(&self)->Result<fs::File,String>{
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT};
+        // Allow the Shell to rename to the Recycle Bin, but deny writers.
+        // This is NOT an exclusive handle rename.
+        let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&self.source)
+            .map_err(|e|format!("Cannot hold {}: {e}.",self.source.display()))?;
+        if !cut_ntfs(&file)||replace_stamp_handle(&file).as_ref()!=Some(&self.stamp)||!self.matches(&self.source){
+            return Err(format!("Queued recycle skipped: {} changed during review.",self.source.display()))
+        }
+        Ok(file)
+    }
+    fn execute(&self,p:&Arc<Progress>,review:impl FnOnce()->bool,commit:impl FnOnce(&Self,&Arc<Progress>)->Result<(),String>)->Result<(),String>{
         p.total_files.store(1,Relaxed);
         *p.current.lock().unwrap()=self.source.display().to_string();
         *p.route.lock().unwrap()=format!("{} → Recycle Bin",self.source.display());
@@ -855,14 +866,7 @@ impl QueuedRecycle{
         if !review()||p.cancelled(){return Err("Queued recycle cancelled. Nothing recycled.".into())}
         let (_locks,parent)=recovery::lock_external_parent(&self.source)?;
         if parent!=self.parent{return Err("Queued recycle skipped: parent changed during review.".into())}
-        // Windows must be allowed to rename to the Recycle Bin. No write
-        // sharing; unlike the guarded Cut, this is NOT an exclusive rename.
-        let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&self.source)
-            .map_err(|e|format!("Cannot hold queued recycle source: {e}"))?;
-        if !cut_ntfs(&file)||replace_stamp_handle(&file).as_ref()!=Some(&self.stamp)||!self.matches(&self.source){
-            return Err("Queued recycle skipped: file changed during review. Nothing recycled.".into())
-        }
+        let file=self.lock_source().map_err(|e|format!("{e} Nothing recycled."))?;
         if !p.begin_finalize(){return Err("Queued recycle cancelled. Nothing recycled.".into())}
         commit(self,p)?;
         drop(file);
@@ -874,23 +878,106 @@ impl QueuedRecycle{
     }
 }
 
+// A small selection from one real folder can share a fresh review. All
+// items must be admitted/preflighted before any mutation, and each later
+// Shell call gets its own exact identity/intent/result proof. No batch
+// transaction or application-level permanent-delete fallback.
+pub(crate) const QUEUED_RECYCLE_LIMIT:usize=16;
+struct QueuedRecycleBatch{items:Vec<QueuedRecycle>}
+impl QueuedRecycleBatch{
+    fn capture(paths:&[PathBuf])->Option<Self>{
+        if !(2..=QUEUED_RECYCLE_LIMIT).contains(&paths.len()){return None}
+        let parent=paths.first()?.parent()?;
+        if paths.iter().any(|path|path.parent()!=Some(parent)){return None}
+        let items:Vec<QueuedRecycle>=paths.iter().map(|path|QueuedRecycle::capture(std::slice::from_ref(path))).collect::<Option<Vec<_>>>()?;
+        let first=items.first()?;
+        let mut ids=HashSet::new();
+        let mut names=HashSet::new();
+        if items.iter().any(|item|item.parent!=first.parent
+            ||!ids.insert((item.stamp.volume,item.stamp.index))
+            ||!names.insert(item.source.file_name().unwrap_or(item.source.as_os_str()).to_string_lossy().to_lowercase())){
+            return None
+        }
+        Some(Self{items})
+    }
+    fn execute(&self,p:&Arc<Progress>,review:impl FnOnce()->bool,mut commit:impl FnMut(&QueuedRecycle,&Arc<Progress>)->Result<(),String>)->Result<(),String>{
+        let total=self.items.len();
+        let first=&self.items[0];
+        p.total_files.store(total as u64,Relaxed);
+        *p.route.lock().unwrap()=format!("{} → Recycle Bin",first.source.parent().unwrap_or(&first.source).display());
+        *p.current.lock().unwrap()=format!("Checking {total} selected files");
+        if p.cancelled()||self.items.iter().any(|item|!item.matches(&item.source)){
+            return Err("Queued recycle skipped: selection changed or request cancelled. Nothing recycled.".into())
+        }
+        // Let the user review without retaining locks. Revalidate everything
+        // afterwards; no item from a stale selection is sent to the Shell.
+        if !review()||p.cancelled(){return Err("Queued recycle cancelled. Nothing recycled.".into())}
+        let (_locks,parent)=recovery::lock_external_parent(&first.source)?;
+        if parent!=first.parent{return Err("Queued recycle skipped: parent changed during review. Nothing recycled.".into())}
+        let mut files=Vec::with_capacity(total);
+        for item in &self.items{
+            if p.cancelled(){return Err("Queued recycle cancelled. Nothing recycled.".into())}
+            files.push(item.lock_source().map_err(|e|format!("{e} Nothing recycled."))?);
+        }
+        if p.cancelled()||self.items.iter().any(|item|!item.matches(&item.source)){
+            return Err("Queued recycle skipped: selection changed during preflight or request cancelled. Nothing recycled.".into())
+        }
+        // All remaining handles deny writes and the shared parent is held.
+        // Delete sharing is required by Shell, so recheck each pathname
+        // immediately before its operation and again in its pre-delete sink.
+        // Keep item-count progress (not per-operation Shell work units).
+        for (i,(item,file)) in self.items.iter().zip(files).enumerate(){
+            if p.cancelled(){
+                return Err(format!("{i}/{total} files verified recycled. Cancelled; later files were not attempted."))
+            }
+            *p.current.lock().unwrap()=item.source.display().to_string();
+            if replace_stamp_handle(&file).as_ref()!=Some(&item.stamp)||!item.matches(&item.source){
+                return Err(format!("{i}/{total} files verified recycled. Stopped: {} changed.\nThis and later files were not submitted.",item.source.display()))
+            }
+            // Only one approved file per Shell operation; cancellation may
+            // abort at the callback, but never starts another item afterward.
+            if let Err(e)=commit(item,p){
+                return Err(format!("{i}/{total} files verified recycled. Stopped at {}.\n{e}\nLater files were not attempted; inspect the original folder and Recycle Bin.",item.source.display()))
+            }
+            drop(file);
+            if !destination_free(&item.source){
+                return Err(format!("{i}/{total} files verified recycled. Could not verify removal of {}.\nLater files were not attempted; inspect both locations.",item.source.display()))
+            }
+            p.files.fetch_add(1,Relaxed);
+        }
+        Ok(())
+    }
+}
+
+fn recycle_checked(owner:isize,checked:&QueuedRecycle,p:&Arc<Progress>)->Result<(),String>{
+    let owner_alive=||unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(owner as _)}!=0;
+    if p.cancelled()||!owner_alive(){
+        return Err("Queued recycle cancelled or originating window closed.".into())
+    }
+    let verifier=(*checked).clone();
+    crate::sh::recycle_reviewed_file(owner,&checked.source,p.clone(),move|path|
+        unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(owner as _)}!=0&&verifier.matches(path))
+        .map_err(|e|format!("Queued recycle refused or not confirmed by Windows: {e}. Inspect the original location and Recycle Bin; no permanent fallback was requested."))
+}
+
 /// Only called by the initial WinRust delete confirmation. Even if the
 /// scheduler becomes idle before admission, the fresh review is mandatory.
 pub(crate) fn queue_recycle(owner:isize,paths:&[PathBuf])->bool{
-    let Some(guard)=QueuedRecycle::capture(paths)else{return false};
-    let route=Some((QueueKind::Recycle,guard.source.display().to_string(),"Recycle Bin (review required)".into()));
-    schedule(owner,"Review queued recycle".into(),None,route,move|p|{
-        guard.execute(p,
-            ||crate::transfer_popup::ask_queued_recycle(owner,p.clone(),guard.source.clone(),guard.stamp.size),
-            |checked,p|{
-                if unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(owner as _)}==0{
-                    return Err("Queued recycle cancelled: originating window closed.".into())
-                }
-                let verifier=(*checked).clone();
-                p.system_assisted.store(true,Relaxed);
-                crate::sh::recycle_reviewed_file(owner,&checked.source,p.clone(),move|path|verifier.matches(path))
-                    .map_err(|e|format!("Queued recycle refused or not confirmed by Windows: {e}. Inspect the original location and Recycle Bin; no permanent fallback was requested."))
-            })
+    if paths.len()==1{
+        let Some(guard)=QueuedRecycle::capture(paths)else{return false};
+        let route=Some((QueueKind::Recycle,guard.source.display().to_string(),"Recycle Bin (review required)".into()));
+        return schedule(owner,"Review queued recycle".into(),None,route,move|p|{
+            guard.execute(p,
+                ||crate::transfer_popup::ask_queued_recycle(owner,p.clone(),vec![(guard.source.clone(),guard.stamp.size)]),
+                |checked,p|recycle_checked(owner,checked,p))
+        })
+    }
+    let Some(batch)=QueuedRecycleBatch::capture(paths)else{return false};
+    let route=Some((QueueKind::Recycle,format!("{} (+{} more)",batch.items[0].source.display(),batch.items.len()-1),"Recycle Bin (review required)".into()));
+    schedule(owner,"Recycling reviewed files".into(),None,route,move|p|{
+        batch.execute(p,
+            ||crate::transfer_popup::ask_queued_recycle(owner,p.clone(),batch.items.iter().map(|item|(item.source.clone(),item.stamp.size)).collect()),
+            |checked,p|recycle_checked(owner,checked,p))
     })
 }
 
@@ -3809,6 +3896,102 @@ mod queue_tests{
         assert!(source.exists()&&other.exists());
         assert!(QueuedRecycle::capture(&[source.clone(),other]).is_none());
         assert!(QueuedRecycle::capture(std::slice::from_ref(&parent)).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn queued_recycle_batch_refuses_stale_review_and_partial_results(){
+        let root=std::env::temp_dir().join(format!("wr-queue-recycle-batch-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let parent=root.join("parent");let bin=root.join("simulated-bin");
+        fs::create_dir_all(&parent).unwrap();fs::create_dir_all(&bin).unwrap();
+        let sources:Vec<_>=["a.txt","b.txt","c.txt"].iter().map(|n|parent.join(n)).collect();
+        for (i,source) in sources.iter().enumerate(){fs::write(source,format!("original {i}")).unwrap();}
+        let capture=||QueuedRecycleBatch::capture(&sources).expect("ordinary local NTFS files");
+        let untouched=||assert!(sources.iter().all(|p|p.exists()));
+        let g=capture();let p=Progress::new("Review".into());
+        assert!(g.execute(&p,||false,|_,_|panic!("no consent")).is_err());untouched();
+        let p=Progress::new("Review".into());p.request_cancel();
+        assert!(g.execute(&p,||panic!("cancelled before review"),|_,_|panic!("cancelled")).is_err());untouched();
+        assert!(g.execute(&Progress::new("Review".into()),||{
+            fs::write(&sources[1],b"changed during review").unwrap();true
+        },|_,_|panic!("no mutation on stale second source")).is_err());untouched();
+        let g=capture();
+        fs::rename(&parent,root.join("old-parent")).unwrap();fs::create_dir(&parent).unwrap();
+        for file in &sources{fs::rename(root.join("old-parent").join(file.file_name().unwrap()),file).unwrap();}
+        assert!(g.execute(&Progress::new("Review".into()),||panic!("stale parent"),|_,_|panic!("stale parent")).is_err());untouched();
+        assert!(QueuedRecycleBatch::capture(&[sources[0].clone(),sources[0].clone()]).is_none());
+        assert!(QueuedRecycleBatch::capture(&[sources[0].clone(),parent.clone()]).is_none());
+        let other=root.join("other.txt");fs::write(&other,b"other").unwrap();
+        assert!(QueuedRecycleBatch::capture(&[sources[0].clone(),other]).is_none());
+        assert!(QueuedRecycleBatch::capture(&vec![sources[0].clone();QUEUED_RECYCLE_LIMIT+1]).is_none());
+        let g=capture();let p=Progress::new("Review".into());
+        let mut calls=0;
+        let error=g.execute(&p,||true,|checked,_|{
+            calls+=1;assert!(checked.matches(&sources[0]));
+            Ok(()) // A false success without source removal must stop.
+        }).unwrap_err();
+        assert_eq!(calls,1);assert_eq!(p.files.load(Relaxed),0);
+        assert!(error.contains("0/3 files verified recycled"));untouched();
+
+        // Simulate a reversible Shell rename with disposable local files,
+        // never call the actual Recycle Bin or permanent-delete APIs on CI.
+        let g=capture();let p=Progress::new("Review".into());let mut calls=0;
+        let error=g.execute(&p,||true,|checked,_|{
+            assert!(checked.matches(&checked.source));calls+=1;
+            if calls==2{return Err("Simulated Shell refusal.".into())}
+            fs::rename(&checked.source,bin.join(checked.source.file_name().unwrap())).map_err(|e|e.to_string())
+        }).unwrap_err();
+        assert_eq!(calls,2);assert_eq!(p.files.load(Relaxed),1);
+        assert!(error.contains("1/3 files verified recycled"));
+        assert!(!sources[0].exists());assert_eq!(fs::read(bin.join("a.txt")).unwrap(),b"original 0");
+        assert_eq!(fs::read(&sources[1]).unwrap(),b"changed during review");assert!(sources[2].exists());
+
+        let g=QueuedRecycleBatch::capture(&sources[1..]).unwrap();
+        let p=Progress::new("Review".into());let mut calls=0;
+        let error=g.execute(&p,||true,|checked,p|{
+            calls+=1;
+            fs::rename(&checked.source,bin.join(checked.source.file_name().unwrap())).map_err(|e|e.to_string())?;
+            p.request_cancel();Ok(())
+        }).unwrap_err();
+        assert_eq!(calls,1);assert_eq!(p.files.load(Relaxed),1);
+        assert!(error.contains("1/2 files verified recycled"));assert!(!sources[1].exists()&&sources[2].exists());
+        assert_eq!(fs::read(bin.join("b.txt")).unwrap(),b"changed during review");
+        let d=parent.join("d.txt");fs::write(&d,b"another").unwrap();
+        let remaining=QueuedRecycleBatch::capture(&[sources[2].clone(),d.clone()]).unwrap();
+        let p=Progress::new("Review".into());
+        remaining.execute(&p,||true,|checked,_|{
+            assert!(checked.matches(&checked.source));
+            fs::rename(&checked.source,bin.join(checked.source.file_name().unwrap())).map_err(|e|e.to_string())
+        }).unwrap();
+        assert_eq!(p.files.load(Relaxed),2);assert_eq!(p.fraction(),Some(1.0));
+        assert!(!sources[2].exists()&&!d.exists());
+        assert_eq!(fs::read(bin.join("c.txt")).unwrap(),b"original 2");
+        assert_eq!(fs::read(bin.join("d.txt")).unwrap(),b"another");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn queued_recycle_batch_rechecks_later_sources_after_an_earlier_commit(){
+        let root=std::env::temp_dir().join(format!("wr-queue-recycle-batch-stale-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let parent=root.join("parent");let bin=root.join("simulated-bin");
+        fs::create_dir_all(&parent).unwrap();fs::create_dir_all(&bin).unwrap();
+        let a=parent.join("a.txt");let b=parent.join("b.txt");let c=parent.join("c.txt");
+        for source in [&a,&b,&c]{fs::write(source,b"original").unwrap();}
+        let guard=QueuedRecycleBatch::capture(&[a.clone(),b.clone(),c.clone()]).unwrap();
+        let p=Progress::new("Review".into());let mut calls=0;
+        let error=guard.execute(&p,||true,|checked,_|{
+            calls+=1;assert_eq!(checked.source,a);
+            fs::rename(&checked.source,bin.join("a.txt")).map_err(|e|e.to_string())?;
+            // Delete sharing leaves a possible external rename race. The
+            // next exact identity check must reject the newly occupied path.
+            fs::rename(&b,parent.join("retained-b.txt")).map_err(|e|e.to_string())?;
+            fs::write(&b,b"replacement").map_err(|e|e.to_string())?;
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(calls,1);assert_eq!(p.files.load(Relaxed),1);assert!(error.contains("1/3 files verified recycled"));
+        assert_eq!(fs::read(&b).unwrap(),b"replacement");
+        assert_eq!(fs::read(parent.join("retained-b.txt")).unwrap(),b"original");assert!(c.exists());
+        assert_eq!(fs::read(bin.join("a.txt")).unwrap(),b"original");
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

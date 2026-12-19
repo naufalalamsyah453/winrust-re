@@ -442,10 +442,10 @@ impl App for DeleteConfirm{
         c.text_fit(title,Rect::new(20.0,14.0,w-40.0,35.0),Font::new(22.0,600),look::T1,Align::Start);
         let subject=if let [p]=self.paths.as_slice(){p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()}else{format!("{} selected items",self.paths.len())};
         c.text_fit(&subject,Rect::new(20.0,54.0,w-40.0,28.0),look::BODY,look::T1,Align::Start);
-        let body=if self.busy&&waiting{"Queue unavailable or file not supported."}else if self.busy{"Another file operation is running. Try again."}else if self.permanent{"This action cannot be undone."}else if waiting{"Review this file again when its turn arrives."}else{"You can restore these items from the Recycle Bin."};
+        let body=if self.busy&&waiting{"Queue unavailable or file not supported."}else if self.busy{"Another file operation is running. Try again."}else if self.permanent{"This action cannot be undone."}else if waiting{"Review the selection again when its turn arrives."}else{"You can restore these items from the Recycle Bin."};
         c.text_fit(body,Rect::new(20.0,90.0,w-40.0,28.0),look::BODY,look::T2,Align::Start);
         button(c,f,DISMISS,Rect::new(w-220.0,h-50.0,90.0,32.0),"Cancel",Kind::Quiet);
-        if self.busy&&waiting{c.text_fit("One ordinary NTFS file only; retry when idle.",Rect::new(20.0,119.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
+        if self.busy&&waiting{c.text_fit("Up to 16 regular NTFS files, same folder.",Rect::new(20.0,119.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
         button(c,f,CONFIRM,Rect::new(w-120.0,h-50.0,100.0,32.0),if self.permanent{"Delete"}else if waiting{"Queue review"}else{"Recycle"},if waiting{Kind::Accent}else{Kind::Danger});
     }
     fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
@@ -465,14 +465,34 @@ impl App for DeleteConfirm{
     fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
 }
 
+const RECYCLE_PREV:Id=61;
+const RECYCLE_NEXT:Id=62;
+const RECYCLE_COPY_PATHS:Id=63;
+const RECYCLE_REVIEW_PAGE:usize=4;
+/// The review is an immutable list. Require a visit to each page before
+/// activating the destructive action; stale/out-of-range arrow clicks
+/// cannot skip pages or turn into confirmation.
+struct RecycleReviewPages{count:usize,page:usize,seen:u32}
+impl RecycleReviewPages{
+    fn new(count:usize)->Self{Self{count,page:0,seen:0}}
+    fn pages(&self)->usize{self.count.div_ceil(RECYCLE_REVIEW_PAGE).max(1)}
+    fn visit(&mut self){self.seen|=1u32<<self.page;}
+    fn can_confirm(&self)->bool{self.count>0&&self.seen==((1u32<<self.pages())-1)}
+    fn next(&mut self){self.page=(self.page+1).min(self.pages()-1);}
+    fn previous(&mut self){self.page=self.page.saturating_sub(1);}
+    fn range(&self)->std::ops::Range<usize>{let start=self.page*RECYCLE_REVIEW_PAGE;start..(start+RECYCLE_REVIEW_PAGE).min(self.count)}
+}
+
 /// Reuse the progress job's review-window tracking: clicking its status bar
 /// reveals the pending confirmation, not a competing progress window.
-pub(crate) fn ask_queued_recycle(owner:isize,p:Arc<Progress>,source:std::path::PathBuf,size:u64)->bool{
-    if p.cancelled()||unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(owner as _)}==0{return false}
+pub(crate) fn ask_queued_recycle(owner:isize,p:Arc<Progress>,items:Vec<(std::path::PathBuf,u64)>)->bool{
+    if items.is_empty()||items.len()>crate::jobs::QUEUED_RECYCLE_LIMIT||p.cancelled()||unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(owner as _)}==0{return false}
     p.waiting_conflict.store(true,Relaxed);
     let answer=Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _=run(Box::new(QueuedRecycleReview{owner,p:p.clone(),answer:answer.clone(),source,size}),Options{
-        class:"WinRustQueuedRecycleReview",size:(650.0,270.0),icon:0,place_file:None
+    let pages=RecycleReviewPages::new(items.len());
+    let size=if items.len()==1{(650.0,270.0)}else{(690.0,390.0)};
+    let _=run(Box::new(QueuedRecycleReview{owner,p:p.clone(),answer:answer.clone(),items,pages}),Options{
+        class:"WinRustQueuedRecycleReview",size,icon:0,place_file:None
     });
     p.conflict_hwnd.store(0,Relaxed);
     p.waiting_conflict.store(false,Relaxed);
@@ -480,34 +500,69 @@ pub(crate) fn ask_queued_recycle(owner:isize,p:Arc<Progress>,source:std::path::P
 }
 struct QueuedRecycleReview{
     owner:isize,p:Arc<Progress>,answer:Arc<std::sync::atomic::AtomicBool>,
-    source:std::path::PathBuf,size:u64,
+    items:Vec<(std::path::PathBuf,u64)>,pages:RecycleReviewPages,
 }
 impl App for QueuedRecycleReview{
     fn title(&self)->String{"Review queued recycle".into()}
     fn popup(&self)->bool{true}
     fn caption_height(&self)->f32{0.0}
-    fn min_size(&self)->(f32,f32){(560.0,270.0)}
+    fn min_size(&self)->(f32,f32){if self.items.len()==1{(560.0,270.0)}else{(610.0,390.0)}}
     fn start(&mut self,h:isize){self.p.conflict_hwnd.store(h,Relaxed);winrust_ui::window::post(h,TICK,0,0);}
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
-        c.text_fit("Move waiting file to Recycle Bin?",Rect::new(20.0,14.0,w-40.0,37.0),Font::new(23.0,600),look::T1,Align::Start);
-        c.text_fit(&self.source.file_name().unwrap_or(self.source.as_os_str()).to_string_lossy(),Rect::new(20.0,58.0,w-40.0,27.0),look::BODY,look::T1,Align::Start);
-        c.text_fit(&self.source.parent().map_or_else(String::new,|p|p.display().to_string()),Rect::new(20.0,86.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
-        c.text_fit(&format!("Size: {}",crate::size_text(self.size)),Rect::new(20.0,115.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("Nothing has been recycled yet. Confirm to continue.",Rect::new(20.0,148.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
-        c.text_fit("Cancel any Windows warning about permanent deletion.",Rect::new(20.0,176.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        let count=self.items.len();
+        self.pages.visit();
+        let (source,size)=&self.items[0];
+        let parent=source.parent().map_or_else(String::new,|p|p.display().to_string());
+        let title=if count==1{"Move waiting file to Recycle Bin?".into()}else{format!("Move {count} waiting files to Recycle Bin?")};
+        c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,37.0),Font::new(23.0,600),look::T1,Align::Start);
+        if count==1{
+            c.text_fit(&source.file_name().unwrap_or(source.as_os_str()).to_string_lossy(),Rect::new(20.0,58.0,w-40.0,27.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(&parent,Rect::new(20.0,86.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(&format!("Size: {}",crate::size_text(*size)),Rect::new(20.0,115.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Nothing has been recycled yet. Confirm to continue.",Rect::new(20.0,148.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Cancel any Windows warning about permanent deletion.",Rect::new(20.0,176.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        }else{
+            let total=self.items.iter().fold(0u64,|sum,(_,size)|sum.saturating_add(*size));
+            c.text_fit(&parent,Rect::new(20.0,54.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(&format!("{count} regular files · {}",crate::size_text(total)),Rect::new(20.0,82.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
+            c.fill(Rect::new(20.0,110.0,w-40.0,112.0),8.0,look::CARD);
+            for (row,index) in self.pages.range().enumerate(){
+                let (file,size)=&self.items[index];
+                let y=112.0+row as f32*27.0;
+                c.text_fit(&format!("{}. {}",index+1,file.file_name().unwrap_or(file.as_os_str()).to_string_lossy()),Rect::new(30.0,y,w-180.0,26.0),look::BODY,look::T1,Align::Start);
+                c.text_fit(&crate::size_text(*size),Rect::new(w-140.0,y,110.0,26.0),look::BODY,look::T2,Align::End);
+            }
+            if self.pages.page>0{button(c,f,RECYCLE_PREV,Rect::new(20.0,230.0,98.0,28.0),"Previous",Kind::Quiet);}
+            c.text_fit(&format!("Page {} of {}",self.pages.page+1,self.pages.pages()),Rect::new(120.0,230.0,w-240.0,28.0),look::BODY,look::T2,Align::Center);
+            if self.pages.page+1<self.pages.pages(){button(c,f,RECYCLE_NEXT,Rect::new(w-118.0,230.0,98.0,28.0),"Next",Kind::Quiet);}
+            let guidance=if self.pages.can_confirm(){"Nothing has been recycled yet. Confirm to continue."}else{"Review every page to enable Recycle all."};
+            c.text_fit(guidance,Rect::new(20.0,263.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Cancel any Windows warning about permanent deletion.",Rect::new(20.0,291.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        }
+        button(c,f,RECYCLE_COPY_PATHS,Rect::new(20.0,h-48.0,110.0,30.0),"Copy paths",Kind::Quiet);
         button(c,f,DISMISS,Rect::new(w-240.0,h-48.0,100.0,30.0),"Cancel",Kind::Quiet);
-        button(c,f,CONFIRM,Rect::new(w-130.0,h-48.0,110.0,30.0),"Recycle",Kind::Danger);
+        if self.pages.can_confirm(){button(c,f,CONFIRM,Rect::new(w-130.0,h-48.0,110.0,30.0),if count==1{"Recycle"}else{"Recycle all"},Kind::Danger);}
     }
     fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
         if !matches!(b,Button::Left){return}
         match id{
             DISMISS=>cx.close_window(),
-            CONFIRM=>{if !self.p.cancelled()&&unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(self.owner as _)}!=0{self.answer.store(true,Relaxed);}cx.close_window()},
+            RECYCLE_PREV=>{self.pages.previous();cx.invalidate();},
+            RECYCLE_NEXT=>{self.pages.next();cx.invalidate();},
+            RECYCLE_COPY_PATHS=>cx.set_clipboard_text(self.items.iter().map(|(path,_)|path.display().to_string()).collect::<Vec<_>>().join("\r\n")),
+            CONFIRM if self.pages.can_confirm()=>{if !self.p.cancelled()&&unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(self.owner as _)}!=0{self.answer.store(true,Relaxed);}cx.close_window()},
             _=>{}
         }
     }
-    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
+    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{
+        match vk{
+            0x1b=>{cx.close_window();true},
+            0x25=>{self.pages.previous();cx.invalidate();true},
+            0x27=>{self.pages.next();cx.invalidate();true},
+            _=>false
+        }
+    }
     fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){
         if msg==TICK&&(self.p.cancelled()||unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(self.owner as _)}==0){cx.close_window()}
     }
@@ -541,6 +596,21 @@ impl App for JobError{
 #[cfg(test)]
 mod merge_filter_tests{
     use super::*;
+    #[test]
+    fn recycle_review_requires_each_page_and_clamps_navigation(){
+        let mut pages=RecycleReviewPages::new(16);
+        assert!(!pages.can_confirm());
+        pages.previous();assert_eq!(pages.range(),0..4);
+        pages.visit();assert!(!pages.can_confirm());
+        pages.next();pages.next();pages.visit(); // skipping page 2 cannot confirm
+        pages.next();pages.next();pages.visit();assert_eq!(pages.range(),12..16);
+        assert!(!pages.can_confirm());
+        pages.previous();pages.previous();assert_eq!(pages.range(),4..8);
+        pages.visit();assert!(pages.can_confirm());
+        let mut single=RecycleReviewPages::new(1);single.visit();assert!(single.can_confirm());
+        let mut short=RecycleReviewPages::new(5);short.visit();short.next();assert_eq!(short.range(),4..5);
+        assert!(!short.can_confirm());short.visit();assert!(short.can_confirm());
+    }
     #[test]
     fn large_conflict_filter_preserves_stable_indices_and_matches_paths(){
         let conflicts:Vec<_>=(0..42_807).map(|i|MergeConflict{
