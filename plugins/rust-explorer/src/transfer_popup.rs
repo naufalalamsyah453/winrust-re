@@ -49,7 +49,7 @@ impl App for Transfer{
     fn popup(&self)->bool{true}
     fn keep_popup_on_close(&self)->bool{!self.p.done.load(Relaxed)}
     fn caption_height(&self)->f32{0.0}
-    fn min_size(&self)->(f32,f32){(450.0,350.0)}
+    fn min_size(&self)->(f32,f32){(450.0,380.0)}
     fn start(&mut self,h:isize){self.p.popup_hwnd.store(h,std::sync::atomic::Ordering::Release);winrust_ui::window::post(h,TICK,0,0);}
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;let p=&self.p;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
@@ -80,6 +80,10 @@ impl App for Transfer{
         c.text_fit(&counts,Rect::new(20.0,214.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
         c.text_fit(&eta,Rect::new(20.0,240.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&p.current.lock().unwrap(),Rect::new(20.0,266.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+        if let Some(next)=crate::jobs::queued_labels(1).first(){
+            let more=if queued>1{format!(" (+{} more)",queued-1)}else{String::new()};
+            c.text_fit(&format!("Next in queue: {next}{more}"),Rect::new(20.0,292.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+        }
         button(c,f,HIDE,Rect::new(20.0,h-46.0,90.0,30.0),"Hide",Kind::Quiet);
         if !p.finalizing.load(Relaxed)&&!p.cancel.load(Relaxed){
             if p.pausable.load(Relaxed){button(c,f,PAUSE,Rect::new(w-220.0,h-46.0,95.0,30.0),if p.paused.load(Relaxed){"Resume"}else{"Pause"},Kind::Quiet);}

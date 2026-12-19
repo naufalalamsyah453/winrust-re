@@ -145,7 +145,11 @@ the P0 gates and safety/acceptance matrix below.
   jobs and reopen via status bar; distinguish system estimates from true speed.
   Serial queue now accepts up to 16 waiting local file COPY requests (at most
   64 ordinary files each), rechecks identities/stamps before execution, and
-  exposes a clear-queue action. Directory
+  exposes a clear-queue action. The progress popup now names the next waiting
+  copy (and how many more follow) using the real job label, no estimated time;
+  its minimum height grew from 350 to 380 px to fit that line. Verified so far:
+  the `Scheduler` label-order logic passes a standalone test on Linux; Windows
+  CI and real popup rendering are still pending. Directory
   copies, cuts, deletes, and other destructive/virtual jobs remain immediate-only.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
   versions and sharing with capability/permission checks. General now edits
