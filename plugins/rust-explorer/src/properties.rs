@@ -50,6 +50,8 @@ const SHARE_REMOVE:Id=150;
 const SHARE_NAME:Id=160;
 const SHARE_CONFIRM:Id=161;
 const SHARE_CANCEL:Id=162;
+const ACL_DISABLE_INHERIT:Id=163;
+const ACL_INHERIT_CONFIRM:Id=164;
 const SHARE_MESSAGE:u32=0x8000+54;
 const VERSION_COPY:Id=170;
 const VERSION_NAME:Id=180;
@@ -195,7 +197,7 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),Owner(acl::OwnerEdit)}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit)}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
 enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
@@ -445,6 +447,26 @@ impl Props{
         if self.dirty(){cx.toast("Apply or refresh pending properties before changing the owner.",None);return}
         self.acl_owner_mode=true;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
     }
+    fn can_disable_inheritance(&self)->bool{
+        self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_disable_inheritance())
+    }
+    fn review_inheritance(&mut self,cx:&mut Cx){
+        if !self.can_disable_inheritance(){return}
+        if self.dirty(){cx.toast("Apply or refresh pending properties before changing inheritance.",None);return}
+        let Ok(snapshot)=&self.security else{return};
+        match acl::InheritanceEdit::begin(&self.path,snapshot){
+            Ok(edit)=>{self.acl_edit=Some(AclState::Inheritance(edit));cx.invalidate();}
+            Err(e)=>cx.toast(e,None),
+        }
+    }
+    fn save_inheritance(&mut self,cx:&mut Cx){
+        if !matches!(&self.acl_edit,Some(AclState::Inheritance(_))){return}
+        let Some(AclState::Inheritance(edit))=self.acl_edit.take()else{return};
+        let result=edit.save();drop(edit);
+        self.refresh();self.start_scan();
+        match result{Ok(())=>cx.toast("Inheritance disabled; existing access rules retained and verified.",None),Err(e)=>cx.toast(e,None)}
+        cx.invalidate();
+    }
     fn begin_add_sid(&mut self,sid:&str,cx:&mut Cx){
         let Ok(snapshot)=&self.security else{return};
         match acl::Edit::begin_add(&self.path,snapshot,sid){
@@ -675,6 +697,22 @@ impl App for Props{
             button(c,f,ACL_USE_ACCOUNT,Rect::new(w-134.0,h-46.0,118.0,30.0),if self.acl_owner_mode{"Review change"}else{"Choose rights"},Kind::Accent);
             return
         }
+        if let Some(AclState::Inheritance(edit))=&self.acl_edit{
+            c.text_fit("Disable permission inheritance",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            let (direct,inherited)=edit.counts();
+            c.fill(Rect::new(12.0,92.0,w-24.0,112.0),8.0,look::CARD);
+            c.text_fit(&format!("{direct} direct rules retained"),Rect::new(20.0,104.0,w-40.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(&format!("{inherited} inherited rules become direct rules"),Rect::new(20.0,136.0,w-40.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("No rules or rights are removed.",Rect::new(20.0,168.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Future permission changes in the parent will not flow",Rect::new(16.0,221.0,w-32.0,22.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("to this file automatically.",Rect::new(16.0,244.0,w-32.0,22.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("This affects one file only.",Rect::new(16.0,279.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Re-enabling inheritance is not yet supported in WinRust.",Rect::new(16.0,307.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-252.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            button(c,f,ACL_INHERIT_CONFIRM,Rect::new(w-148.0,h-46.0,132.0,30.0),"Keep & disable",Kind::Accent);
+            return
+        }
         if let Some(AclState::Owner(edit))=&self.acl_edit{
             c.text_fit(if edit.folder(){"Review folder owner change"}else{"Review file owner change"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
@@ -762,14 +800,16 @@ impl App for Props{
             let edit_time=if self.tab==0&&self.editable(){TimeField::from_label(k)}else{None};
             let edit_acl=self.acl_row(self.page*PAGE+i).is_some();
             let change_owner=row_index==0&&self.can_change_owner();
+            let disable_inherit=row_index==2&&self.can_disable_inheritance();
             let remove_share=self.share_row(self.page*PAGE+i).is_some();
             let copy_version=self.version_row(row_index).is_some();
-            let reserve=if change_app||edit_time.is_some()||edit_acl||change_owner||remove_share||copy_version{70.0}else{0.0};
+            let reserve=if change_app||edit_time.is_some()||edit_acl||change_owner||disable_inherit||remove_share||copy_version{70.0}else{0.0};
             c.text_fit(v,Rect::new(20.0+kw,y,w-40.0-kw-reserve,24.0),look::BODY,look::T1,Align::Start);
             if change_app{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if let Some(kind)=edit_time{button(c,f,kind.id(),Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
             if edit_acl{button(c,f,ACL_EDIT+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
             if change_owner{button(c,f,ACL_OWNER,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
+            if disable_inherit{button(c,f,ACL_DISABLE_INHERIT,Rect::new(w-85.0,y+1.0,64.0,22.0),"Disable…",Kind::Quiet);}
             if remove_share{button(c,f,SHARE_REMOVE+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Remove…",Kind::Quiet);}
             if copy_version{button(c,f,VERSION_COPY+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Copy…",Kind::Quiet);}
         }
@@ -815,6 +855,7 @@ impl App for Props{
                 ACL_CURRENT=>self.current_acl_account(cx),
                 ACL_USE_ACCOUNT=>self.use_acl_account(cx),
                 ACL_OWNER_CONFIRM=>self.save_owner(cx),
+                ACL_INHERIT_CONFIRM=>self.save_inheritance(cx),
                 ACL_REVIEW_REMOVE=>{if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.review_remove();cx.invalidate();}},
                 ACL_CANCEL=>{self.acl_edit=None;cx.invalidate();},
                 i if (ACL_RIGHT..ACL_RIGHT+acl::RIGHTS.len() as Id).contains(&i)=>{
@@ -830,6 +871,7 @@ impl App for Props{
             SHARE_CREATE if b==Button::Left=>self.new_share(cx),
             ACL_ADD if b==Button::Left=>self.add_acl(cx),
             ACL_OWNER if b==Button::Left=>self.choose_owner(cx),
+            ACL_DISABLE_INHERIT if b==Button::Left=>self.review_inheritance(cx),
             i if b==Button::Left&&(SHARE_REMOVE..SHARE_REMOVE+PAGE as Id).contains(&i)=>self.remove_share(self.page*PAGE+(i-SHARE_REMOVE)as usize,cx),
             i if b==Button::Left&&(ACL_EDIT..ACL_EDIT+PAGE as Id).contains(&i)=>self.open_acl(self.page*PAGE+(i-ACL_EDIT)as usize,cx),
             EDIT_MODIFIED=>self.edit_timestamp(TimeField::Modified,cx),

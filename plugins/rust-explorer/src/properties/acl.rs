@@ -1,5 +1,5 @@
 //! Bounded native discretionary ACL inspection and single-entry add/edit/remove.
-//! Owner changes are explicit, nonrecursive and permission-checked. Never changes inheritance policy or edits a directory ACL.
+//! Owner changes and bounded file inheritance protection are explicit and permission-checked. No directory ACL editing or recursive changes.
 use super::{Rows, row, principal, wide_os};
 use std::{fs::{File, OpenOptions}, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}, path::Path};
 use windows_sys::Win32::{
@@ -15,6 +15,8 @@ use windows_sys::Win32::{
 const READ_CONTROL: u32 = 0x0002_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
+const DACL_PROTECTED:u16=0x1000;
+const DACL_PROTECTION_INFO:u32=0x8000_0000; // PROTECTED_DACL_SECURITY_INFORMATION
 const INFO: u32 = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
 // Specific file rights only. Preserve standard rights, generic rights, and all other bits.
@@ -221,6 +223,24 @@ fn insertion_offset(bytes: &[u8]) -> Option<usize> {
     }
     Some(end)
 }
+// Keep every existing rule at its exact position, changing only INHERITED_ACE
+// to explicit. If conversion would put an explicit deny after an allow or
+// otherwise make an unsupported DACL, refuse rather than reorder permissions.
+fn protect_keep_rules(bytes:&[u8])->Option<Vec<u8>>{
+    let list=entries(bytes)?;
+    if list.is_empty()||!list.iter().any(|a|a.kind==0&&a.mask!=0){return None}
+    let mut seen_allow=false;let mut seen_inherited=false;
+    let mut out=bytes.to_vec();
+    for ace in list{
+        if !matches!(ace.kind,0|1)||!matches!(ace.flags,0|0x10)||ace.mask&0xf000_0000!=0{return None}
+        if seen_allow&&ace.kind==1{return None}
+        if seen_inherited&&ace.flags==0{return None}
+        seen_allow|=ace.kind==0;
+        seen_inherited|=ace.flags==0x10;
+        if ace.flags==0x10{out[ace.offset+1]=0;}
+    }
+    Some(out)
+}
 fn rewrite_acl(bytes: &[u8], start: usize, end: usize, replacement: &[u8], count_delta: i32) -> Option<Vec<u8>> {
     let used = used_end(bytes)?;
     if start < 8 || start > end || end > used || replacement.len()%4 != 0 { return None; }
@@ -288,11 +308,16 @@ impl Snapshot {
     pub(super) fn rows(&self) -> Rows {
         let (owner, group) = self.owner_group();
         let status = if self.acl.is_none() { "No DACL / null DACL (not editable)".to_owned() }
-            else { format!("{} rules · {}", self.entries.len(), if self.control & 0x1000 != 0 { "Inheritance protected" } else { "Inheritance not protected" }) };
+            else { format!("{} · {} rules", if self.control & DACL_PROTECTED != 0 { "Inheritance disabled" } else { "Inheritance allowed" },self.entries.len()) };
         let mut rows = vec![row("Owner", owner), row("Primary group", group), row("Access rules", status)];
         rows.extend(self.entries.iter().map(|a| row(&a.label(), a.description(self.identity.attributes&0x10!=0))));
         rows.push(row("Advanced SDDL", self.sddl.clone()));
         rows
+    }
+    pub(super) fn can_disable_inheritance(&self)->bool{
+        self.identity.attributes&0x10==0 && self.control&DACL_PROTECTED==0 &&
+            self.owner_sid.is_some()&&self.group_sid.is_some()&&
+            self.acl.as_ref().and_then(|a|protect_keep_rules(a)).is_some()
     }
     pub(super) fn can_change_owner(&self) -> bool {
         self.acl.is_some() &&
@@ -436,6 +461,59 @@ impl OwnerEdit{
         owner_set(&self.file,&self.account.sid)?;
         let after=snapshot(&self.file).map_err(|e|format!("Windows accepted the owner change, but verification failed: {e}. Refresh and review."))?;
         if !verified_owner_change(&now,&after,&self.account.sid){return Err("Windows accepted the owner change, but the retrieved descriptor differs from the review. Refresh; no automatic rollback.".into())}
+        Ok(())
+    }
+}
+
+// Single-file protection, retaining all reviewed rights and ACE order. Never
+// set DACL protection on a directory: Windows can propagate DACL changes.
+pub(super) struct InheritanceEdit{
+    file:File, expected:Snapshot, planned:Vec<u8>, _parent_locks:Vec<File>,
+}
+impl InheritanceEdit{
+    pub(super) fn begin(path:&Path,expected:&Snapshot)->Result<Self,String>{
+        if !expected.can_disable_inheritance(){return Err("This file's inheritance cannot be safely disabled here.".into())}
+        let (target,live,mut parent_locks)=super::versions::target(path)?;
+        if identity(&live)?!=expected.identity{return Err("Selected file changed. Refresh Properties.".into())}
+        let file=OpenOptions::new().access_mode(READ_CONTROL|FILE_READ_ATTRIBUTES|WRITE_DAC)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&target.path)
+            .map_err(|e|format!("Cannot open file with permission-edit access: {e}"))?;
+        let now=snapshot(&file)?;
+        if !expected.same(&now)||identity(&live)?!=now.identity||now.identity.attributes&0x10!=0{
+            return Err("File identity or permissions changed. Refresh Properties.".into())
+        }
+        let planned=now.acl.as_ref().and_then(|a|protect_keep_rules(a)).ok_or("Unsupported permission ordering or ACE type.")?;
+        parent_locks.push(live);
+        Ok(Self{file,expected:now,planned,_parent_locks:parent_locks})
+    }
+    pub(super) fn counts(&self)->(usize,usize){
+        let inherited=self.expected.entries.iter().filter(|a|a.flags==0x10).count();
+        (self.expected.entries.len()-inherited,inherited)
+    }
+    pub(super) fn save(&self)->Result<(),String>{
+        let now=snapshot(&self.file)?;
+        if !self.expected.same(&now)||!now.can_disable_inheritance(){
+            return Err("File or inheritance state changed. Cancel and refresh.".into())
+        }
+        let mut aligned=vec![0u32;self.planned.len().div_ceil(4)];
+        let dacl=aligned.as_mut_ptr().cast::<ACL>();
+        unsafe{
+            std::ptr::copy_nonoverlapping(self.planned.as_ptr(),dacl.cast::<u8>(),self.planned.len());
+            if IsValidAcl(dacl)==0{return Err("Converted access rules failed ACL validation.".into())}
+            let code=SetSecurityInfo(self.file.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|DACL_PROTECTION_INFO,
+                std::ptr::null_mut(),std::ptr::null_mut(),dacl,std::ptr::null_mut());
+            if code!=0{return Err(format!("Windows refused to disable inheritance (error {code})."))}
+        }
+        let after=snapshot(&self.file).map_err(|e|format!("Windows accepted the change but verification failed: {e}. Refresh and review."))?;
+        // DACL protection/auto-inherit/defaulted flags may be normalized by
+        // Windows. Verify all other retrieved control bits and every ACE byte.
+        const DACL_CONTROL_CHANGE:u16=DACL_PROTECTED|0x0400|0x0100|0x0008;
+        if after.identity!=now.identity||after.owner_sid!=now.owner_sid||after.group_sid!=now.group_sid||
+            after.control&DACL_PROTECTED==0||(after.control^now.control)&!DACL_CONTROL_CHANGE!=0||
+            !same_acl(&after.acl,&Some(self.planned.clone())){
+            return Err("Windows accepted the inheritance change, but verification found a different descriptor. Refresh and review; no automatic rollback.".into())
+        }
         Ok(())
     }
 }
@@ -625,6 +703,70 @@ mod tests {
         assert!(removed_acl(&only,0).is_none());
         let system=added_acl(&only,"S-1-5-18",1).unwrap();
         assert!(removed_acl(&system,1).is_none());
+    }
+
+    #[test] fn inheritance_conversion_keeps_every_rule_and_never_reorders(){
+        let mut bytes=vec![2,0,0,0,3,0,0,0];
+        for (kind,flags,rid) in [(1u8,0u8,20u32),(0,0,21),(0,0x10,22)]{
+            bytes.extend([kind,flags,20,0]);bytes.extend(1u32.to_le_bytes());
+            bytes.extend([1,1,0,0,0,0,0,5]);bytes.extend(rid.to_le_bytes());
+        }
+        let len=bytes.len()as u16;bytes[2..4].copy_from_slice(&len.to_le_bytes());
+        let changed=protect_keep_rules(&bytes).unwrap();
+        let mut exact=bytes.clone();exact[49]=0;assert_eq!(changed,exact);
+        assert_eq!(entries(&changed).unwrap().iter().map(|a|a.flags).collect::<Vec<_>>(),[0,0,0]);
+        let mut reordered=bytes.clone();reordered[48]=1;assert!(protect_keep_rules(&reordered).is_none());
+        let mut advanced=bytes.clone();advanced[49]=0x11;assert!(protect_keep_rules(&advanced).is_none());
+        let mut out_of_order=bytes.clone();out_of_order[29]=0x10;out_of_order[49]=0;assert!(protect_keep_rules(&out_of_order).is_none());
+        let mut generic=bytes.clone();generic[52..56].copy_from_slice(&0x80000000u32.to_le_bytes());assert!(protect_keep_rules(&generic).is_none());
+        assert!(protect_keep_rules(&acl_bytes()).is_none());
+        assert!(protect_keep_rules(&[2,0,8,0,0,0,0,0]).is_none());
+    }
+
+    #[test] fn real_ntfs_disable_inheritance_preserves_rules_and_sibling(){
+        use windows_sys::Win32::Security::{GetSecurityDescriptorDacl,Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW};
+        let root=std::env::temp_dir().join(format!("wr-props-inherit-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let Ok((_,attr,locks))=super::super::versions::target(&root)else{
+            std::fs::remove_dir_all(root).unwrap();eprintln!("Inheritance fixture requires ordinary fixed NTFS");return
+        };
+        drop(attr);drop(locks);
+        // Give this empty disposable parent a standard inheritable DACL so
+        // the child rule list is deterministic across Windows runner setups.
+        let account=process_account().unwrap();
+        let parent=open(&root,true).unwrap();
+        let text=winrust_common::wide(&format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)",account.sid));
+        unsafe{
+            let mut sd=std::ptr::null_mut();
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(),SDDL_REVISION_1,&mut sd,std::ptr::null_mut()),0);
+            let _sd=Local(sd.cast());
+            let(mut present,mut defaulted)=(0,0);let mut dacl=std::ptr::null_mut();
+            assert_ne!(GetSecurityDescriptorDacl(sd,&mut present,&mut dacl,&mut defaulted),0);
+            assert_ne!(present,0);
+            assert_eq!(SetSecurityInfo(parent.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|DACL_PROTECTION_INFO,
+                std::ptr::null_mut(),std::ptr::null_mut(),dacl,std::ptr::null_mut()),0);
+        }
+        drop(parent);
+        let file=root.join("target.txt");let sibling=root.join("sibling.txt");
+        std::fs::write(&file,b"target data").unwrap();std::fs::write(&sibling,b"sibling data").unwrap();
+        let parent_before=inspect(&root).unwrap();
+        let before=inspect(&file).unwrap();let sibling_before=inspect(&sibling).unwrap();
+        assert!(before.can_disable_inheritance(),"unexpected fixture SDDL: {}",before.sddl);
+        assert!(before.entries.iter().any(|a|a.flags==0x10));
+        assert!(!parent_before.can_disable_inheritance());
+        let planned=protect_keep_rules(before.acl.as_ref().unwrap()).unwrap();
+        // Cancel must not change a single byte of the descriptor.
+        let cancelled=InheritanceEdit::begin(&file,&before).unwrap();assert!(cancelled.counts().1>0);drop(cancelled);
+        assert!(before.same(&inspect(&file).unwrap()));
+        let edit=InheritanceEdit::begin(&file,&before).unwrap();edit.save().unwrap();drop(edit);
+        let after=inspect(&file).unwrap();
+        assert_ne!(after.control&DACL_PROTECTED,0);
+        assert!(same_acl(&after.acl,&Some(planned)));
+        assert_eq!(after.owner_sid,before.owner_sid);assert_eq!(after.group_sid,before.group_sid);
+        assert!(!after.can_disable_inheritance());assert!(InheritanceEdit::begin(&file,&before).is_err());
+        assert!(parent_before.same(&inspect(&root).unwrap()));assert!(sibling_before.same(&inspect(&sibling).unwrap()));
+        assert_eq!(std::fs::read(&file).unwrap(),b"target data");assert_eq!(std::fs::read(&sibling).unwrap(),b"sibling data");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test] fn owner_verification_rejects_changed_group_acl_or_identity() {
