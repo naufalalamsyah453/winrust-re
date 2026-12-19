@@ -70,6 +70,11 @@ const ACL_SCOPE_OPEN:Id=192;
 const ACL_SCOPE_BACK:Id=193;
 const ACL_SCOPE_CONFIRM:Id=194;
 const ACL_SCOPE_CHOICE:Id=195;
+const ACL_PROPAGATION_PREVIEW:Id=202;
+const ACL_PROPAGATION_PREV:Id=203;
+const ACL_PROPAGATION_NEXT:Id=204;
+const ACL_PROPAGATION_COPY:Id=205;
+const ACL_PROPAGATION_MESSAGE:u32=0x8000+59;
 const ACL_EFFECTIVE_MESSAGE:u32=0x8000+58;
 const SHARE_MESSAGE:u32=0x8000+54;
 const VERSION_COPY:Id=170;
@@ -216,9 +221,10 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),AllowScope(acl::Edit),AllowConfirm(acl::Edit),DenyReview(acl::DenyEdit),DenyScope(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveChoice,EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize}}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),AllowScope(acl::Edit),AllowConfirm(acl::Edit),DenyReview(acl::DenyEdit),DenyScope(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveChoice,EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize},PropagationLoading,PropagationError(String),Propagation{report:acl::PropagationReport,page:usize}}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 type EffectiveLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::AccessReport,String>>>>;
+type PropagationLookup=(std::sync::Arc<std::sync::atomic::AtomicBool>,std::sync::Arc<std::sync::Mutex<Option<Result<acl::PropagationReport,String>>>>);
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
 enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
 enum VersionRow{Vss(usize),History(usize)}
@@ -235,16 +241,16 @@ impl VersionChoice{
 struct VersionEdit{choice:VersionChoice,name:TextField}
 enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>),HistoryDone(Result<String,String>,file_history::View)}
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<size_scan::View>,scan_worker:Option<std::sync::Arc<size_scan::Worker>>,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_owner_mode:bool,acl_deny_mode:bool,acl_effective_mode:bool,acl_lookup:Option<AccountLookup>,effective_lookup:Option<EffectiveLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_owner_mode:bool,acl_deny_mode:bool,acl_effective_mode:bool,acl_lookup:Option<AccountLookup>,effective_lookup:Option<EffectiveLookup>,propagation_lookup:Option<PropagationLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
 
 impl Props{
     fn new(path:PathBuf)->Self{
         let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scan_worker:None,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_owner_mode:false,acl_deny_mode:false,acl_effective_mode:false,acl_lookup:None,effective_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_owner_mode:false,acl_deny_mode:false,acl_effective_mode:false,acl_lookup:None,effective_lookup:None,propagation_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
         p.refresh();p
     }
     fn refresh(&mut self){
-        self.stop_scan();self.scan=None;
+        self.cancel_propagation();self.stop_scan();self.scan=None;
         self.meta=std::fs::symlink_metadata(&self.path).ok();
         self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;self.acl_edit=None;self.acl_owner_mode=false;self.acl_deny_mode=false;self.acl_effective_mode=false;
         self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&EDITABLE_FLAGS);self.flags=self.original_flags;
@@ -469,6 +475,39 @@ impl Props{
         });
         if let Err(e)=spawned{cx.toast(format!("Could not start access check: {e}"),None);return}
         self.effective_lookup=Some(slot);self.acl_edit=Some(AclState::EffectiveLoading);cx.invalidate();
+    }
+    fn cancel_propagation(&self){
+        if let Some((cancel,_))=&self.propagation_lookup{cancel.store(true,std::sync::atomic::Ordering::Relaxed);}
+    }
+    fn launch_propagation(&mut self,cx:&mut Cx){
+        if self.propagation_lookup.is_some(){cx.toast("Previous preview is still finishing. Try again shortly.",None);return}
+        let rule=match &self.acl_edit{
+            Some(AclState::Review(edit))=>edit.preview_rule(),
+            Some(AclState::DenyReview(edit))=>edit.preview_rule(),
+            _=>None,
+        };
+        let (Some(rule),Ok(expected))=(rule,&self.security)else{return};
+        let expected=expected.clone();let path=self.path.clone();let hwnd=cx.hwnd();
+        let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slot:std::sync::Arc<std::sync::Mutex<Option<Result<acl::PropagationReport,String>>>>=std::sync::Arc::new(std::sync::Mutex::new(None));
+        let flag=cancel.clone();let worker=slot.clone();
+        let spawned=std::thread::Builder::new().name("winrust-acl-child-preview".into()).spawn(move||{
+            let result=acl::preview_propagation(&path,&expected,&rule,&flag);
+            if let Ok(mut cell)=worker.lock(){*cell=Some(result);}
+            unsafe{windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as *mut _,ACL_PROPAGATION_MESSAGE,0,0);}
+        });
+        if let Err(e)=spawned{cx.toast(format!("Could not start child preview: {e}"),None);return}
+        self.propagation_lookup=Some((cancel,slot));self.acl_edit=Some(AclState::PropagationLoading);cx.invalidate();
+    }
+    fn finish_propagation(&mut self,cx:&mut Cx){
+        let result=self.propagation_lookup.as_ref().and_then(|(_,slot)|slot.lock().ok()?.take());
+        let Some(result)=result else{return};
+        self.propagation_lookup=None;
+        if !matches!(&self.acl_edit,Some(AclState::PropagationLoading)){return}
+        self.acl_edit=Some(match result{
+            Ok(report)=>AclState::Propagation{report,page:0},
+            Err(error)=>AclState::PropagationError(error),
+        });cx.invalidate();
     }
     fn finish_effective_access(&mut self,cx:&mut Cx){
         let result=self.effective_lookup.as_ref().and_then(|slot|slot.lock().ok()?.take());
@@ -729,7 +768,7 @@ impl Props{
     }
 
 }
-impl Drop for Props{fn drop(&mut self){self.stop_scan();}}
+impl Drop for Props{fn drop(&mut self){self.cancel_propagation();self.stop_scan();}}
 impl App for Props{
     fn title(&self)->String{format!("{} — Properties",label(&self.path))}
     fn min_size(&self)->(f32,f32){(424.0,432.0)}
@@ -858,6 +897,54 @@ impl App for Props{
             button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             return
         }
+        if matches!(&self.acl_edit,Some(AclState::PropagationLoading)){
+            c.text_fit("Checking existing children…",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,53.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Reviewing up to 256 existing files and folders.",Rect::new(16.0,105.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("No permissions or file contents are changed.",Rect::new(16.0,140.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            return
+        }
+        if let Some(AclState::PropagationError(error))=&self.acl_edit{
+            c.text_fit("Child preview unavailable",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            let mut lines=Vec::new();let mut line=String::new();
+            for word in error.split_whitespace(){
+                if !line.is_empty()&&line.chars().count()+word.chars().count()+1>48{lines.push(std::mem::take(&mut line));}
+                if !line.is_empty(){line.push(' ');}line.push_str(word);
+            }
+            if !line.is_empty(){lines.push(line)}
+            for (i,line) in lines.iter().take(8).enumerate(){
+                c.text_fit(line,Rect::new(16.0,78.0+i as f32*24.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            }
+            c.text_fit("Nothing was changed. Refresh and retry if appropriate.",Rect::new(16.0,318.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Close",Kind::Accent);
+            return
+        }
+        if let Some(AclState::Propagation{report,page})=&self.acl_edit{
+            c.text_fit("Preview existing children",Rect::new(16.0,10.0,w-32.0,34.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&report.summary(),Rect::new(16.0,46.0,w-32.0,24.0),Font::new(12.0,500),look::T1,Align::Start);
+            c.text_fit(&format!("{} · {} · 0x{:08X}",if report.rule.is_deny(){"Deny"}else{"Allow"},report.scope(),report.rule.mask),Rect::new(16.0,72.0,w-32.0,21.0),Font::new(12.0,400),look::T2,Align::Start);
+            for (i,line) in report.rule.sid.as_bytes().chunks(48).take(2).enumerate(){
+                c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,94.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
+            if report.rows.is_empty(){
+                c.text_fit("No existing children found.",Rect::new(16.0,162.0,w-32.0,32.0),look::BODY,look::T2,Align::Center);
+            }
+            for (i,row) in report.rows.iter().skip(*page*3).take(3).enumerate(){
+                let y=132.0+i as f32*55.0;
+                c.fill(Rect::new(12.0,y,w-24.0,50.0),8.0,look::CARD);
+                c.text_fit(&row.path,Rect::new(20.0,y+3.0,w-40.0,22.0),look::BODY,look::T1,Align::Start);
+                c.text_fit(&format!("{}{}",row.status.label(),row.flags.map_or_else(String::new,|f|format!("  ·  0x{f:02X}"))),Rect::new(20.0,y+25.0,w-40.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
+            if *page>0{button(c,f,ACL_PROPAGATION_PREV,Rect::new(12.0,302.0,78.0,26.0),"Previous",Kind::Quiet);}
+            if *page+1<report.pages(){button(c,f,ACL_PROPAGATION_NEXT,Rect::new(w-90.0,302.0,78.0,26.0),"Next",Kind::Quiet);}
+            c.text_fit(&format!("{} / {}",*page+1,report.pages()),Rect::new(96.0,302.0,w-192.0,26.0),look::BODY,look::T2,Align::Center);
+            c.text_fit(if report.partial{"Partial preview: blocked branches or scan limit."}else{"Point-in-time review. Matching rules may have other origins."},Rect::new(16.0,333.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("Read-only · no ACLs changed. Candidates need revalidation.",Rect::new(16.0,357.0,w-32.0,22.0),Font::new(11.0,400),look::T2,Align::Start);
+            button(c,f,ACL_PROPAGATION_COPY,Rect::new(16.0,h-46.0,118.0,30.0),"Copy report",Kind::Quiet);
+            button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Close",Kind::Accent);
+            return
+        }
         if matches!(&self.acl_edit,Some(AclState::EffectiveLoading)){
             c.text_fit("Checking effective access…",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,53.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
@@ -926,7 +1013,9 @@ impl App for Props{
         }
         if let Some(AclState::DenyReview(edit))=&self.acl_edit{
             c.text_fit(if edit.can_strengthen(){"Choose the rights to deny"}else{"Reduce denied rights"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
-            c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            let preview=edit.preview_rule().is_some();
+            c.text_fit(&label(&self.path),Rect::new(16.0,49.0,if preview{w-168.0}else{w-32.0},26.0),look::BODY,look::T1,Align::Start);
+            if preview{button(c,f,ACL_PROPAGATION_PREVIEW,Rect::new(w-148.0,49.0,132.0,26.0),"Preview children…",Kind::Quiet);}
             for (i,line) in edit.ace().sid.as_bytes().chunks(48).enumerate(){
                 c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,76.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
             }
@@ -1118,7 +1207,9 @@ impl App for Props{
                 return
             }
             c.text_fit(if edit.adding(){"Add explicit Allow permissions"}else{"Edit explicit Allow permissions"},Rect::new(16.0,10.0,w-32.0,32.0),Font::new(18.0,600),look::T1,Align::Start);
-            c.text_fit(&label(&self.path),Rect::new(16.0,48.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            let preview=edit.preview_rule().is_some();
+            c.text_fit(&label(&self.path),Rect::new(16.0,48.0,if preview{w-168.0}else{w-32.0},26.0),look::BODY,look::T1,Align::Start);
+            if preview{button(c,f,ACL_PROPAGATION_PREVIEW,Rect::new(w-148.0,48.0,132.0,26.0),"Preview children…",Kind::Quiet);}
             for (i,line) in edit.ace().sid.as_bytes().chunks(48).take(2).enumerate(){
                 c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,74.0+i as f32*18.0,w-32.0,18.0),Font::new(12.0,400),look::T2,Align::Start);
             }
@@ -1281,13 +1372,17 @@ impl App for Props{
                 ACL_DENY_CONFIRM=>self.save_deny(cx),
                 ACL_EFFECTIVE_CURRENT=>{if matches!(&self.acl_edit,Some(AclState::EffectiveChoice)){self.launch_effective(None,cx);}},
                 ACL_EFFECTIVE_USER=>self.choose_effective_user(cx),
+                ACL_PROPAGATION_PREVIEW=>self.launch_propagation(cx),
+                ACL_PROPAGATION_PREV=>{if let Some(AclState::Propagation{page,..})=&mut self.acl_edit{*page=page.saturating_sub(1);cx.invalidate();}},
+                ACL_PROPAGATION_NEXT=>{if let Some(AclState::Propagation{report,page})=&mut self.acl_edit{*page=(*page+1).min(report.pages()-1);cx.invalidate();}},
+                ACL_PROPAGATION_COPY=>{if let Some(AclState::Propagation{report,..})=&self.acl_edit{cx.set_clipboard_text(report.copy_text());}},
                 ACL_EFFECTIVE_PREV=>{if let Some(AclState::Effective{page,..})=&mut self.acl_edit{*page=page.saturating_sub(1);cx.invalidate();}},
                 ACL_EFFECTIVE_NEXT=>{if let Some(AclState::Effective{report,page})=&mut self.acl_edit{*page=(*page+1).min(report.pages()-1);cx.invalidate();}},
                 ACL_EFFECTIVE_COPY=>{if let Some(AclState::Effective{report,..})=&self.acl_edit{cx.set_clipboard_text(report.copy_text());}},
                 ACL_INHERIT_PREV=>{if let Some(AclState::EnableInheritance(edit))=&mut self.acl_edit{edit.page=edit.page.saturating_sub(1);cx.invalidate();}},
                 ACL_INHERIT_NEXT=>{if let Some(AclState::EnableInheritance(edit))=&mut self.acl_edit{edit.page=(edit.page+1).min(edit.pages()-1);cx.invalidate();}},
                 ACL_REVIEW_REMOVE=>{if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.review_remove();cx.invalidate();}},
-                ACL_CANCEL=>{self.acl_edit=None;cx.invalidate();},
+                ACL_CANCEL=>{self.cancel_propagation();self.acl_edit=None;cx.invalidate();},
                 i if (ACL_RIGHT..ACL_RIGHT+acl::RIGHTS.len() as Id).contains(&i)=>{
                     if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.toggle(acl::RIGHTS[(i-ACL_RIGHT)as usize].0);cx.invalidate();}
                     if let Some(AclState::DenyReview(edit))=&mut self.acl_edit{edit.toggle(edit.rights()[(i-ACL_RIGHT)as usize].0);cx.invalidate();}
@@ -1347,7 +1442,7 @@ impl App for Props{
             return false
         }
         if self.acl_edit.is_some(){
-            if vk==0x1b{self.acl_edit=None;cx.invalidate();return true}
+            if vk==0x1b{self.cancel_propagation();self.acl_edit=None;cx.invalidate();return true}
             if cx.focus==Some(ACL_SID){if let Some(AclState::Sid(sid))=&mut self.acl_edit{
                 let ev=field::key(sid,cx,vk,mods,winrust_ui::anim::now_ms());if ev==Ev::Enter{self.review_add_acl(cx);return true}cx.invalidate();return ev.used()
             }}
@@ -1381,6 +1476,7 @@ impl App for Props{
         }
         else if msg==ACL_LOOKUP_MESSAGE{self.finish_acl_lookup(cx);}
         else if msg==ACL_EFFECTIVE_MESSAGE{self.finish_effective_access(cx);}
+        else if msg==ACL_PROPAGATION_MESSAGE{self.finish_propagation(cx);}
         else if msg==SHARE_MESSAGE{
             let(generation,message)=unsafe{*Box::from_raw(wp as *mut (u64,ShareMessage))};
             if generation!=self.share_generation{return}

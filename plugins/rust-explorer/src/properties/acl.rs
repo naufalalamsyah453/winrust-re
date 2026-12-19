@@ -1064,6 +1064,9 @@ pub(super) struct DenyEdit{
     pub(super) wanted:u32,can_strengthen:bool,folder_path:Option<PathBuf>,scope:u8,_parent_locks:Vec<File>,
 }
 impl DenyEdit{
+    pub(super) fn preview_rule(&self)->Option<Ace>{
+        (self.folder()&&matches!(self.operation,Operation::Modify(_))&&self.wanted==self.ace.mask&&self.scope==self.ace.flags&&propagation_rule(&self.ace)).then(||self.ace.clone())
+    }
     fn review(path:&Path,expected:&Snapshot)->Result<(File,Snapshot,Option<PathBuf>,Vec<File>),String>{
         if !expected.can_add_deny(){return Err("Deny editing requires a supported ordinary file or folder ACL.".into())}
         let (target,live,mut locks)=super::versions::target(path)?;
@@ -1191,6 +1194,9 @@ fn open_folder_exclusive(path:&Path)->Result<File,String>{
         .open(path).map_err(|e|format!("Cannot lock this folder for a folder-only change. Close other folder views or stop its scan, then retry: {e}"))
 }
 impl Edit {
+    pub(super) fn preview_rule(&self)->Option<Ace>{
+        (self.folder()&&self.unchanged()&&propagation_rule(&self.ace)).then(||self.ace.clone())
+    }
     fn review(path:&Path,expected:&Snapshot)->Result<(File,Snapshot,Option<PathBuf>,Vec<File>),String>{
         if expected.identity.attributes&0x10!=0{
             if !expected.acl.as_ref().is_some_and(|a|folder_acl_supported(a)){
@@ -1320,6 +1326,146 @@ impl Edit {
     }
 }
 
+
+// A bounded audit, not a write plan: a matching ACE does not establish its
+// provenance, and a candidate does not imply WRITE_DAC or effective access.
+const PROPAGATION_LIMIT:usize=256;
+const PROPAGATION_DEPTH:usize=24;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum PropagationStatus{Candidate,Matching,Conflict,Protected,Unsupported,Unavailable,OutOfScope,Limit}
+impl PropagationStatus{
+    pub(super) fn label(self)->&'static str{match self{
+        Self::Candidate=>"Candidate · rule missing",Self::Matching=>"Matching inherited rule",
+        Self::Conflict=>"Blocked · conflicting SID",Self::Protected=>"Blocked · protected DACL",
+        Self::Unsupported=>"Blocked · unsupported ACL",Self::Unavailable=>"Blocked · unavailable or changed",
+        Self::OutOfScope=>"Outside selected scope",Self::Limit=>"Blocked · scan limit",
+    }}
+    fn traversable(self)->bool{matches!(self,Self::Candidate|Self::Matching)}
+}
+pub(super) struct PropagationRow{pub(super) path:String,pub(super) status:PropagationStatus,pub(super) flags:Option<u8>}
+pub(super) struct PropagationReport{
+    pub(super) rule:Ace,pub(super) rows:Vec<PropagationRow>,pub(super) partial:bool,
+}
+impl PropagationReport{
+    pub(super) fn pages(&self)->usize{self.rows.len().div_ceil(3).max(1)}
+    pub(super) fn scope(&self)->&'static str{folder_scope_label(self.rule.flags).unwrap_or("Unsupported")}
+    pub(super) fn summary(&self)->String{
+        let count=|s|self.rows.iter().filter(|r|r.status==s).count();
+        let candidate=count(PropagationStatus::Candidate);let matching=count(PropagationStatus::Matching);
+        let outside=count(PropagationStatus::OutOfScope);
+        format!("{} candidates · {} matching · {} blocked · {} outside",candidate,matching,self.rows.len()-candidate-matching-outside,outside)
+    }
+    pub(super) fn copy_text(&self)->String{
+        let mut text=format!("Read-only existing-children preview\r\n{} SID {} · mask 0x{:08X} · {}\r\n{}\r\n{}\r\nNo ACLs changed. Matches do not prove provenance. Candidates require revalidation.\r\n",
+            if self.rule.kind==0{"Allow"}else{"Deny"},self.rule.sid,self.rule.mask,self.scope(),self.summary(),
+            if self.partial{"Partial coverage: blocked branches or scan limit."}else{"No blocked branches or scan limit encountered."});
+        for row in &self.rows{
+            text.push_str(&format!("{} | {} | {}\r\n",row.path,row.status.label(),row.flags.map_or_else(||"—".into(),|f|format!("Flags 0x{f:02X}"))));
+        }
+        text
+    }
+}
+fn propagation_rule(ace:&Ace)->bool{
+    ace.flags&3!=0&&(ace.editable_folder_scope()||ace.editable_folder_deny())
+}
+fn propagation_flags(parent:u8,folder:bool)->Option<u8>{
+    if folder{folder_child_flags(parent)}else if parent&1!=0{Some(0x10)}else{None}
+}
+fn propagation_status(control:u16,bytes:Option<&[u8]>,rule:&Ace,flags:u8,folder:bool)->PropagationStatus{
+    use PropagationStatus::*;
+    if control&DACL_PROTECTED!=0{return Protected}
+    let Some(bytes)=bytes.filter(|a|deny_acl_supported(a,folder))else{return Unsupported};
+    let Some(list)=entries(bytes)else{return Unsupported};
+    let mut same=list.iter().filter(|a|a.sid==rule.sid);
+    match same.next(){
+        None=>Candidate,
+        Some(a) if a.kind==rule.kind&&a.flags==flags&&a.mask==rule.mask&&same.next().is_none()=>Matching,
+        _=>Conflict,
+    }
+}
+fn propagation_cancelled(cancel:&std::sync::atomic::AtomicBool)->Result<(),String>{
+    if cancel.load(std::sync::atomic::Ordering::Relaxed){Err("Preview cancelled.".into())}else{Ok(())}
+}
+// The parent handles remain live during enumeration. Every opened child must
+// resolve to the exact enumerated path on the same volume. Do not follow
+// reparse points, aliases, hard-linked files or unsupported ACL branches.
+fn propagation_scan_dir(root:&super::versions::Target,dir:&Path,parent_flags:u8,depth:usize,limit:usize,
+    report:&mut PropagationReport,cancel:&std::sync::atomic::AtomicBool)->Result<(),String>{
+    use PropagationStatus::*;
+    propagation_cancelled(cancel)?;
+    let items=std::fs::read_dir(dir).map_err(|e|format!("Cannot list folder: {e}"))?;
+    for item in items{
+        propagation_cancelled(cancel)?;
+        if report.rows.len()>=limit{report.partial=true;break}
+        let item=match item{Ok(item)=>item,Err(_)=>{
+            report.partial=true;
+            report.rows.push(PropagationRow{path:format!("{} (unavailable entry)",dir.display()),status:Unavailable,flags:None});
+            continue
+        }};
+        let path=item.path();
+        let relative=path.strip_prefix(&root.path).unwrap_or(&path).to_string_lossy().into_owned();
+        let index=report.rows.len();
+        report.rows.push(PropagationRow{path:relative,status:Unavailable,flags:None});
+        let result=(||->Result<(),String>{
+            let (target,live,_locks)=super::versions::target(&path)?;
+            if target.path!=path||target.volume!=root.volume||!target.parts.starts_with(&root.parts){
+                return Err("Child path or volume changed.".into())
+            }
+            let id=identity(&live)?;
+            let folder=id.attributes&0x10!=0;
+            if !folder&&!single_link(&live){return Err("Multiple hard links.".into())}
+            let Some(flags)=propagation_flags(parent_flags,folder)else{
+                report.rows[index].status=OutOfScope;return Ok(())
+            };
+            report.rows[index].flags=Some(flags);
+            let file=open(&target.path,false)?;
+            let before=snapshot(&file)?;
+            if before.identity!=id{return Err("Child identity changed.".into())}
+            let status=propagation_status(before.control,before.acl.as_deref(),&report.rule,flags,folder);
+            report.rows[index].status=status;
+            if folder&&status.traversable(){
+                if depth>=PROPAGATION_DEPTH{
+                    report.rows[index].status=Limit;
+                }else{
+                    propagation_scan_dir(root,&target.path,flags,depth+1,limit,report,cancel)?;
+                }
+            }
+            if !before.same(&snapshot(&file)?){return Err("Child ACL changed during preview.".into())}
+            Ok(())
+        })();
+        propagation_cancelled(cancel)?;
+        if result.is_err(){report.rows[index].status=Unavailable;}
+        if !report.rows[index].status.traversable()&&report.rows[index].status!=OutOfScope{report.partial=true;}
+        // If a previously scanned ancestor became stale, its descendants are
+        // not valid candidates either. Keep the rows for the scan budget.
+        if result.is_err(){for row in &mut report.rows[index+1..]{row.status=Unavailable;}}
+    }
+    Ok(())
+}
+pub(super) fn preview_propagation(path:&Path,expected:&Snapshot,rule:&Ace,
+    cancel:&std::sync::atomic::AtomicBool)->Result<PropagationReport,String>{
+    preview_propagation_limited(path,expected,rule,cancel,PROPAGATION_LIMIT)
+}
+fn preview_propagation_limited(path:&Path,expected:&Snapshot,rule:&Ace,
+    cancel:&std::sync::atomic::AtomicBool,limit:usize)->Result<PropagationReport,String>{
+    propagation_cancelled(cancel)?;
+    if expected.identity.attributes&0x10==0||!propagation_rule(rule)||
+        !expected.entries.contains(rule)||expected.entries.iter().filter(|a|a.sid==rule.sid).count()!=1||
+        !expected.acl.as_ref().is_some_and(|a|deny_acl_supported(a,true)){
+        return Err("Select one saved, unambiguous, supported inheritable Allow or Deny rule.".into())
+    }
+    let (root,live,_locks)=super::versions::target(path)?;
+    let file=open(&root.path,false)?;
+    if identity(&live)?!=expected.identity||!expected.same(&snapshot(&file)?){
+        return Err("Folder identity or ACL changed. Refresh Properties.".into())
+    }
+    let mut report=PropagationReport{rule:rule.clone(),rows:Vec::new(),partial:false};
+    propagation_scan_dir(&root,&root.path,rule.flags,1,limit.min(PROPAGATION_LIMIT),&mut report,cancel)?;
+    propagation_cancelled(cancel)?;
+    if !expected.same(&snapshot(&file)?){return Err("Folder ACL changed during preview. Refresh Properties.".into())}
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1332,6 +1478,42 @@ mod tests {
         }
         bytes.extend([9,0,8,0,0x12,0x34,0x56,0x78]);
         let n = bytes.len() as u16; bytes[2..4].copy_from_slice(&n.to_le_bytes()); bytes
+    }
+
+    #[test] fn propagation_preview_classifies_rules_and_scopes(){
+        use PropagationStatus::*;
+        fn make(rules:&[(u8,u8,u32,u32)])->Vec<u8>{
+            let mut b=vec![2,0,0,0,0,0,0,0];
+            for &(kind,flags,mask,rid) in rules{
+                b.extend([kind,flags,20,0]);b.extend(mask.to_le_bytes());
+                b.extend([1,1,0,0,0,0,0,5]);b.extend(rid.to_le_bytes());
+            }
+            let n=b.len()as u16;b[2..4].copy_from_slice(&n.to_le_bytes());
+            b[4..6].copy_from_slice(&(rules.len()as u16).to_le_bytes());b
+        }
+        for kind in [0,1]{
+            let rule=Ace{offset:8,kind,flags:3,mask:128,sid:"S-1-5-21".into()};
+            let candidate=make(&[(0,0,129,20)]);
+            let matching=make(&[(0,0,129,20),(kind,0x10,128,21)]);
+            let conflict=make(&[(0,0,129,20),(kind,0x10,1,21)]);
+            let opposite=make(&[(0,0,129,20),(1-kind,0x10,128,21)]);
+            let duplicate=make(&[(0,0,129,20),(kind,0x10,128,21),(kind,0x10,128,21)]);
+            assert_eq!(propagation_status(0,Some(&candidate),&rule,0x10,false),Candidate);
+            assert_eq!(propagation_status(0,Some(&matching),&rule,0x10,false),Matching);
+            for bytes in [&conflict,&opposite,&duplicate]{
+                assert_eq!(propagation_status(0,Some(bytes),&rule,0x10,false),Conflict);
+            }
+            assert_eq!(propagation_status(DACL_PROTECTED,Some(&matching),&rule,0x10,false),Protected);
+            assert_eq!(propagation_status(0,None,&rule,0x10,false),Unsupported);
+            assert_eq!(propagation_status(0,Some(&make(&[(0,0,0x8000_0000,20)])),&rule,0x10,false),Unsupported);
+        }
+        assert_eq!(propagation_flags(3,true),Some(0x13));
+        assert_eq!(propagation_flags(3,false),Some(0x10));
+        assert_eq!(propagation_flags(2,false),None);
+        assert_eq!(propagation_flags(0x09,true),Some(0x19));
+        assert_eq!(propagation_flags(0x19,false),Some(0x10));
+        assert_eq!(propagation_flags(0x19,true),Some(0x19));
+        assert_eq!(propagation_flags(0,false),None);
     }
     #[test] fn only_selected_mask_changes_and_other_aces_are_preserved() {
         let bytes = acl_bytes();
@@ -2304,6 +2486,30 @@ mod tests {
         let before_file_acl=inspect(&before_file).unwrap();let before_sub_acl=inspect(&before_sub).unwrap();
         assert!(before_file_acl.entries.iter().any(|a|a.sid==sid&&a.flags==0x10&&a.mask==128));
         assert!(before_sub_acl.entries.iter().any(|a|a.sid==sid&&a.flags==0x13&&a.mask==128));
+        // Read-only audit of the saved scoped Allow, including old and new descendants.
+        let review=Edit::begin(&folder,&added,index).unwrap();
+        let rule=review.preview_rule().unwrap();drop(review);
+        let cancel=std::sync::atomic::AtomicBool::new(false);
+        let report=preview_propagation(&folder,&added,&rule,&cancel).unwrap();
+        assert!(!report.partial);
+        assert_eq!(report.rows.len(),5);
+        let status=|path:&Path|report.rows.iter().find(|row|Path::new(&row.path)==path).map(|row|row.status);
+        for p in [&child,&sub,&nested]{
+            assert_eq!(status(p.strip_prefix(&folder).unwrap()),Some(PropagationStatus::Candidate));
+        }
+        for p in [&before_file,&before_sub]{
+            assert_eq!(status(p.strip_prefix(&folder).unwrap()),Some(PropagationStatus::Matching));
+        }
+        let limited=preview_propagation_limited(&folder,&added,&rule,&cancel,1).unwrap();
+        assert!(limited.partial);assert_eq!(limited.rows.len(),1);
+        assert!(preview_propagation(&folder,&initial,&rule,&cancel).is_err());
+        cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+        assert!(preview_propagation(&folder,&added,&rule,&cancel).is_err());
+        check_unchanged();
+        assert!(added.same(&inspect(&folder).unwrap()));
+        assert!(before_file_acl.same(&inspect(&before_file).unwrap()));
+        assert!(before_sub_acl.same(&inspect(&before_sub).unwrap()));
+
         let mut change=Edit::begin(&folder,&added,index).unwrap();
         assert!(change.can_choose_scope());change.choose_scope(0x09);change.toggle(1);
         assert!(change.can_review());change.save().unwrap();drop(change);check_unchanged();
