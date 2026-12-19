@@ -3,6 +3,7 @@
 use super::{Rows,row};
 use std::path::Path;
 mod store;
+pub(super) use store::Review;
 use windows::Win32::{
     Storage::FileHistory::{FhConfigMgr,IFhConfigMgr,FHCFG_E_CONFIG_FILE_NOT_FOUND,
         FHCFG_E_TARGET_NOT_CONFIGURED,FHCFG_E_TARGET_NOT_CONNECTED,FH_STATUS_DISABLED,
@@ -39,8 +40,15 @@ impl View{
     }
     pub(super) fn candidate_rows(&self)->Rows{
         let Self::Configured{listing:Some(Ok(list)),..}=self else{return Vec::new()};
-        list.candidates.iter().map(|candidate|row(&format!("FH {}",candidate.date),
-            format!("{} · list only · {}",crate::size_text(candidate.bytes),candidate.path.display()))).collect()
+        list.candidates.iter().enumerate().map(|(i,candidate)|row(&format!("FH {}",candidate.date),
+            format!("{} · {} · {}",crate::size_text(candidate.bytes),if list.can_copy(i){"catalog unverified"}else{"list only"},candidate.path.display()))).collect()
+    }
+    pub(super) fn can_copy(&self,i:usize)->bool{
+        matches!(self,Self::Configured{listing:Some(Ok(list)),..} if list.can_copy(i))
+    }
+    pub(super) fn review(&self,i:usize)->Option<Review>{
+        let Self::Configured{listing:Some(Ok(list)),..}=self else{return None};
+        list.review(i)
     }
 }
 struct Com;
@@ -96,6 +104,15 @@ pub(super) fn inspect(path:&Path,emit:impl FnOnce(View))->View{
         Some(store::inspect(path,&url))
     }else{Some(Err("No accessible configured backup target.".into()))};
     View::Configured{status,target,listing}
+}
+pub(super) fn export(path:&Path,review:&Review,name:&str)->Result<String,String>{
+    let _com=Com::init().map_err(|e|format!("File History COM unavailable: {}",e.code()))?;
+    let mgr:IFhConfigMgr=unsafe{CoCreateInstance(&FhConfigMgr,None,CLSCTX_INPROC_SERVER)}
+        .map_err(|e|format!("File History provider unavailable: {}",e.code()))?;
+    unsafe{mgr.LoadConfiguration()}.map_err(|e|format!("Cannot reload File History configuration: {}",e.code()))?;
+    let target=unsafe{mgr.GetDefaultTarget()}.map_err(|e|format!("Backup target unavailable: {}",e.code()))?;
+    let url=unsafe{target.GetStringProperty(FH_TARGET_URL)}.map_err(|e|format!("Backup target path unavailable: {}",e.code()))?.to_string();
+    store::export(path,&url,review,name)
 }
 #[cfg(test)]
 mod tests{

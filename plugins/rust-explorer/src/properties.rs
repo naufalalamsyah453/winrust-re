@@ -188,8 +188,18 @@ enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
 enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
-struct VersionEdit{version:versions::Version,name:TextField}
-enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>)}
+enum VersionRow{Vss(usize),History(usize)}
+enum VersionChoice{Vss{info:versions::Inspection,item:versions::Version},History(file_history::Review)}
+impl VersionChoice{
+    fn target(&self)->&Path{match self{Self::Vss{info,..}=>&info.target.path,Self::History(review)=>review.target()}}
+    fn date(&self)->String{match self{Self::Vss{item,..}=>item.date(),Self::History(review)=>review.date()}}
+    fn size(&self)->String{match self{Self::Vss{item,..}=>item.size(),Self::History(review)=>review.size()}}
+    fn label(&self)->&str{match self{Self::Vss{..}=>"VSS snapshot",Self::History(_)=>"File History direct copy · catalog unverified"}}
+    fn source(&self)->String{match self{Self::Vss{..}=>"Existing local shadow snapshot".into(),Self::History(review)=>review.source().display().to_string()}}
+    fn suggested_name(&self)->String{match self{Self::Vss{info,item}=>item.suggested_name(&info.target.path),Self::History(review)=>review.suggested_name()}}
+}
+struct VersionEdit{choice:VersionChoice,name:TextField}
+enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>),HistoryDone(Result<String,String>,file_history::View)}
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<size_scan::View>,scan_worker:Option<std::sync::Arc<size_scan::Worker>>,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,
     name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<acl::Edit>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
 
@@ -308,31 +318,60 @@ impl Props{
         let generation=self.version_generation;let hwnd=self.hwnd;let path=self.path.clone();
         std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,VERSION_MESSAGE,(generation,VersionMessage::Inspected(versions::inspect(&path)))));
     }
-    fn version_row(&self,row:usize)->Option<usize>{
+    fn version_row(&self,row:usize)->Option<VersionRow>{
         if self.tab!=4||self.version_working||self.dirty(){return None}
-        let VersionState::Ready(info)=&self.versions else{return None};
-        info.export_row(file_history::vss_row(row)?)
+        let relative=file_history::vss_row(row)?;
+        let count=match &self.versions{
+            VersionState::Ready(info)=>{
+                if let Some(i)=info.export_row(relative){return Some(VersionRow::Vss(i))}
+                4+info.versions.len()
+            }
+            VersionState::Error(_)=>3,
+            // No History button until the number of preceding VSS rows
+            // is settled. A delayed VSS query cannot remap a live button.
+            VersionState::Idle|VersionState::Loading=>return None,
+        };
+        let index=relative.checked_sub(count)?;
+        self.history.can_copy(index).then_some(VersionRow::History(index))
     }
     fn open_version(&mut self,row:usize,cx:&mut Cx){
-        let Some(i)=self.version_row(row)else{return};
-        let VersionState::Ready(info)=&self.versions else{return};
-        let version=info.versions[i].clone();
-        let mut name=TextField::new();name.set_text(&version.suggested_name(&info.target.path));
-        self.version_edit=Some(VersionEdit{version,name});cx.invalidate();
+        let Some(index)=self.version_row(row)else{return};
+        let choice=match index{
+            VersionRow::Vss(i)=>{
+                let VersionState::Ready(info)=&self.versions else{return};
+                VersionChoice::Vss{info:info.clone(),item:info.versions[i].clone()}
+            }
+            VersionRow::History(i)=>{
+                let Some(review)=self.history.review(i)else{return};
+                VersionChoice::History(review)
+            }
+        };
+        let mut name=TextField::new();name.set_text(&choice.suggested_name());
+        self.version_edit=Some(VersionEdit{choice,name});cx.invalidate();
     }
     fn confirm_version(&mut self,cx:&mut Cx){
         if self.version_working||self.dirty(){return}
         let Some(edit)=&self.version_edit else{return};
         if !versions::valid_name(&edit.name.text){cx.toast("Choose a valid new file name (up to 180 characters).",None);return}
-        let VersionState::Ready(info)=&self.versions else{return};
-        let info=info.clone();let edit=self.version_edit.take().unwrap();
-        let version=edit.version;let name=edit.name.text;
+        let edit=self.version_edit.take().unwrap();
+        let name=edit.name.text;
         self.version_working=true;self.version_generation=self.version_generation.wrapping_add(1);
         let generation=self.version_generation;let hwnd=self.hwnd;let path=self.path.clone();
+        // Freeze both provider generations when a reviewed copy starts.
+        // A queued history result cannot replace the reviewed candidate.
+        if matches!(&edit.choice,VersionChoice::History(_)){self.history_generation=self.history_generation.wrapping_add(1);}
         std::thread::spawn(move||{
-            let result=versions::export(&path,&info,&version,&name);
-            let latest=versions::inspect(&path);
-            crate::fm::live::post_boxed(hwnd,VERSION_MESSAGE,(generation,VersionMessage::Done(result,latest)));
+            let message=match edit.choice{
+                VersionChoice::Vss{info,item}=>{
+                    let result=versions::export(&path,&info,&item,&name);
+                    VersionMessage::Done(result,versions::inspect(&path))
+                }
+                VersionChoice::History(review)=>{
+                    let result=file_history::export(&path,&review,&name);
+                    VersionMessage::HistoryDone(result,file_history::inspect(&path,|_|{}))
+                }
+            };
+            crate::fm::live::post_boxed(hwnd,VERSION_MESSAGE,(generation,message));
         });cx.invalidate();
     }
     fn toggle(&mut self,mask:u32){
@@ -434,19 +473,20 @@ impl App for Props{
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         if self.version_working{
             c.text_fit("Saving previous version…",Rect::new(16.0,14.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
-            c.text_fit("Copying and verifying the snapshot file.",Rect::new(16.0,65.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Copying and verifying the selected saved file.",Rect::new(16.0,65.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
             c.text_fit("The original will not be overwritten.",Rect::new(16.0,96.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
             return
         }
         if let Some(edit)=&mut self.version_edit{
-            let VersionState::Ready(info)=&self.versions else{return};
             c.text_fit("Save previous version as copy",Rect::new(16.0,12.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
-            c.text_fit(&edit.version.date(),Rect::new(16.0,56.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit(&edit.version.size(),Rect::new(16.0,84.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
-            c.text_fit("Save in the original folder",Rect::new(16.0,116.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
-            c.text_fit(&info.target.path.parent().unwrap_or(&info.target.path).display().to_string(),Rect::new(16.0,142.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("New file name",Rect::new(16.0,176.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
-            field::field(c,f,VERSION_NAME,Rect::new(16.0,203.0,w-32.0,34.0),&mut edit.name,"New name");
+            c.text_fit(edit.choice.label(),Rect::new(16.0,49.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(&format!("{} · {}",edit.choice.date(),edit.choice.size()),Rect::new(16.0,75.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(&edit.choice.source(),Rect::new(16.0,101.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Save in the original folder",Rect::new(16.0,128.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            let target=edit.choice.target();
+            c.text_fit(&target.parent().unwrap_or(target).display().to_string(),Rect::new(16.0,152.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("New file name",Rect::new(16.0,181.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            field::field(c,f,VERSION_NAME,Rect::new(16.0,207.0,w-32.0,34.0),&mut edit.name,"New name");
             c.text_fit("Default data stream only; no original metadata restored.",Rect::new(16.0,248.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
             c.text_fit("Copy inherits the destination folder permissions.",Rect::new(16.0,279.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
             c.text_fit("Existing files are never overwritten.",Rect::new(16.0,310.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
@@ -556,9 +596,9 @@ impl App for Props{
             button(c,f,CALC,Rect::new(12.0,346.0,120.0,28.0),if self.scanning(){"Stop scan"}else{"Recalculate"},Kind::Quiet);
         }else if pages>1{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
-            c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · VSS versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
+            c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · Versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Exact local folder shares · not parent shares",4=>"VSS copies · File History list only (catalog unverified)",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
@@ -684,6 +724,11 @@ impl App for Props{
             let(generation,message)=unsafe{*Box::from_raw(wp as *mut (u64,VersionMessage))};
             if generation!=self.version_generation{return}
             let latest=match message{
+                VersionMessage::HistoryDone(result,view)=>{
+                    self.history=view;self.version_working=false;self.page=0;
+                    match result{Ok(note)=>cx.toast(note,None),Err(err)=>cx.toast(err,None)}
+                    cx.invalidate();return
+                }
                 VersionMessage::Inspected(result)=>result,
                 VersionMessage::Done(result,latest)=>{
                     self.version_working=false;self.page=0;

@@ -151,19 +151,48 @@ fn candidate_date(original:&str,saved:&str)->Option<(u64,String)>{
     let d=stamp[..19].replace(['_',' '],"");
     versions::dmtf(&format!("{d}.000000+000"))
 }
+#[derive(Clone,Debug)]
+pub(super) struct Candidate{pub(super) date:String,pub(super) path:PathBuf,pub(super) bytes:u64,ticks:u64,stamp:versions::Stamp}
+#[derive(Clone,Debug)]
+struct Context{live:versions::Target,config:Config,parent:PathBuf,directory:versions::Stamp,ntfs:bool}
 #[derive(Debug)]
-pub(super) struct Candidate{pub(super) date:String,pub(super) path:PathBuf,pub(super) bytes:u64,ticks:u64}
+struct Dataset{context:Context,_locks:Vec<File>}
 #[derive(Debug)]
-pub(super) struct Listing{pub(super) candidates:Vec<Candidate>,pub(super) partial:bool,pub(super) unreadable:usize}
+pub(super) struct Listing{pub(super) candidates:Vec<Candidate>,pub(super) partial:bool,pub(super) unreadable:usize,context:Option<Context>}
 impl Listing{
     pub(super) fn summary(&self)->String{
         format!("{} direct match(es){}{}; catalog unverified",self.candidates.len(),if self.partial{" · partial"}else{""},
             if self.unreadable>0{format!(" · {} unavailable",self.unreadable)}else{String::new()})
     }
+    pub(super) fn can_copy(&self,i:usize)->bool{
+        self.context.as_ref().is_some_and(|c|c.ntfs)&&self.candidates.get(i).is_some_and(|c|c.bytes<=versions::MAX_EXPORT)
+    }
+    pub(super) fn review(&self,i:usize)->Option<Review>{
+        if !self.can_copy(i){return None}
+        Some(Review{context:self.context.as_ref()?.clone(),candidate:self.candidates.get(i)?.clone()})
+    }
+}
+// The UI freezes the exact selected candidate and dataset, not a row index.
+// Only a new guarded copy is permitted, never an in-place restoration.
+#[derive(Clone,Debug)]
+pub(in crate::properties) struct Review{context:Context,candidate:Candidate}
+impl Review{
+    pub(in crate::properties) fn date(&self)->String{self.candidate.date.clone()}
+    pub(in crate::properties) fn size(&self)->String{crate::properties::bytes(self.candidate.bytes)}
+    pub(in crate::properties) fn target(&self)->&Path{&self.context.live.path}
+    pub(in crate::properties) fn source(&self)->&Path{&self.candidate.path}
+    pub(in crate::properties) fn suggested_name(&self)->String{
+        let date=self.candidate.date[..19].replace(['-',':',' '],"");
+        let path=self.target();
+        let stem=path.file_stem().and_then(|s|s.to_str()).unwrap_or("File");
+        let ext=path.extension().and_then(|s|s.to_str()).filter(|s|s.encode_utf16().count()<=24).map_or(String::new(),|s|format!(".{s}"));
+        let name=format!("{stem}.history-{date}{ext}");
+        if versions::valid_name(&name){name}else{format!("History-version-{date}")}
+    }
 }
 fn scan_directory(dir:&Path,original:&str)->Result<Listing,String>{
     let _lock=directories(dir)?;
-    let mut result=Listing{candidates:Vec::new(),partial:false,unreadable:0};
+    let mut result=Listing{candidates:Vec::new(),partial:false,unreadable:0,context:None};
     let start=Instant::now();
     for(i,e)in std::fs::read_dir(dir).map_err(|e|format!("Mapped folder unavailable: {e}"))?.enumerate(){
         if i>=ENTRY_MAX||start.elapsed()>SCAN_LIMIT||result.candidates.len()>=MATCH_MAX{result.partial=true;break}
@@ -172,34 +201,65 @@ fn scan_directory(dir:&Path,original:&str)->Result<Listing,String>{
         let Some((ticks,date))=candidate_date(original,name)else{continue};
         let path=dir.join(name);
         match checked_open(&path,false,false){
-            Ok((_f,st))=>result.candidates.push(Candidate{date,path,bytes:st.bytes,ticks}),
+            Ok((_f,st))=>result.candidates.push(Candidate{date,path,bytes:st.bytes,ticks,stamp:st}),
             Err(_)=>{result.unreadable+=1;result.partial=true},
         }
     }
     result.candidates.sort_by(|a,b|b.ticks.cmp(&a.ticks).then(a.path.cmp(&b.path)));Ok(result)
 }
-pub(super) fn inspect(path:&Path,configured_url:&str)->Result<Listing,String>{
+fn dataset(path:&Path,configured_url:&str)->Result<Dataset,String>{
     let api_drive=drive(configured_url).ok_or("Only a configured local drive is supported.")?;
     if !local_drive(api_drive){return Err("Configured backup drive is not connected as a local fixed/removable drive.".into())}
     let _rt=Runtime::init()?;
-    let(live,_file,_parents)=versions::target(path)?;
+    let(live,live_file,mut locks)=versions::target(path)?;
     if live.stamp.dir(){return Err("Directory versions require the File History catalog.".into())}
     let source_drive=live.path.to_str().and_then(|s|s.get(..3)).and_then(drive).ok_or("Cannot resolve source drive.")?;
     if source_drive==api_drive{return Err("Selected file is on the backup drive itself.".into())}
-    let(local,_local_locks)=pair(&known_config()?)?;
+    let(local,local_locks)=pair(&known_config()?)?;
     if local.drive!=api_drive{return Err("File History API and local configuration disagree about the target.".into())}
     let root=disk_root(api_drive);
     let(root_lock,_)=checked_open(&root,true,false)?;
     if volume(&versions::final_path(&root_lock,1)?).as_deref()!=Some(local.volume.as_str()){return Err("Connected backup drive does not match configured volume identity.".into())}
+    if volume(&live.volume).as_deref()==Some(local.volume.as_str()){return Err("Backup and selected file are on the same volume.".into())}
+    let ntfs=versions::ntfs(&root_lock);
     let dataset=root.join("FileHistory").join(&local.user).join(&local.computer);
-    let(backup,_backup_locks)=pair(&dataset.join("Configuration"))?;
+    let(backup,backup_locks)=pair(&dataset.join("Configuration"))?;
     if !same_dataset(&local,&backup){return Err("Backup configuration belongs to a different dataset.".into())}
     let mut parent=dataset.join("Data").join((source_drive as char).to_string());
-    let(original,parents)=live.parts.split_last().ok_or("No ordinary file to look up.")?;
+    let(_,parents)=live.parts.split_last().ok_or("No ordinary file to look up.")?;
     for part in parents{parent.push(part);}
-    // Exact directory only: no guessed overflow, staging, renamed files or
-    // alternate user/machine datasets; no read of backup file data.
-    scan_directory(&parent,original)
+    let parent_locks=directories(&parent)?;
+    let directory=versions::stamp(parent_locks.last().ok_or("Missing data directory handle.")?)?;
+    locks.push(live_file);locks.extend(local_locks);locks.push(root_lock);locks.extend(backup_locks);locks.extend(parent_locks);
+    Ok(Dataset{context:Context{live,config:local,parent,directory,ntfs},_locks:locks})
+}
+pub(super) fn inspect(path:&Path,configured_url:&str)->Result<Listing,String>{
+    let locked=dataset(path,configured_url)?;
+    let original=locked.context.live.parts.last().ok_or("No ordinary file to look up.")?;
+    let mut listing=scan_directory(&locked.context.parent,original)?;
+    listing.context=Some(locked.context.clone());Ok(listing)
+}
+fn same_context(a:&Context,b:&Context)->bool{
+    a.ntfs&&b.ntfs&&versions::same_target(&a.live,&b.live)&&a.config==b.config&&a.parent==b.parent&&a.directory.same_object(&b.directory)
+}
+pub(super) fn export(path:&Path,configured_url:&str,review:&Review,name:&str)->Result<String,String>{
+    if !versions::valid_name(name)||review.candidate.bytes>versions::MAX_EXPORT{return Err("Invalid new name or unsupported backup size.".into())}
+    // Reopen the live item, both config pairs, volume and exact mapped
+    // directory, holding all checked handles until publication finishes.
+    let locked=dataset(path,configured_url)?;
+    if !same_context(&review.context,&locked.context){return Err("Live item or backup dataset changed. Refresh Previous Versions.".into())}
+    let live=&locked.context.live;
+    let original=live.parts.last().ok_or("No ordinary file to look up.")?;
+    if original.eq_ignore_ascii_case(name){return Err("Choose a different name; the original is never overwritten.".into())}
+    let candidate=&review.candidate;
+    let saved=candidate.path.file_name().and_then(|s|s.to_str()).ok_or("Invalid reviewed backup name.")?;
+    if candidate.path.parent()!=Some(locked.context.parent.as_path())||candidate_date(original,saved).as_ref().is_none_or(|(ticks,date)|*ticks!=candidate.ticks||date!=&candidate.date){
+        return Err("Reviewed backup no longer matches the selected file.".into())
+    }
+    let(mut source,st)=checked_open(&candidate.path,false,true)?;
+    if st!=candidate.stamp{return Err("Reviewed backup file changed. Refresh Previous Versions.".into())}
+    let destination=live.path.parent().ok_or("Missing output folder.")?.join(name);
+    versions::verified_copy(&mut source,&st,&destination)
 }
 #[cfg(test)]
 mod tests{
@@ -243,6 +303,26 @@ mod tests{
         let path=PathBuf::from(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let list=scan_directory(&path,"note.txt").unwrap();
         assert_eq!(list.candidates.iter().map(|c|c.bytes).collect::<Vec<_>>(),vec![3,2]);assert!(!list.partial);
+        assert!(!list.can_copy(0));assert!(list.review(0).is_none()); // no validated dataset context
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]fn review_requires_same_dataset_live_identity_and_directory(){
+        let _rt=Runtime::init().unwrap();
+        let root=std::env::temp_dir().join(format!("wr-fh-context-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file=root.join("live.txt");std::fs::write(&file,b"live").unwrap();
+        let canonical=std::fs::canonicalize(&file).unwrap();
+        let path=PathBuf::from(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let(live,f,locks)=versions::target(&path).unwrap();
+        let parent=live.path.parent().unwrap().to_owned();
+        let dirs=directories(&parent).unwrap();
+        let directory=versions::stamp(dirs.last().unwrap()).unwrap();
+        let context=Context{live,config:parse_config(&sample()).unwrap(),parent,directory,ntfs:true};
+        assert!(same_context(&context,&context));
+        let mut changed=context.clone();changed.config.id="other".into();assert!(!same_context(&context,&changed));
+        changed=context.clone();changed.ntfs=false;assert!(!same_context(&context,&changed));
+        changed=context.clone();changed.parent.push("new");assert!(!same_context(&context,&changed));
+        drop(dirs);drop(locks);drop(f);std::fs::remove_dir_all(root).unwrap();
+    }
+
 }

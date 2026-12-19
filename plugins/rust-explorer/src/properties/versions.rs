@@ -22,7 +22,7 @@ use windows_sys::Win32::{
     System::Time::SystemTimeToFileTime,
 };
 const MAX_SNAPSHOTS: usize = 256;
-const MAX_EXPORT: u64 = 2 * 1024 * 1024 * 1024; // one bounded primary-stream copy, verified byte-for-byte
+pub(super) const MAX_EXPORT: u64 = 2 * 1024 * 1024 * 1024; // one bounded primary-stream copy, verified byte-for-byte
 const DIR:u32=0x10;
 const REPARSE:u32=0x400;
 const UNSUPPORTED_FILE:u32=0x4000|0x1000|0x0040_0000; // encrypted, offline or recall-on-data-access
@@ -31,7 +31,7 @@ const UNSUPPORTED_FILE:u32=0x4000|0x1000|0x0040_0000; // encrypted, offline or r
 pub(super) struct Stamp { volume:u32,index:u64,created:u64,modified:u64,pub(super) bytes:u64,pub(super) attrs:u32 }
 impl Stamp {
     pub(super) fn dir(&self)->bool{self.attrs&DIR!=0}
-    fn same_object(&self,b:&Self)->bool{self.volume==b.volume&&self.index==b.index&&self.created==b.created&&self.dir()==b.dir()}
+    pub(super) fn same_object(&self,b:&Self)->bool{self.volume==b.volume&&self.index==b.index&&self.created==b.created&&self.dir()==b.dir()}
 }
 pub(super) fn stamp(file:&File)->Result<Stamp,String>{
     let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
@@ -99,7 +99,7 @@ fn lock_parents(path:&Path)->Result<Vec<File>,String>{
     Ok(locks)
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(super) struct Target{pub(super) path:PathBuf,volume:String,pub(super) parts:Vec<String>,pub(super) stamp:Stamp}
+pub(super) struct Target{pub(super) path:PathBuf,pub(super) volume:String,pub(super) parts:Vec<String>,pub(super) stamp:Stamp}
 pub(super) fn target(path:&Path)->Result<(Target,File,Vec<File>),String>{
     let locks=lock_parents(path)?;
     let f=open_attr(path).map_err(|e|format!("Cannot open selected item: {e}"))?;
@@ -108,14 +108,17 @@ pub(super) fn target(path:&Path)->Result<(Target,File,Vec<File>),String>{
     let dos=canonical.strip_prefix(r"\\?\").ok_or("Cannot resolve the local DOS path.")?;
     let canonical=PathBuf::from(dos);
     if !fixed_path(&canonical){return Err("Selected item is not on a local fixed drive.".into())}
-    let mut fs=[0u16;32];
-    let ok=unsafe{GetVolumeInformationByHandleW(f.as_raw_handle(),std::ptr::null_mut(),0,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut(),fs.as_mut_ptr(),fs.len()as u32)};
-    if ok==0||!String::from_utf16_lossy(&fs).trim_end_matches('\0').eq_ignore_ascii_case("NTFS"){return Err("Only NTFS volumes are supported.".into())}
+    if !ntfs(&f){return Err("Only NTFS volumes are supported.".into())}
     let (volume,parts)=volume_path(&final_path(&f,1)?).ok_or("Cannot resolve volume GUID and ordinary relative path.")?;
     if parts.is_empty(){return Err("Drive roots are not supported.".into())}
     Ok((Target{path:canonical,volume,parts,stamp},f,locks))
 }
-fn same_target(a:&Target,b:&Target)->bool{a.path==b.path&&a.volume==b.volume&&a.parts==b.parts&&a.stamp.same_object(&b.stamp)}
+pub(super) fn ntfs(f:&File)->bool{
+    let mut fs=[0u16;32];
+    let ok=unsafe{GetVolumeInformationByHandleW(f.as_raw_handle(),std::ptr::null_mut(),0,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut(),fs.as_mut_ptr(),fs.len()as u32)};
+    ok!=0&&String::from_utf16_lossy(&fs).trim_end_matches('\0').eq_ignore_ascii_case("NTFS")
+}
+pub(super) fn same_target(a:&Target,b:&Target)->bool{a.path==b.path&&a.volume==b.volume&&a.parts==b.parts&&a.stamp.same_object(&b.stamp)}
 
 struct Com;
 impl Com {
@@ -357,16 +360,28 @@ pub(super) fn export(path:&Path,inspection:&Inspection,version:&Version,name:&st
     // Recheck the provider after opening the exact verified snapshot handle.
     let check=query(&current.volume)?;
     if !check.shadows.iter().any(|s|matching_shadow(s,shadow)){return Err("Snapshot changed during review; no copy created.".into())}
+    verified_copy(&mut source,&st,&dest)
+}
+// Shared no-replace publication. Callers keep verified source/destination
+// parent handles alive and validate their source provider before this call.
+pub(super) fn verified_copy(source:&mut File,st:&Stamp,dest:&Path)->Result<String,String>{
+    if st.dir()||st.bytes>MAX_EXPORT||st.attrs&UNSUPPORTED_FILE!=0||stamp(source)?!=*st{
+        return Err("Source changed or is not eligible for export.".into())
+    }
+    if !only_primary_stream(source,st.bytes){return Err("Named streams or unsupported stream information; no copy created.".into())}
+    let parent=dest.parent().ok_or("Missing output folder.")?;
+    source.seek(SeekFrom::Start(0)).map_err(|e|format!("Cannot read source: {e}"))?;
     let(mut output,partial)=stage(parent)?;
     let result=(||->io::Result<()>{
-        if io::copy(&mut (&mut source).take(st.bytes+1),&mut output)?!=st.bytes{return Err(io::ErrorKind::InvalidData.into())}
-        output.sync_all()?;compare(&mut source,&mut output,st.bytes)?;
-        publish(&output,&dest)
+        if io::copy(&mut (&mut *source).take(st.bytes+1),&mut output)?!=st.bytes{return Err(io::ErrorKind::InvalidData.into())}
+        output.sync_all()?;compare(source,&mut output,st.bytes)?;
+        if stamp(source).map_err(io::Error::other)?!=*st||!only_primary_stream(source,st.bytes){return Err(io::ErrorKind::InvalidData.into())}
+        publish(&output,dest)
     })();
     if let Err(e)=result{return Err(format!("Copy not published: {e}. Staging file may remain: {}. Original unchanged.",partial.display()))}
     let expected=stamp(&output).map_err(|e|format!("Copy published but verification failed: {e}. Review {}",dest.display()))?;
     drop(output);
-    let actual=open_attr(&dest).and_then(|f|stamp(&f).map_err(io::Error::other));
+    let actual=open_attr(dest).and_then(|f|stamp(&f).map_err(io::Error::other));
     if !actual.is_ok_and(|s|expected.same_object(&s)&&s.bytes==st.bytes){return Err(format!("Copy published but target could not be verified. Review {}.",dest.display()))}
     Ok(format!("Verified copy saved: {}",dest.display()))
 }
@@ -410,4 +425,27 @@ mod tests{
         assert_eq!(std::fs::read(&new).unwrap(),b"snapshot bytes");
         drop(read);std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]fn shared_verified_copy_refuses_stale_source_and_named_streams(){
+        let root=std::env::temp_dir().join(format!("wr-prev-verified-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source=root.join("source.txt");let dest=root.join("copy.txt");
+        std::fs::write(&source,b"old").unwrap();
+        let before={let f=File::open(&source).unwrap();stamp(&f).unwrap()};
+        std::fs::write(&source,b"changed data").unwrap();
+        let mut f=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&source).unwrap();
+        assert!(verified_copy(&mut f,&before,&dest).is_err());assert!(!dest.exists());
+        let current=stamp(&f).unwrap();
+        verified_copy(&mut f,&current,&dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(),b"changed data");assert_eq!(std::fs::read(&source).unwrap(),b"changed data");
+        assert!(verified_copy(&mut f,&current,&dest).is_err());
+        drop(f);
+        // NTFS alternate stream must not be silently omitted.
+        let stream=source.with_file_name("source.txt:extra");
+        std::fs::write(&stream,b"extra data").unwrap();
+        let mut f=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&source).unwrap();
+        let current=stamp(&f).unwrap();let other=root.join("other.txt");
+        assert!(verified_copy(&mut f,&current,&other).is_err());assert!(!other.exists());
+        drop(f);std::fs::remove_dir_all(root).unwrap();
+    }
+
 }
