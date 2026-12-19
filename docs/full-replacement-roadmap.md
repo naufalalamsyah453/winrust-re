@@ -33,7 +33,14 @@ the P0 gates and safety/acceptance matrix below.
   dismiss only the flyout; only an actual action closes Start. Restart and
   shutdown retain the existing confirmation. Regression tests cover both
   layouts, bar sides, scaling, resize, search retention and deferred actions;
-  verify on the real Windows desktop before release.
+  verify on the real Windows desktop before release. Code audit 19 Dec 2026:
+  the flyout, toggle, Esc, resize re-anchor, secondary-button refusal and
+  deferred actions already exist with unit tests; a sweep test now clicks a
+  grid of points across the panel in compact and fullscreen layouts and checks
+  that, outside the flyout rows, a click only closes the flyout (Start stays
+  open, no action or app launch, search and selection kept). The sweep test
+  was added in the push after run 50487636822 and its Windows CI result is
+  pending; real-desktop behaviour is still unverified.
 - [ ] File conflict UI: first increment handles Keep both, Skip and Cancel
   for writable filesystem paths. Native replacement now stages bounded batches
   (up to 64 ordinary local COPY files, including non-conflicting names), keeps
@@ -159,8 +166,8 @@ the P0 gates and safety/acceptance matrix below.
   reparse point), is refused if replaced or removed, and is never queued into
   itself or a subfolder; its contents are read when the copy runs, as with an
   immediate paste, and conflict prompts behave the same. Unit test added
-  (`queued_folder_copy_guards_identity_not_contents`); Windows CI result pending
-  until its run finishes. Cuts, deletes, and other destructive/virtual jobs
+  (`queued_folder_copy_guards_identity_not_contents`); Windows CI passed
+  (run 50487636822, `5b34953`: build success, publish skipped). Cuts, deletes, and other destructive/virtual jobs
   remain immediate-only.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
   versions and sharing with capability/permission checks. General now edits

@@ -1408,3 +1408,33 @@ fn power_dropdown_defers_live_actions_until_start_closes() {
         drop(cx);
     }
 }
+
+#[test]
+fn power_dropdown_sweep_click_anywhere_outside_rows_only_dismisses_the_flyout() {
+    for compact in [false, true] {
+        let mut p = panel();
+        p.compact = compact;
+        p.fit((1440.0, 900.0));
+        p.set_query("paint".to_string());
+        let before = (p.query.clone(), p.sel, p.tab, p.page, p.list_scroll);
+        let at = middle(p.foot_rects()[2]);
+        assert!(!click(&mut p, at).close_asked() && p.power_menu_open());
+        let rows: Vec<_> = p.menu_rows().into_iter().map(|(_, r)| r).collect();
+        let button = p.foot_rects()[2];
+        let a = p.lay.area;
+        let (cols, lines) = (28, 18);
+        for iy in 0..lines {
+            for ix in 0..cols {
+                let pt = (a.x + a.w * (ix as f32 + 0.5) / cols as f32, a.y + a.h * (iy as f32 + 0.5) / lines as f32);
+                if rows.iter().any(|r| r.contains(pt.0, pt.1)) || button.contains(pt.0, pt.1) {
+                    continue;
+                }
+                assert_eq!(p.hit(pt.0, pt.1), Some(MENU_DIM), "compact={compact} at {pt:?}");
+                let cx = click(&mut p, pt);
+                assert!(p.menu.is_none() && !cx.close_asked() && cx.then.is_none(), "compact={compact} at {pt:?}: only the flyout may close");
+                assert_eq!((p.query.clone(), p.sel, p.tab, p.page, p.list_scroll), before);
+                assert!(!click(&mut p, at).close_asked() && p.power_menu_open());
+            }
+        }
+    }
+}
