@@ -1,5 +1,6 @@
 //! Bounded native discretionary ACL inspection and single-entry add/edit/remove.
-//! Owner, file inheritance and direct folder-only ACL edits are permission-checked. No recursive ACL edits.
+//! Owner, inheritance, direct folder edits and narrowly reviewed recursive Allow are permission-checked.
+//! Recursive Deny and broader propagation remain preview-only.
 use super::{Rows, row, principal, wide_os};
 use std::{fs::{File, OpenOptions}, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}, path::{Path,PathBuf}};
 use windows_sys::Win32::{
@@ -1342,13 +1343,17 @@ impl PropagationStatus{
     }}
     fn traversable(self)->bool{matches!(self,Self::Candidate|Self::Matching)}
 }
-pub(super) struct PropagationRow{pub(super) path:String,pub(super) status:PropagationStatus,pub(super) flags:Option<u8>}
+struct PropagationReview{path:PathBuf,expected:Snapshot}
+pub(super) struct PropagationRow{pub(super) path:String,pub(super) status:PropagationStatus,pub(super) flags:Option<u8>,review:Option<PropagationReview>}
 pub(super) struct PropagationReport{
     pub(super) rule:Ace,pub(super) rows:Vec<PropagationRow>,pub(super) partial:bool,
+    root:PathBuf,expected:Snapshot,plan:Result<Vec<Option<Vec<u8>>>,String>,
 }
 impl PropagationReport{
     pub(super) fn pages(&self)->usize{self.rows.len().div_ceil(3).max(1)}
     pub(super) fn scope(&self)->&'static str{folder_scope_label(self.rule.flags).unwrap_or("Unsupported")}
+    pub(super) fn apply_count(&self)->usize{self.plan.as_ref().map_or(0,|p|p.iter().filter(|v|v.is_some()).count())}
+    pub(super) fn apply_note(&self)->&str{match &self.plan{Ok(_)=>"Eligible Allow plan. Confirm before writing.",Err(e)=>e}}
     pub(super) fn summary(&self)->String{
         let count=|s|self.rows.iter().filter(|r|r.status==s).count();
         let candidate=count(PropagationStatus::Candidate);let matching=count(PropagationStatus::Matching);
@@ -1359,6 +1364,7 @@ impl PropagationReport{
         let mut text=format!("Read-only existing-children preview\r\n{} SID {} · mask 0x{:08X} · {}\r\n{}\r\n{}\r\nNo ACLs changed. Matches do not prove provenance. Candidates require revalidation.\r\n",
             if self.rule.kind==0{"Allow"}else{"Deny"},self.rule.sid,self.rule.mask,self.scope(),self.summary(),
             if self.partial{"Partial coverage: blocked branches or scan limit."}else{"No blocked branches or scan limit encountered."});
+        text.push_str(&format!("Apply review: {}\r\n",self.apply_note()));
         for row in &self.rows{
             text.push_str(&format!("{} | {} | {}\r\n",row.path,row.status.label(),row.flags.map_or_else(||"—".into(),|f|format!("Flags 0x{f:02X}"))));
         }
@@ -1384,7 +1390,7 @@ fn propagation_status(control:u16,bytes:Option<&[u8]>,rule:&Ace,flags:u8,folder:
     }
 }
 fn propagation_cancelled(cancel:&std::sync::atomic::AtomicBool)->Result<(),String>{
-    if cancel.load(std::sync::atomic::Ordering::Relaxed){Err("Preview cancelled.".into())}else{Ok(())}
+    if cancel.load(std::sync::atomic::Ordering::Relaxed){Err("Operation cancelled.".into())}else{Ok(())}
 }
 // The parent handles remain live during enumeration. Every opened child must
 // resolve to the exact enumerated path on the same volume. Do not follow
@@ -1399,13 +1405,13 @@ fn propagation_scan_dir(root:&super::versions::Target,dir:&Path,parent_flags:u8,
         if report.rows.len()>=limit{report.partial=true;break}
         let item=match item{Ok(item)=>item,Err(_)=>{
             report.partial=true;
-            report.rows.push(PropagationRow{path:format!("{} (unavailable entry)",dir.display()),status:Unavailable,flags:None});
+            report.rows.push(PropagationRow{path:format!("{} (unavailable entry)",dir.display()),status:Unavailable,flags:None,review:None});
             continue
         }};
         let path=item.path();
         let relative=path.strip_prefix(&root.path).unwrap_or(&path).to_string_lossy().into_owned();
         let index=report.rows.len();
-        report.rows.push(PropagationRow{path:relative,status:Unavailable,flags:None});
+        report.rows.push(PropagationRow{path:relative,status:Unavailable,flags:None,review:None});
         let result=(||->Result<(),String>{
             let (target,live,_locks)=super::versions::target(&path)?;
             if target.path!=path||target.volume!=root.volume||!target.parts.starts_with(&root.parts){
@@ -1414,13 +1420,15 @@ fn propagation_scan_dir(root:&super::versions::Target,dir:&Path,parent_flags:u8,
             let id=identity(&live)?;
             let folder=id.attributes&0x10!=0;
             if !folder&&!single_link(&live){return Err("Multiple hard links.".into())}
-            let Some(flags)=propagation_flags(parent_flags,folder)else{
-                report.rows[index].status=OutOfScope;return Ok(())
-            };
-            report.rows[index].flags=Some(flags);
             let file=open(&target.path,false)?;
             let before=snapshot(&file)?;
             if before.identity!=id{return Err("Child identity changed.".into())}
+            let Some(flags)=propagation_flags(parent_flags,folder)else{
+                report.rows[index].status=OutOfScope;
+                report.rows[index].review=Some(PropagationReview{path:target.path,expected:before});
+                return Ok(())
+            };
+            report.rows[index].flags=Some(flags);
             let status=propagation_status(before.control,before.acl.as_deref(),&report.rule,flags,folder);
             report.rows[index].status=status;
             if folder&&status.traversable(){
@@ -1431,6 +1439,7 @@ fn propagation_scan_dir(root:&super::versions::Target,dir:&Path,parent_flags:u8,
                 }
             }
             if !before.same(&snapshot(&file)?){return Err("Child ACL changed during preview.".into())}
+            report.rows[index].review=Some(PropagationReview{path:target.path,expected:before});
             Ok(())
         })();
         propagation_cancelled(cancel)?;
@@ -1459,11 +1468,208 @@ fn preview_propagation_limited(path:&Path,expected:&Snapshot,rule:&Ace,
     if identity(&live)?!=expected.identity||!expected.same(&snapshot(&file)?){
         return Err("Folder identity or ACL changed. Refresh Properties.".into())
     }
-    let mut report=PropagationReport{rule:rule.clone(),rows:Vec::new(),partial:false};
+    let mut report=PropagationReport{rule:rule.clone(),rows:Vec::new(),partial:false,root:root.path.clone(),expected:expected.clone(),plan:Err("Preview not complete.".into())};
     propagation_scan_dir(&root,&root.path,rule.flags,1,limit.min(PROPAGATION_LIMIT),&mut report,cancel)?;
     propagation_cancelled(cancel)?;
     if !expected.same(&snapshot(&file)?){return Err("Folder ACL changed during preview. Refresh Properties.".into())}
+    report.plan=propagation_plan(&report);
     Ok(report)
+}
+
+
+// Derive the complete expected inherited suffix from the reviewed immediate
+// parent. Preserve all of the child's current direct and unrelated inherited
+// ACE bytes. A candidate is writable only if exactly the selected standard
+// Allow is missing in this exact order. Do not infer or repair other origins.
+fn propagation_child_plan(child:&[u8],parent:&[u8],rule:&Ace,flags:u8,folder:bool,status:PropagationStatus)->Option<Vec<u8>>{
+    if rule.kind!=0||!deny_acl_supported(child,folder)||!deny_acl_supported(parent,true){return None}
+    let direct_end=insertion_offset(child,folder)?;
+    let actual=child.get(direct_end..used_end(child)?)?;
+    let mut inherited=Vec::new();
+    let mut selected=None;
+    for a in entries(parent)?{
+        let Some(f)=propagation_flags(a.flags,folder)else{continue};
+        if a.mask&!0x001f01ff!=0||!concrete_scope_sid(&a.sid){return None}
+        let n=usize::from(u16_at(parent,a.offset+2)?);
+        let start=inherited.len();
+        inherited.extend_from_slice(parent.get(a.offset..a.offset+n)?);
+        inherited[start+1]=f;
+        if a.sid==rule.sid{
+            if selected.is_some()||a.kind!=rule.kind||a.mask!=rule.mask||f!=flags{return None}
+            selected=Some((start,n));
+        }
+    }
+    let (start,n)=selected?;
+    match status{
+        PropagationStatus::Matching if actual==inherited.as_slice()=>Some(child.to_vec()),
+        PropagationStatus::Candidate=>{
+            if actual.len()+n!=inherited.len()||actual.get(..start)?!=inherited.get(..start)?||
+                actual.get(start..)?!=inherited.get(start+n..)?{return None}
+            let at=direct_end+start;
+            let planned=rewrite_acl(child,at,at,inherited.get(start..start+n)?,1)?;
+            deny_acl_supported(&planned,folder).then_some(planned)
+        }
+        _=>None,
+    }
+}
+fn propagation_plan(report:&PropagationReport)->Result<Vec<Option<Vec<u8>>>,String>{
+    if report.rule.kind!=0{return Err("Recursive Deny is preview-only.".into())}
+    if report.partial{return Err("Apply blocked: preview coverage is incomplete.".into())}
+    let mut parents=std::collections::BTreeMap::new();
+    parents.insert(report.root.clone(),report.expected.acl.clone().ok_or("Root DACL unavailable.")?);
+    let mut plans=Vec::with_capacity(report.rows.len());
+    let mut count=0;
+    for row in &report.rows{
+        let review=row.review.as_ref().ok_or("A reviewed identity is unavailable.")?;
+        if row.status==PropagationStatus::OutOfScope{plans.push(None);continue}
+        let bytes=review.expected.acl.as_deref().ok_or("Child DACL unavailable.")?;
+        let parent=parents.get(review.path.parent().ok_or("Missing parent.")?).ok_or("Parent was not reviewed.")?;
+        let folder=review.expected.identity.attributes&0x10!=0;
+        let flags=row.flags.ok_or("Missing inherited flags.")?;
+        let planned=propagation_child_plan(bytes,parent,&report.rule,flags,folder,row.status)
+            .ok_or_else(||format!("Apply blocked: inheritance order or other rules differ at {}.",row.path))?;
+        if folder{parents.insert(review.path.clone(),planned.clone());}
+        if row.status==PropagationStatus::Candidate{plans.push(Some(planned));count+=1;}
+        else{plans.push(None);}
+    }
+    if count==0{return Err("No missing eligible Allow rules to apply.".into())}
+    Ok(plans)
+}
+struct PropagationHandle{review:PropagationReview,file:File,_live:File,planned:Option<Vec<u8>>,current:Snapshot}
+pub(super) struct PropagationOutcome{
+    pub(super) total:usize,pub(super) verified:Vec<String>,pub(super) failure:Option<String>,pub(super) uncertain:Option<String>,
+}
+impl PropagationOutcome{
+    pub(super) fn copy_text(&self)->String{
+        let mut text=format!("Recursive Allow apply\r\nVerified writes: {} / {}\r\n",self.verified.len(),self.total);
+        if let Some(error)=&self.failure{text.push_str(&format!("Stopped: {error}\r\n"));}
+        if let Some(path)=&self.uncertain{text.push_str(&format!("Write/result uncertain: {path}\r\n"));}
+        for path in &self.verified{text.push_str(&format!("Verified at write: {path}\r\n"));}
+        text.push_str("No automatic rollback. Refresh and review current permissions before retrying.\r\n");
+        text
+    }
+}
+fn propagation_same_rows(old:&PropagationReport,new:&PropagationReport)->bool{
+    if old.partial||new.partial||old.root!=new.root||old.rows.len()!=new.rows.len()||!old.expected.same(&new.expected){return false}
+    let fresh:std::collections::BTreeMap<_,_>=new.rows.iter().filter_map(|r|Some((r.review.as_ref()?.path.as_path(),r))).collect();
+    old.rows.iter().all(|r|{
+        let Some(review)=&r.review else{return false};
+        fresh.get(review.path.as_path()).is_some_and(|other|{
+            r.status==other.status&&r.flags==other.flags&&other.review.as_ref().is_some_and(|x|review.expected.same(&x.expected))
+        })
+    })
+}
+fn propagation_check_handle(h:&PropagationHandle)->Result<(),String>{
+    if !h.current.same(&snapshot(&h.file)?)||
+        (h.current.identity.attributes&0x10==0&&!single_link(&h.file)){
+        return Err(format!("Reviewed identity or permissions changed: {}",h.review.path.display()))
+    }
+    Ok(())
+}
+fn propagation_write(h:&mut PropagationHandle,attempted:&mut bool)->Result<(),String>{
+    let planned=h.planned.as_ref().ok_or("No reviewed write.")?;
+    let mut aligned=vec![0u32;planned.len().div_ceil(4)];
+    let dacl=aligned.as_mut_ptr().cast::<ACL>();
+    unsafe{
+        std::ptr::copy_nonoverlapping(planned.as_ptr(),dacl.cast::<u8>(),planned.len());
+        if IsValidAcl(dacl)==0{return Err("Reviewed ACL failed Windows validation.".into())}
+        *attempted=true;
+        let code=SetSecurityInfo(h.file.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),std::ptr::null_mut(),dacl,std::ptr::null_mut());
+        if code!=0{return Err(format!("Windows could not save the reviewed ACL ({code})."))}
+    }
+    let after=snapshot(&h.file)?;
+    if after.identity!=h.current.identity||after.owner_sid!=h.current.owner_sid||after.group_sid!=h.current.group_sid||
+        (after.control^h.current.control)&!(0x0400|0x0100|0x0008)!=0||
+        !same_acl(&after.acl,&Some(planned.clone()))||
+        (after.identity.attributes&0x10==0&&!single_link(&h.file)){
+        return Err("Windows returned a different descriptor or identity.".into())
+    }
+    h.current=after;
+    Ok(())
+}
+// Writes are explicitly bounded to the reviewed handles. A second complete
+// scan and authorization preflight happen before the first write. Directory
+// writes use the same exclusively opened directory-list handle as direct
+// folder editing to suppress Windows' automatic descendant propagation.
+// There is no atomic NTFS tree/ACL transaction; stop on the first discrepancy.
+pub(super) fn apply_propagation(report:&PropagationReport,cancel:&std::sync::atomic::AtomicBool,
+    mut progress:impl FnMut(usize))->Result<PropagationOutcome,String>{
+    propagation_cancelled(cancel)?;
+    if report.apply_count()==0{return Err(report.apply_note().into())}
+    let fresh=preview_propagation(&report.root,&report.expected,&report.rule,cancel)?;
+    if !propagation_same_rows(report,&fresh)||fresh.apply_count()!=report.apply_count(){
+        return Err("Tree or ACL changed after preview. No writes attempted; preview again.".into())
+    }
+    let plans=fresh.plan.as_ref().map_err(|e|e.clone())?;
+    let (root,root_live,_root_locks)=super::versions::target(&fresh.root)?;
+    let root_file=open(&root.path,false)?;
+    if root.path!=fresh.root||identity(&root_live)?!=fresh.expected.identity||!fresh.expected.same(&snapshot(&root_file)?){
+        return Err("Root identity or ACL changed.".into())
+    }
+    let mut handles=Vec::with_capacity(fresh.rows.len());
+    let mut indexes=std::collections::BTreeMap::<PathBuf,usize>::new();
+    for (row,plan) in fresh.rows.iter().zip(plans){
+        propagation_cancelled(cancel)?;
+        let review=row.review.as_ref().ok_or("Missing reviewed path.")?;
+        let (target,live,_locks)=super::versions::target(&review.path)?;
+        if target.path!=review.path||target.volume!=root.volume||!target.parts.starts_with(&root.parts)||
+            identity(&live)?!=review.expected.identity{return Err(format!("Identity changed: {}",row.path))}
+        let folder=review.expected.identity.attributes&0x10!=0;
+        if !folder&&!single_link(&live){return Err(format!("File has multiple hard links: {}",row.path))}
+        let file=if plan.is_some()&&folder{open_folder_exclusive(&target.path)?}else{open(&target.path,plan.is_some())?};
+        let current=snapshot(&file)?;
+        if !review.expected.same(&current){return Err(format!("ACL changed: {}",row.path))}
+        indexes.insert(review.path.clone(),handles.len());
+        handles.push(PropagationHandle{review:PropagationReview{path:review.path.clone(),expected:review.expected.clone()},
+            file,_live:live,planned:plan.clone(),current});
+    }
+    // Do not start writes until every candidate has been opened with WRITE_DAC
+    // and every reviewed descriptor and identity has been checked again.
+    for h in &handles{propagation_cancelled(cancel)?;propagation_check_handle(h)?;}
+    if !fresh.expected.same(&snapshot(&root_file)?){return Err("Root ACL changed during preflight.".into())}
+    propagation_cancelled(cancel)?;
+    let mut outcome=PropagationOutcome{total:fresh.apply_count(),verified:Vec::new(),failure:None,uncertain:None};
+    for i in 0..handles.len(){
+        if handles[i].planned.is_none(){continue}
+        let mut attempted=false;
+        let result=(||->Result<(),String>{
+            propagation_cancelled(cancel)?;
+            if !fresh.expected.same(&snapshot(&root_file)?){return Err("Root ACL changed.".into())}
+            let mut parent=handles[i].review.path.parent();
+            while let Some(path)=parent{
+                if path==root.path.as_path(){break}
+                let idx=*indexes.get(path).ok_or("Reviewed ancestor not found.")?;
+                propagation_check_handle(&handles[idx])?;
+                parent=path.parent();
+            }
+            propagation_check_handle(&handles[i])?;
+            propagation_write(&mut handles[i],&mut attempted)
+        })();
+        if let Err(error)=result{
+            outcome.failure=Some(format!("{}: {error}",fresh.rows[i].path));
+            if attempted{outcome.uncertain=Some(fresh.rows[i].path.clone());}
+            break
+        }
+        outcome.verified.push(fresh.rows[i].path.clone());
+        progress(outcome.verified.len());
+    }
+    if outcome.failure.is_none(){
+        for h in &handles{
+            if let Err(error)=propagation_check_handle(h){outcome.failure=Some(error);break}
+        }
+    }
+    // Release exclusive directory-list handles before the final scan. New
+    // entries can appear concurrently; never extend the write plan to them.
+    let final_expected:std::collections::BTreeMap<_,_>=handles.iter().map(|h|(h.review.path.clone(),h.current.clone())).collect();
+    drop(handles);drop(root_file);drop(root_live);drop(_root_locks);
+    if outcome.failure.is_none(){
+        let final_check=preview_propagation(&fresh.root,&fresh.expected,&fresh.rule,cancel);
+        let verified=final_check.as_ref().is_ok_and(|r|!r.partial&&r.rows.len()==final_expected.len()&&r.rows.iter().all(|row|
+            row.review.as_ref().is_some_and(|v|final_expected.get(&v.path).is_some_and(|s|s.same(&v.expected)))));
+        if !verified{outcome.failure=Some("Writes verified individually, but final tree recheck changed or was unavailable.".into());}
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -1480,6 +1686,108 @@ mod tests {
         let n = bytes.len() as u16; bytes[2..4].copy_from_slice(&n.to_le_bytes()); bytes
     }
 
+
+    #[test] fn propagation_apply_requires_exact_inherited_suffix_and_order(){
+        fn make(rules:&[(u8,u8,u32,u32)])->Vec<u8>{
+            let mut b=vec![2,0,0,0,0,0,0,0];
+            for &(kind,flags,mask,rid) in rules{
+                b.extend([kind,flags,20,0]);b.extend(mask.to_le_bytes());
+                b.extend([1,1,0,0,0,0,0,5]);b.extend(rid.to_le_bytes());
+            }
+            let n=b.len()as u16;b[2..4].copy_from_slice(&n.to_le_bytes());
+            b[4..6].copy_from_slice(&(rules.len()as u16).to_le_bytes());b
+        }
+        let parent=make(&[(0,3,128,21),(0,0x13,129,20)]);
+        let child=make(&[(0,0,1,23),(0,0x10,129,20)]);
+        let expected=make(&[(0,0,1,23),(0,0x10,128,21),(0,0x10,129,20)]);
+        let rule=entries(&parent).unwrap().remove(0);
+        assert_eq!(propagation_child_plan(&child,&parent,&rule,0x10,false,PropagationStatus::Candidate),Some(expected.clone()));
+        assert_eq!(propagation_child_plan(&expected,&parent,&rule,0x10,false,PropagationStatus::Matching),Some(expected));
+        let wrong=make(&[(0,0,1,23),(0,0x10,1,20)]);
+        assert!(propagation_child_plan(&wrong,&parent,&rule,0x10,false,PropagationStatus::Candidate).is_none());
+        let extra=make(&[(0,0,1,23),(0,0x10,129,20),(0,0x10,1,22)]);
+        assert!(propagation_child_plan(&extra,&parent,&rule,0x10,false,PropagationStatus::Candidate).is_none());
+        let wrong_order=make(&[(0,0,1,23),(0,0x10,129,20),(0,0x10,128,21)]);
+        assert!(propagation_child_plan(&wrong_order,&parent,&rule,0x10,false,PropagationStatus::Matching).is_none());
+        let mut deny=rule.clone();deny.kind=1;
+        assert!(propagation_child_plan(&child,&parent,&deny,0x10,false,PropagationStatus::Candidate).is_none());
+    }
+
+    #[test] fn real_ntfs_recursive_allow_apply_guards_and_reports_partial_writes(){
+        use windows_sys::Win32::Security::{GetSecurityDescriptorDacl,Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW};
+        let root=std::env::temp_dir().join(format!("wr-props-propagation-apply-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let Ok((_,attr,locks))=super::super::versions::target(&root)else{
+            std::fs::remove_dir_all(root).unwrap();eprintln!("Recursive Allow fixture requires ordinary fixed NTFS");return
+        };
+        drop(attr);drop(locks);
+        let account=process_account().unwrap();let parent=open(&root,true).unwrap();
+        let sddl=winrust_common::wide(&format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)",account.sid));
+        unsafe{
+            let mut sd=std::ptr::null_mut();
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),SDDL_REVISION_1,&mut sd,std::ptr::null_mut()),0);
+            let _sd=Local(sd.cast());let(mut present,mut defaulted)=(0,0);let mut dacl=std::ptr::null_mut();
+            assert_ne!(GetSecurityDescriptorDacl(sd,&mut present,&mut dacl,&mut defaulted),0);assert_ne!(present,0);
+            assert_eq!(SetSecurityInfo(parent.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|DACL_PROTECTION_INFO,
+                std::ptr::null_mut(),std::ptr::null_mut(),dacl,std::ptr::null_mut()),0);
+        }
+        drop(parent);
+        let folder=root.join("folder");let sub=folder.join("sub");let sibling=root.join("sibling");
+        let child=folder.join("child.txt");let nested=sub.join("nested.txt");
+        std::fs::create_dir_all(&sub).unwrap();std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(&child,b"child").unwrap();std::fs::write(&nested,b"nested").unwrap();
+        let root_before=inspect(&root).unwrap();let sibling_before=inspect(&sibling).unwrap();
+        let initial=inspect(&folder).unwrap();
+        let sid="S-1-5-21-100-200-300-1100";
+        let mut add=Edit::begin_add(&folder,&initial,sid).unwrap();add.choose_scope(3);add.toggle(128);
+        add.save().unwrap();drop(add);
+        let expected=inspect(&folder).unwrap();
+        let rule=expected.entries.iter().find(|a|a.sid==sid).unwrap().clone();
+        let fresh_file=folder.join("already-inherited.txt");std::fs::write(&fresh_file,b"future").unwrap();
+        let input_paths=[&sub,&child,&nested,&fresh_file];
+        let before:Vec<_>=input_paths.iter().map(|p|inspect(p).unwrap()).collect();
+        let verify_untouched=||{
+            for (p,s) in input_paths.iter().zip(&before){assert!(s.same(&inspect(p).unwrap()),"Unexpected mutation: {}",p.display());}
+        };
+        let cancel=std::sync::atomic::AtomicBool::new(false);
+        let preview=preview_propagation(&folder,&expected,&rule,&cancel).unwrap();
+        assert_eq!(preview.apply_count(),3,"{}",preview.apply_note());verify_untouched();
+        let limited=preview_propagation_limited(&folder,&expected,&rule,&cancel,1).unwrap();
+        assert_eq!(limited.apply_count(),0);
+        assert!(apply_propagation(&limited,&cancel,|_|panic!("Unexpected write")).is_err());verify_untouched();
+        cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+        assert!(apply_propagation(&preview,&cancel,|_|panic!("Unexpected write")).is_err());verify_untouched();
+        cancel.store(false,std::sync::atomic::Ordering::Relaxed);
+        let added_path=folder.join("after-preview.txt");std::fs::write(&added_path,b"new").unwrap();
+        assert!(apply_propagation(&preview,&cancel,|_|panic!("Unexpected write")).is_err());verify_untouched();
+        std::fs::remove_file(&added_path).unwrap();
+        // Busy directory must be detected before even a separately reviewed
+        // file is changed.
+        let busy=OpenOptions::new().access_mode(FILE_LIST_DIRECTORY).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&sub).unwrap();
+        assert!(apply_propagation(&preview,&cancel,|_|panic!("Unexpected write")).is_err());
+        drop(busy);verify_untouched();
+        let result=apply_propagation(&preview,&cancel,|n|{if n==1{cancel.store(true,std::sync::atomic::Ordering::Relaxed);}}).unwrap();
+        assert_eq!(result.verified.len(),1,"{}",result.copy_text());assert!(result.failure.is_some());assert!(result.uncertain.is_none());
+        assert!(expected.same(&inspect(&folder).unwrap()));
+        cancel.store(false,std::sync::atomic::Ordering::Relaxed);
+        let again=preview_propagation(&folder,&expected,&rule,&cancel).unwrap();assert_eq!(again.apply_count(),2,"{}",again.apply_note());
+        let result=apply_propagation(&again,&cancel,|_|{}).unwrap();
+        assert_eq!(result.verified.len(),2,"{}",result.copy_text());assert!(result.failure.is_none(),"{}",result.copy_text());
+        let final_view=preview_propagation(&folder,&expected,&rule,&cancel).unwrap();
+        assert!(!final_view.partial);assert_eq!(final_view.apply_count(),0);
+        assert!(final_view.rows.iter().all(|row|row.status==PropagationStatus::Matching));
+        for (p,old) in input_paths.iter().zip(&before){
+            let now=inspect(p).unwrap();assert_eq!(now.owner_sid,old.owner_sid);assert_eq!(now.group_sid,old.group_sid);
+            let unrelated:Vec<_>=now.entries.iter().filter(|a|a.sid!=sid).map(|a|(a.kind,a.flags,a.mask,a.sid.as_str())).collect();
+            let old_unrelated:Vec<_>=old.entries.iter().filter(|a|a.sid!=sid).map(|a|(a.kind,a.flags,a.mask,a.sid.as_str())).collect();
+            assert_eq!(unrelated,old_unrelated);
+        }
+        assert!(expected.same(&inspect(&folder).unwrap()));assert!(root_before.same(&inspect(&root).unwrap()));
+        assert!(sibling_before.same(&inspect(&sibling).unwrap()));assert!(before[3].same(&inspect(&fresh_file).unwrap()));
+        assert_eq!(std::fs::read(&child).unwrap(),b"child");assert_eq!(std::fs::read(&nested).unwrap(),b"nested");
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test] fn propagation_preview_classifies_rules_and_scopes(){
         use PropagationStatus::*;
         fn make(rules:&[(u8,u8,u32,u32)])->Vec<u8>{
