@@ -1,10 +1,13 @@
 # WinRust full replacement development — release hold
 
 Base: v0.8.34 / c9f7a8cb2f781a93512c105390d50af6fe7abf7c.
-Development branch: `dev-full-roadmap`. Do not merge to main or publish a
-release while this programme is in progress. A draft PR may run Windows tests;
-the release job is restricted to main. Do not bump the release version or
-replace the signed latest release until all required acceptance gates pass.
+Development branch: `dev-full-roadmap`. Next stable release target: **v0.8.35 —
+P0 Foundation Update**. P0 completion and all v0.8.35 release acceptance gates
+are required before merging to main or publishing. P1–P3 are planned follow-up
+milestones and do not block v0.8.35. The signed updater version remains numeric;
+a descriptive release title is separate from the version. A draft PR may run
+Windows tests; the release job is restricted to main. Do not bump the actual
+release version or replace the signed latest release before the gates pass.
 
 ## P0 — file manager and window reliability
 - [ ] Transitions: restore/minimize from taskbar, opening, tiling, resize:
@@ -249,6 +252,7 @@ replace the signed latest release until all required acceptance gates pass.
   network scan or elevation. Overflow ($OF), staging, renamed/deleted items,
   folders, other datasets and unsupported layouts are not inferred.
   Guarded File History file copy passed Windows CI (run 50434392530).
+  Bounded VSS folder copy also passed Windows CI (run 50435802976); real VSS acceptance remains pending.
   Next: Windows CI and real VSS folder acceptance, real configured File History
   acceptance, catalog-aware File History folder recovery, and broader
   ACL/ownership/inheritance/sharing coverage.
@@ -289,7 +293,7 @@ replace the signed latest release until all required acceptance gates pass.
   does not yet create folders or browse virtual namespaces. Real visual/keyboard
   checks remain.
 
-## P1 — settings and desktop shell
+## P1 — settings and desktop shell (after v0.8.35)
 - [ ] Third-party Windows notifications (supported identity/permission path).
 - [ ] Emoji/GIF input picker, hotkey.
 - [ ] Snap Assist and tiling settings, custom shortcuts.
@@ -304,23 +308,24 @@ replace the signed latest release until all required acceptance gates pass.
   regression check, not a migration feature.
 - [ ] Search on non-NTFS volumes.
 
-## P2 — administration
+## P2 — administration (after v0.8.35)
 - [ ] Services, Task Scheduler, Resource/Performance Monitor.
 - [ ] Computer Management, Firewall management, Credential Manager.
 - [ ] Integrate tools into Settings and safe installer/uninstaller, keep
   system services, security and OS policies intact.
 
-## P3 — ecosystem
+## P3 — ecosystem (after v0.8.35)
 - [ ] Script/plugin API with capability isolation; shared theme engine.
 - [ ] Optional media backend, expanded archive handling.
 - [ ] Font viewer/settings, lightweight image editor.
 
-## Gates before release
+## Gates before v0.8.35 release
+- [ ] Complete all ten P0 implementation groups and their manual acceptance matrix; P1–P3 remain follow-up work.
 - [ ] Windows CI builds and tests all crates, no publishing during development.
 - [ ] Manual clean Windows 11 VM install/upgrade/uninstall/rollback and reboot.
 - [ ] Real device/network and accessibility checks where required.
 - [ ] Verify existing v0.8.34 features with no regression; test default/fallback.
-- [ ] Review each checkbox and update known limitations accurately.
+- [ ] Review each P0 checkbox and update known limitations accurately; do not mark unverified gates as passed.
 - [ ] Only then merge to main and allow signed release.
 
 ## Manual P0 regression matrix (not yet signed off)
