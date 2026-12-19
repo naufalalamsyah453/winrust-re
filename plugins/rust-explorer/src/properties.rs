@@ -52,6 +52,10 @@ const SHARE_CONFIRM:Id=161;
 const SHARE_CANCEL:Id=162;
 const ACL_DISABLE_INHERIT:Id=163;
 const ACL_INHERIT_CONFIRM:Id=164;
+const ACL_ENABLE_INHERIT:Id=165;
+const ACL_ENABLE_CONFIRM:Id=166;
+const ACL_INHERIT_PREV:Id=167;
+const ACL_INHERIT_NEXT:Id=168;
 const SHARE_MESSAGE:u32=0x8000+54;
 const VERSION_COPY:Id=170;
 const VERSION_NAME:Id=180;
@@ -197,7 +201,7 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit)}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit)}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
 enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
@@ -450,6 +454,27 @@ impl Props{
     fn can_disable_inheritance(&self)->bool{
         self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_disable_inheritance())
     }
+    fn can_enable_inheritance(&self)->bool{
+        self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_enable_inheritance())
+    }
+    fn review_enable_inheritance(&mut self,cx:&mut Cx){
+        if !self.can_enable_inheritance(){return}
+        if self.dirty(){cx.toast("Apply or refresh pending properties before changing inheritance.",None);return}
+        let Ok(snapshot)=&self.security else{return};
+        match acl::EnableInheritanceEdit::begin(&self.path,snapshot){
+            Ok(edit)=>{self.acl_edit=Some(AclState::EnableInheritance(edit));cx.invalidate();}
+            Err(e)=>cx.toast(e,None),
+        }
+    }
+    fn save_enable_inheritance(&mut self,cx:&mut Cx){
+        if !matches!(&self.acl_edit,Some(AclState::EnableInheritance(_))){return}
+        if !matches!(&self.acl_edit,Some(AclState::EnableInheritance(edit)) if edit.page+1==edit.pages()){return}
+        let Some(AclState::EnableInheritance(edit))=self.acl_edit.take()else{return};
+        let result=edit.save();drop(edit);
+        self.refresh();self.start_scan();
+        match result{Ok(())=>cx.toast("Inheritance enabled; reviewed parent rules verified.",None),Err(e)=>cx.toast(e,None)}
+        cx.invalidate();
+    }
     fn review_inheritance(&mut self,cx:&mut Cx){
         if !self.can_disable_inheritance(){return}
         if self.dirty(){cx.toast("Apply or refresh pending properties before changing inheritance.",None);return}
@@ -697,6 +722,36 @@ impl App for Props{
             button(c,f,ACL_USE_ACCOUNT,Rect::new(w-134.0,h-46.0,118.0,30.0),if self.acl_owner_mode{"Review change"}else{"Choose rights"},Kind::Accent);
             return
         }
+        if let Some(AclState::EnableInheritance(edit))=&self.acl_edit{
+            c.text_fit("Enable permission inheritance",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            let (direct,inherited)=edit.counts();
+            c.text_fit(&format!("{direct} direct rules kept · {inherited} rules from parent"),Rect::new(16.0,76.0,w-32.0,26.0),look::BODY,look::T2,Align::Start);
+            if inherited==0{
+                c.text_fit("No parent rules currently apply to files.",Rect::new(16.0,128.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
+            }
+            for (i,rule) in edit.rules().iter().skip(edit.page*3).take(3).enumerate(){
+                let y=106.0+i as f32*70.0;
+                c.fill(Rect::new(12.0,y,w-24.0,64.0),6.0,look::CARD);
+                c.text_fit(&rule.inheritance_caption(),Rect::new(20.0,y+4.0,w-40.0,20.0),Font::new(12.0,600),look::T1,Align::Start);
+                for (line,chunk) in rule.sid.as_bytes().chunks(48).enumerate(){
+                    c.text_fit(std::str::from_utf8(chunk).unwrap_or("Unsupported SID"),Rect::new(20.0,y+24.0+line as f32*17.0,w-40.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
+                }
+            }
+            if edit.pages()>1{
+                if edit.page>0{button(c,f,ACL_INHERIT_PREV,Rect::new(12.0,319.0,78.0,26.0),"Previous",Kind::Quiet);}
+                if edit.page+1<edit.pages(){button(c,f,ACL_INHERIT_NEXT,Rect::new(w-90.0,319.0,78.0,26.0),"Next",Kind::Quiet);}
+                c.text_fit(&format!("{} / {}",edit.page+1,edit.pages()),Rect::new(96.0,319.0,w-192.0,26.0),look::BODY,look::T2,Align::Center);
+            }
+            c.text_fit("Future changes in the parent may change this file's access.",Rect::new(16.0,351.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            if edit.page+1==edit.pages(){
+                button(c,f,ACL_ENABLE_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Enable",Kind::Accent);
+            }else{
+                c.text_fit("Review all rules",Rect::new(w-136.0,h-46.0,120.0,30.0),look::BODY,look::T2,Align::Center);
+            }
+            return
+        }
         if let Some(AclState::Inheritance(edit))=&self.acl_edit{
             c.text_fit("Disable permission inheritance",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
@@ -708,7 +763,7 @@ impl App for Props{
             c.text_fit("Future permission changes in the parent will not flow",Rect::new(16.0,221.0,w-32.0,22.0),look::BODY,look::T1,Align::Start);
             c.text_fit("to this file automatically.",Rect::new(16.0,244.0,w-32.0,22.0),look::BODY,look::T1,Align::Start);
             c.text_fit("This affects one file only.",Rect::new(16.0,279.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
-            c.text_fit("Re-enabling inheritance is not yet supported in WinRust.",Rect::new(16.0,307.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("Re-enable later to review and add eligible parent rules.",Rect::new(16.0,307.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-252.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_INHERIT_CONFIRM,Rect::new(w-148.0,h-46.0,132.0,30.0),"Keep & disable",Kind::Accent);
             return
@@ -801,15 +856,17 @@ impl App for Props{
             let edit_acl=self.acl_row(self.page*PAGE+i).is_some();
             let change_owner=row_index==0&&self.can_change_owner();
             let disable_inherit=row_index==2&&self.can_disable_inheritance();
+            let enable_inherit=row_index==2&&self.can_enable_inheritance();
             let remove_share=self.share_row(self.page*PAGE+i).is_some();
             let copy_version=self.version_row(row_index).is_some();
-            let reserve=if change_app||edit_time.is_some()||edit_acl||change_owner||disable_inherit||remove_share||copy_version{70.0}else{0.0};
+            let reserve=if change_app||edit_time.is_some()||edit_acl||change_owner||disable_inherit||enable_inherit||remove_share||copy_version{70.0}else{0.0};
             c.text_fit(v,Rect::new(20.0+kw,y,w-40.0-kw-reserve,24.0),look::BODY,look::T1,Align::Start);
             if change_app{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if let Some(kind)=edit_time{button(c,f,kind.id(),Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
             if edit_acl{button(c,f,ACL_EDIT+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
             if change_owner{button(c,f,ACL_OWNER,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if disable_inherit{button(c,f,ACL_DISABLE_INHERIT,Rect::new(w-85.0,y+1.0,64.0,22.0),"Disable…",Kind::Quiet);}
+            if enable_inherit{button(c,f,ACL_ENABLE_INHERIT,Rect::new(w-85.0,y+1.0,64.0,22.0),"Enable…",Kind::Quiet);}
             if remove_share{button(c,f,SHARE_REMOVE+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Remove…",Kind::Quiet);}
             if copy_version{button(c,f,VERSION_COPY+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Copy…",Kind::Quiet);}
         }
@@ -856,6 +913,9 @@ impl App for Props{
                 ACL_USE_ACCOUNT=>self.use_acl_account(cx),
                 ACL_OWNER_CONFIRM=>self.save_owner(cx),
                 ACL_INHERIT_CONFIRM=>self.save_inheritance(cx),
+                ACL_ENABLE_CONFIRM=>self.save_enable_inheritance(cx),
+                ACL_INHERIT_PREV=>{if let Some(AclState::EnableInheritance(edit))=&mut self.acl_edit{edit.page=edit.page.saturating_sub(1);cx.invalidate();}},
+                ACL_INHERIT_NEXT=>{if let Some(AclState::EnableInheritance(edit))=&mut self.acl_edit{edit.page=(edit.page+1).min(edit.pages()-1);cx.invalidate();}},
                 ACL_REVIEW_REMOVE=>{if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.review_remove();cx.invalidate();}},
                 ACL_CANCEL=>{self.acl_edit=None;cx.invalidate();},
                 i if (ACL_RIGHT..ACL_RIGHT+acl::RIGHTS.len() as Id).contains(&i)=>{
@@ -872,6 +932,7 @@ impl App for Props{
             ACL_ADD if b==Button::Left=>self.add_acl(cx),
             ACL_OWNER if b==Button::Left=>self.choose_owner(cx),
             ACL_DISABLE_INHERIT if b==Button::Left=>self.review_inheritance(cx),
+            ACL_ENABLE_INHERIT if b==Button::Left=>self.review_enable_inheritance(cx),
             i if b==Button::Left&&(SHARE_REMOVE..SHARE_REMOVE+PAGE as Id).contains(&i)=>self.remove_share(self.page*PAGE+(i-SHARE_REMOVE)as usize,cx),
             i if b==Button::Left&&(ACL_EDIT..ACL_EDIT+PAGE as Id).contains(&i)=>self.open_acl(self.page*PAGE+(i-ACL_EDIT)as usize,cx),
             EDIT_MODIFIED=>self.edit_timestamp(TimeField::Modified,cx),

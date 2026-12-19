@@ -17,6 +17,7 @@ const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
 const DACL_PROTECTED:u16=0x1000;
 const DACL_PROTECTION_INFO:u32=0x8000_0000; // PROTECTED_DACL_SECURITY_INFORMATION
+const DACL_UNPROTECTION_INFO:u32=0x2000_0000; // UNPROTECTED_DACL_SECURITY_INFORMATION
 const INFO: u32 = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
 // Specific file rights only. Preserve standard rights, generic rights, and all other bits.
@@ -33,6 +34,9 @@ impl Ace {
     pub(super) fn editable(&self) -> bool {
         // Standard explicit allow only; no inheritance, conditional, generic, or object-specific ACEs.
         self.kind == 0 && self.flags == 0 && self.mask & 0xf000_0000 == 0 && !self.sid.is_empty() && self.sid.len()<=96
+    }
+    pub(super) fn inheritance_caption(&self)->String{
+        format!("{} · 0x{:08X} · {}",if self.kind==0{"Allow"}else{"Deny"},self.mask,rights_caption(self.mask,false))
     }
     fn label(&self) -> String {
         match self.sid.as_str() {
@@ -241,6 +245,43 @@ fn protect_keep_rules(bytes:&[u8])->Option<Vec<u8>>{
     }
     Some(out)
 }
+// Only preview ordinary effective file inheritance; refuse generic mapping,
+// creator SID substitution, unsupported ACEs, and noncanonical explicit rules.
+fn direct_enable_candidate(bytes:&[u8])->bool{
+    protect_keep_rules(bytes).is_some()&&entries(bytes).is_some_and(|list|
+        list.iter().all(|a|a.flags==0))
+}
+fn single_link(file:&File)->bool{
+    let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    (unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut i)!=0})&&i.nNumberOfLinks==1
+}
+fn derive_enable_acl(child:&[u8],parent:&[u8])->Option<Vec<u8>>{
+    if !direct_enable_candidate(child){return None}
+    let list=entries(parent)?;
+    if list.is_empty(){return None}
+    let mut inherited=false;let mut allow=false;
+    let mut appended=Vec::new();let mut count=0;
+    for a in list{
+        if !matches!(a.kind,0|1)||a.flags&!0x1f!=0||
+            (a.flags&0x0c!=0&&a.flags&3==0){return None}
+        if a.flags&0x10!=0{inherited=true;}
+        else{
+            if inherited||(allow&&a.kind==1){return None}
+            allow|=a.kind==0;
+        }
+        // Container-only rules do not apply to a non-container child.
+        if a.flags&1==0{continue}
+        if a.mask&!0x001f01ff!=0||a.sid.starts_with("S-1-3-")||sid_bytes(&a.sid).is_none(){return None}
+        count+=1;if count>32{return None}
+        let n=usize::from(u16_at(parent,a.offset+2)?);
+        let at=appended.len();
+        appended.extend_from_slice(parent.get(a.offset..a.offset+n)?);
+        // Effective inherited file ACE: all propagation flags are cleared.
+        appended[at+1]=0x10;
+    }
+    let end=used_end(child)?;
+    rewrite_acl(child,end,end,&appended,count)
+}
 fn rewrite_acl(bytes: &[u8], start: usize, end: usize, replacement: &[u8], count_delta: i32) -> Option<Vec<u8>> {
     let used = used_end(bytes)?;
     if start < 8 || start > end || end > used || replacement.len()%4 != 0 { return None; }
@@ -318,6 +359,11 @@ impl Snapshot {
         self.identity.attributes&0x10==0 && self.control&DACL_PROTECTED==0 &&
             self.owner_sid.is_some()&&self.group_sid.is_some()&&
             self.acl.as_ref().and_then(|a|protect_keep_rules(a)).is_some()
+    }
+    pub(super) fn can_enable_inheritance(&self)->bool{
+        self.identity.attributes&0x10==0&&self.control&DACL_PROTECTED!=0&&
+            self.owner_sid.is_some()&&self.group_sid.is_some()&&
+            self.acl.as_ref().is_some_and(|a|direct_enable_candidate(a))
     }
     pub(super) fn can_change_owner(&self) -> bool {
         self.acl.is_some() &&
@@ -513,6 +559,71 @@ impl InheritanceEdit{
             after.control&DACL_PROTECTED==0||(after.control^now.control)&!DACL_CONTROL_CHANGE!=0||
             !same_acl(&after.acl,&Some(self.planned.clone())){
             return Err("Windows accepted the inheritance change, but verification found a different descriptor. Refresh and review; no automatic rollback.".into())
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct EnableInheritanceEdit{
+    file:File,expected:Snapshot,parent:File,parent_expected:Snapshot,
+    planned:Vec<u8>,rules:Vec<Ace>,_parent_locks:Vec<File>,pub(super) page:usize,
+}
+impl EnableInheritanceEdit{
+    pub(super) fn begin(path:&Path,expected:&Snapshot)->Result<Self,String>{
+        if !expected.can_enable_inheritance(){return Err("This file's inheritance cannot be safely enabled here.".into())}
+        let (target,live,mut parent_locks)=super::versions::target(path)?;
+        if identity(&live)?!=expected.identity{return Err("Selected file changed. Refresh Properties.".into())}
+        let file=OpenOptions::new().access_mode(READ_CONTROL|FILE_READ_ATTRIBUTES|WRITE_DAC)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&target.path)
+            .map_err(|e|format!("Cannot open file with permission-edit access: {e}"))?;
+        let now=snapshot(&file)?;
+        if !single_link(&file){return Err("Files with multiple hard links or an unknown link count are unsupported.".into())}
+        if !expected.same(&now)||identity(&live)?!=now.identity||!now.can_enable_inheritance(){
+            return Err("File identity or permissions changed. Refresh Properties.".into())
+        }
+        let parent_path=target.path.parent().ok_or("Cannot resolve parent folder.")?;
+        let parent=open(parent_path,false)?;
+        let parent_expected=snapshot(&parent)?;
+        let locked=parent_locks.last().ok_or("Parent folder is not locked.")?;
+        if parent_expected.identity!=identity(locked)?||parent_expected.identity.attributes&0x10==0||
+            parent_expected.identity.volume!=now.identity.volume{
+            return Err("Parent folder identity changed. Refresh Properties.".into())
+        }
+        let child_acl=now.acl.as_ref().ok_or("File DACL unavailable.")?;
+        let parent_acl=parent_expected.acl.as_ref().ok_or("Parent DACL unavailable.")?;
+        let planned=derive_enable_acl(child_acl,parent_acl)
+            .ok_or("Parent or file contains unsupported access rules; inheritance was not changed.")?;
+        let rules=entries(&planned).ok_or("Invalid reviewed ACL.")?
+            .into_iter().skip(now.entries.len()).collect();
+        parent_locks.push(live);
+        Ok(Self{file,expected:now,parent,parent_expected,planned,rules,_parent_locks:parent_locks,page:0})
+    }
+    pub(super) fn counts(&self)->(usize,usize){(self.expected.entries.len(),self.rules.len())}
+    pub(super) fn rules(&self)->&[Ace]{&self.rules}
+    pub(super) fn pages(&self)->usize{self.rules.len().div_ceil(3).max(1)}
+    pub(super) fn save(&self)->Result<(),String>{
+        let now=snapshot(&self.file)?;
+        if !self.expected.same(&now)||!now.can_enable_inheritance()||!single_link(&self.file)||
+            !self.parent_expected.same(&snapshot(&self.parent)?){
+            return Err("File or parent permissions changed. Cancel and refresh.".into())
+        }
+        let mut aligned=vec![0u32;self.planned.len().div_ceil(4)];
+        let dacl=aligned.as_mut_ptr().cast::<ACL>();
+        unsafe{
+            std::ptr::copy_nonoverlapping(self.planned.as_ptr(),dacl.cast::<u8>(),self.planned.len());
+            if IsValidAcl(dacl)==0{return Err("Reviewed access rules failed ACL validation.".into())}
+            let code=SetSecurityInfo(self.file.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|DACL_UNPROTECTION_INFO,
+                std::ptr::null_mut(),std::ptr::null_mut(),dacl,std::ptr::null_mut());
+            if code!=0{return Err(format!("Windows refused to enable inheritance (error {code})."))}
+        }
+        let after=snapshot(&self.file).map_err(|e|format!("Windows accepted the change but verification failed: {e}. Refresh and review."))?;
+        let parent_after=snapshot(&self.parent).map_err(|e|format!("Windows accepted the change but parent verification failed: {e}. Refresh and review."))?;
+        const DACL_CONTROL_CHANGE:u16=DACL_PROTECTED|0x0400|0x0100|0x0008;
+        if after.identity!=now.identity||after.owner_sid!=now.owner_sid||after.group_sid!=now.group_sid||
+            after.control&DACL_PROTECTED!=0||(after.control^now.control)&!DACL_CONTROL_CHANGE!=0||
+            !same_acl(&after.acl,&Some(self.planned.clone()))||!self.parent_expected.same(&parent_after)||!single_link(&self.file){
+            return Err("Windows accepted the inheritance change, but verification found different permissions. Refresh and review; no automatic rollback.".into())
         }
         Ok(())
     }
@@ -723,6 +834,34 @@ mod tests {
         assert!(protect_keep_rules(&[2,0,8,0,0,0,0,0]).is_none());
     }
 
+    #[test] fn derive_file_inheritance_preserves_direct_rules_and_parent_order(){
+        fn acl_of(rules:&[(u8,u8,u32,u32)])->Vec<u8>{
+            let mut b=vec![2,0,0,0,0,0,0,0];
+            for &(kind,flags,mask,rid) in rules{
+                b.extend([kind,flags,20,0]);b.extend(mask.to_le_bytes());
+                b.extend([1,1,0,0,0,0,0,5]);b.extend(rid.to_le_bytes());
+            }
+            let n=b.len()as u16;b[2..4].copy_from_slice(&n.to_le_bytes());
+            b[4..6].copy_from_slice(&(rules.len()as u16).to_le_bytes());b
+        }
+        let child=acl_of(&[(0,0,1,20)]);
+        let parent=acl_of(&[(1,1,2,21),(0,0x0d,4,22),(0,2,8,23),(0,0x13,16,24)]);
+        let planned=derive_enable_acl(&child,&parent).unwrap();
+        assert_eq!(&planned[8..28],&child[8..]);
+        let rules=entries(&planned).unwrap();
+        assert_eq!(rules.iter().map(|a|(a.kind,a.flags,a.mask,a.sid.as_str())).collect::<Vec<_>>(),
+            [(0,0,1,"S-1-5-20"),(1,0x10,2,"S-1-5-21"),(0,0x10,4,"S-1-5-22"),(0,0x10,16,"S-1-5-24")]);
+        assert!(derive_enable_acl(&child,&acl_of(&[(0,2,1,21)])).is_some_and(|a|same_acl(&Some(a),&Some(child.clone()))));
+        for bad in [acl_of(&[(0,1,0x80000000,21)]),acl_of(&[(0,8,1,21)]),
+            acl_of(&[(0,1,1,21),(1,1,2,22)]),acl_bytes()]{
+            assert!(derive_enable_acl(&child,&bad).is_none());
+        }
+        let mut creator=acl_of(&[(0,1,1,0)]);creator[23]=3;
+        assert!(derive_enable_acl(&child,&creator).is_none());
+        assert!(derive_enable_acl(&acl_of(&[(0,0x10,1,20)]),&parent).is_none());
+        assert!(derive_enable_acl(&child,&acl_of(&[(0,1,1,21);33])).is_none());
+    }
+
     #[test] fn real_ntfs_disable_inheritance_preserves_rules_and_sibling(){
         use windows_sys::Win32::Security::{GetSecurityDescriptorDacl,Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW};
         let root=std::env::temp_dir().join(format!("wr-props-inherit-{}",std::process::id()));
@@ -764,6 +903,17 @@ mod tests {
         assert!(same_acl(&after.acl,&Some(planned)));
         assert_eq!(after.owner_sid,before.owner_sid);assert_eq!(after.group_sid,before.group_sid);
         assert!(!after.can_disable_inheritance());assert!(InheritanceEdit::begin(&file,&before).is_err());
+        assert!(after.can_enable_inheritance());
+        let cancelled=EnableInheritanceEdit::begin(&file,&after).unwrap();
+        assert!(cancelled.counts().1>0);drop(cancelled);
+        assert!(after.same(&inspect(&file).unwrap()));
+        let enable=EnableInheritanceEdit::begin(&file,&after).unwrap();
+        let planned=enable.planned.clone();enable.save().unwrap();drop(enable);
+        let enabled=inspect(&file).unwrap();
+        assert_eq!(enabled.control&DACL_PROTECTED,0);
+        assert!(same_acl(&enabled.acl,&Some(planned)));
+        assert_eq!(enabled.owner_sid,after.owner_sid);assert_eq!(enabled.group_sid,after.group_sid);
+        assert!(EnableInheritanceEdit::begin(&file,&after).is_err());
         assert!(parent_before.same(&inspect(&root).unwrap()));assert!(sibling_before.same(&inspect(&sibling).unwrap()));
         assert_eq!(std::fs::read(&file).unwrap(),b"target data");assert_eq!(std::fs::read(&sibling).unwrap(),b"sibling data");
         std::fs::remove_dir_all(root).unwrap();
