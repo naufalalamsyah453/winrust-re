@@ -77,6 +77,8 @@ const ACL_PROPAGATION_COPY:Id=205;
 const ACL_PROPAGATION_REVIEW:Id=206;
 const ACL_PROPAGATION_CONFIRM:Id=207;
 const ACL_PROPAGATION_BACK:Id=208;
+const ACL_ADVANCED:Id=209;
+const ACL_EXTRA_RIGHT:Id=210;
 const ACL_PROPAGATION_APPLY_MESSAGE:u32=0x8000+60;
 const ACL_PROPAGATION_MESSAGE:u32=0x8000+59;
 const ACL_EFFECTIVE_MESSAGE:u32=0x8000+58;
@@ -751,7 +753,7 @@ impl Props{
     fn review_allow(&mut self,cx:&mut Cx){
         if !matches!(&self.acl_edit,Some(AclState::Review(_))){return}
         let Some(AclState::Review(edit))=self.acl_edit.take()else{return};
-        if edit.can_review()&&edit.needs_scope_confirm()&&!edit.unchanged(){
+        if edit.can_review()&&edit.needs_confirmation()&&!edit.unchanged(){
             self.acl_edit=Some(AclState::AllowConfirm(edit));cx.invalidate();
         }else{
             let ready=edit.can_review();self.acl_edit=Some(AclState::Review(edit));
@@ -759,7 +761,7 @@ impl Props{
         }
     }
     fn save_acl(&mut self,cx:&mut Cx){
-        if !matches!(&self.acl_edit,Some(AclState::Review(e)) if !e.needs_scope_confirm()||e.unchanged())&&
+        if !matches!(&self.acl_edit,Some(AclState::Review(e)) if !e.needs_confirmation()||e.unchanged())&&
             !matches!(&self.acl_edit,Some(AclState::AllowConfirm(_))){return}
         let edit=match self.acl_edit.take(){Some(AclState::Review(e)|AclState::AllowConfirm(e))=>e,_=>return};
         if !edit.can_review(){self.acl_edit=Some(AclState::Review(edit));cx.invalidate();return}
@@ -1117,15 +1119,23 @@ impl App for Props{
             }
             c.fill(Rect::new(12.0,113.0,w-24.0,168.0),8.0,look::CARD);
             let bw=(w-40.0)/2.0;
-            for (i,(mask,label)) in edit.rights().iter().enumerate(){
+            let rights:&[(u32,&str)]=if edit.advanced{edit.extra_rights()}else{edit.rights()};
+            let start=if edit.advanced{ACL_EXTRA_RIGHT}else{ACL_RIGHT};
+            for (i,(mask,label)) in rights.iter().enumerate(){
                 let x=16.0+(i%2)as f32*(bw+8.0);let y=119.0+(i/2)as f32*39.0;
                 let mark=if edit.wanted&*mask!=0{"☑"}else{"☐"};
                 let caption=format!("{mark} {label}");
                 let rect=Rect::new(x,y,bw,35.0);
-                if edit.can_toggle(*mask){button(c,f,ACL_RIGHT+i as Id,rect,&caption,Kind::Quiet);}
+                if edit.can_toggle(*mask){button(c,f,start+i as Id,rect,&caption,Kind::Quiet);}
                 else{c.text_fit(&caption,rect,look::BODY,look::T2,Align::Center);}
             }
-            c.text_fit(&format!("Denied mask: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,287.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            if edit.advanced{
+                c.text_fit("Delete: deny removing this item.",Rect::new(20.0,165.0,w-40.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+                if edit.folder(){c.text_fit("Delete children requires a scope without files.",Rect::new(20.0,191.0,w-40.0,24.0),Font::new(12.0,400),look::T2,Align::Start);}
+                c.text_fit("Read permissions, synchronize and ownership are not editable.",Rect::new(20.0,237.0,w-40.0,25.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
+            c.text_fit(&format!("Mask: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,287.0,w-160.0,26.0),Font::new(12.0,400),look::T1,Align::Start);
+            button(c,f,ACL_ADVANCED,Rect::new(w-142.0,287.0,126.0,26.0),if edit.advanced{"Basic rights"}else{"Advanced rights"},Kind::Quiet);
             if edit.folder(){
                 if edit.can_choose_scope(){
                     button(c,f,ACL_SCOPE_OPEN,Rect::new(12.0,317.0,w-24.0,28.0),&format!("Applies to: {}  ›",edit.scope_label()),Kind::Quiet);
@@ -1154,12 +1164,13 @@ impl App for Props{
                 c.text_fit(&format!("New: {}",if edit.removing(){"Remove rule"}else{edit.scope_label()}),Rect::new(16.0,130.0,w-32.0,20.0),look::BODY,look::T1,Align::Start);
             }
             c.text_fit(&format!("Denied: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,if folder{150.0}else{112.0},w-32.0,25.0),look::BODY,look::T1,Align::Start);
-            let mut y=if folder{177.0}else{142.0};
-            for &(bit,label) in edit.rights(){
+            let mut i=0;
+            let bw=(w-40.0)/2.0;
+            for &(bit,label) in edit.rights().iter().chain(edit.extra_rights()){
                 let old=edit.ace().mask&bit!=0;let new=edit.wanted&bit!=0;
                 if old!=new{
-                    c.text_fit(&format!("{}: {}",label,if new{"Deny"}else{"Remove denial"}),Rect::new(16.0,y,w-32.0,if folder{17.0}else{20.0}),Font::new(12.0,400),look::T1,Align::Start);
-                    y+=if folder{17.0}else{21.0};
+                    let x=16.0+(i%2)as f32*(bw+8.0);let y=177.0+(i/2)as f32*22.0;
+                    c.text_fit(&format!("{} {label}",if new{"+ Deny"}else{"− Deny"}),Rect::new(x,y,bw,20.0),Font::new(12.0,400),look::T1,Align::Start);i+=1;
                 }
             }
             c.text_fit("Adding Deny may block access; removing Deny may grant it.",Rect::new(16.0,321.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
@@ -1268,20 +1279,31 @@ impl App for Props{
             return
         }
         if let Some(AclState::AllowConfirm(edit))=&self.acl_edit{
-            c.text_fit(if edit.removing(){"Confirm scoped Allow removal"}else{"Confirm scoped Allow change"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(if edit.removing(){"Confirm Allow removal"}else{"Confirm Allow change"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
             for (i,line) in edit.ace().sid.as_bytes().chunks(48).enumerate(){
                 c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,76.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
             }
-            c.fill(Rect::new(12.0,113.0,w-24.0,142.0),8.0,look::CARD);
-            c.text_fit(if edit.adding(){"Previous: no new rule"}else{"Previous scope:"},Rect::new(20.0,119.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
-            if !edit.adding(){c.text_fit(edit.original_scope_label(),Rect::new(20.0,142.0,w-40.0,24.0),look::BODY,look::T1,Align::Start);}
-            c.text_fit(if edit.removing(){"New: remove reviewed rule"}else{"New scope:"},Rect::new(20.0,168.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
-            if !edit.removing(){c.text_fit(edit.scope_label(),Rect::new(20.0,190.0,w-40.0,24.0),look::BODY,look::T1,Align::Start);}
-            c.text_fit(&format!("Allow mask: 0x{:08X} → 0x{:08X}",edit.ace().mask,if edit.removing(){0}else{edit.wanted}),Rect::new(20.0,218.0,w-40.0,28.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("Existing child permissions are not rewritten now.",Rect::new(16.0,271.0,w-32.0,23.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("New children may inherit from their immediate parent.",Rect::new(16.0,302.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
-            c.text_fit("Later propagation or edits may grant or revoke access.",Rect::new(16.0,328.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            let folder=edit.folder();
+            c.text_fit(&format!("Previous: {}",if edit.adding(){"No rule"}else if folder{edit.original_scope_label()}else{"This file only"}),Rect::new(16.0,109.0,w-32.0,20.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(&format!("New: {}",if edit.removing(){"Remove reviewed rule"}else if folder{edit.scope_label()}else{"This file only"}),Rect::new(16.0,130.0,w-32.0,20.0),look::BODY,look::T1,Align::Start);
+            let wanted=if edit.removing(){0}else{edit.wanted};
+            c.text_fit(&format!("Allow: 0x{:08X} → 0x{:08X}",edit.ace().mask,wanted),Rect::new(16.0,151.0,w-32.0,25.0),look::BODY,look::T1,Align::Start);
+            let mut i=0;let bw=(w-40.0)/2.0;
+            for &(bit,label) in edit.rights().iter().chain(edit.extra_rights()){
+                let old=edit.ace().mask&bit!=0;let new=wanted&bit!=0;
+                if old!=new{
+                    let x=16.0+(i%2)as f32*(bw+8.0);let y=180.0+(i/2)as f32*21.0;
+                    c.text_fit(&format!("{} {label}",if new{"+ Allow"}else{"− Allow"}),Rect::new(x,y,bw,20.0),Font::new(12.0,400),look::T1,Align::Start);i+=1;
+                }
+            }
+            c.text_fit(if edit.removing(){"Entire reviewed rule is removed, including any other rights."}else{"Only the reviewed rights and scope change."},Rect::new(16.0,318.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+            if folder{
+                c.text_fit("Existing child ACLs stay; access via this folder may change.",Rect::new(16.0,342.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+                c.text_fit("New children may inherit from their immediate parent.",Rect::new(16.0,362.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+            }else{
+                c.text_fit("Other entries remain unchanged. Effective access may change.",Rect::new(16.0,346.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_SCOPE_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Confirm change",Kind::Accent);
             return
@@ -1299,7 +1321,7 @@ impl App for Props{
                 c.text_fit(if edit.folder(){edit.original_scope_label()}else{"Other entries are retained; effective access is not computed."},Rect::new(16.0,279.0,w-32.0,26.0),Font::new(12.0,400),look::T2,Align::Start);
                 if edit.folder(){c.text_fit("Existing child ACLs will not be rewritten.",Rect::new(16.0,307.0,w-32.0,26.0),Font::new(12.0,400),look::T2,Align::Start);}
                 button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
-                button(c,f,ACL_SAVE,Rect::new(w-134.0,h-46.0,118.0,30.0),if edit.needs_scope_confirm(){"Review change"}else{"Remove entry"},Kind::Accent);
+                button(c,f,ACL_SAVE,Rect::new(w-134.0,h-46.0,118.0,30.0),if edit.needs_confirmation(){"Review change"}else{"Remove entry"},Kind::Accent);
                 return
             }
             c.text_fit(if edit.adding(){"Add explicit Allow permissions"}else{"Edit explicit Allow permissions"},Rect::new(16.0,10.0,w-32.0,32.0),Font::new(18.0,600),look::T1,Align::Start);
@@ -1311,13 +1333,22 @@ impl App for Props{
             }
             c.fill(Rect::new(12.0,110.0,w-24.0,174.0),8.0,look::CARD);
             let bw=(w-40.0)/2.0;
-            for (i,(mask,label)) in edit.rights().iter().enumerate(){
-                let x=16.0+(i%2)as f32*(bw+8.0);
-                let y=117.0+(i/2)as f32*40.0;
+            let rights:&[(u32,&str)]=if edit.advanced{edit.extra_rights()}else{edit.rights()};
+            let start=if edit.advanced{ACL_EXTRA_RIGHT}else{ACL_RIGHT};
+            for (i,(mask,label)) in rights.iter().enumerate(){
+                let x=16.0+(i%2)as f32*(bw+8.0);let y=117.0+(i/2)as f32*40.0;
                 let mark=if edit.wanted&*mask!=0{"☑"}else{"☐"};
-                button(c,f,ACL_RIGHT+i as Id,Rect::new(x,y,bw,36.0),&format!("{mark} {label}"),Kind::Quiet);
+                let rect=Rect::new(x,y,bw,36.0);let caption=format!("{mark} {label}");
+                if edit.can_toggle(*mask){button(c,f,start+i as Id,rect,&caption,Kind::Quiet);}
+                else{c.text_fit(&caption,rect,look::BODY,look::T2,Align::Center);}
             }
-            c.text_fit(&format!("Mask: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,291.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            if edit.advanced{
+                c.text_fit("Delete removes this item; Read permissions reads its ACL.",Rect::new(20.0,202.0,w-40.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+                c.text_fit(if edit.folder(){"Delete children requires a scope without files."}else{"Synchronize enables waiting on the file handle."},Rect::new(20.0,226.0,w-40.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+                c.text_fit("Changing permissions or ownership is not editable here.",Rect::new(20.0,250.0,w-40.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
+            c.text_fit(&format!("Mask: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,291.0,w-160.0,26.0),Font::new(12.0,400),look::T1,Align::Start);
+            button(c,f,ACL_ADVANCED,Rect::new(w-142.0,291.0,126.0,26.0),if edit.advanced{"Basic rights"}else{"Advanced rights"},Kind::Quiet);
             if edit.folder(){
                 if edit.can_choose_scope(){
                     button(c,f,ACL_SCOPE_OPEN,Rect::new(12.0,319.0,w-24.0,27.0),&format!("Applies to: {}  ›",edit.scope_label()),Kind::Quiet);
@@ -1332,7 +1363,7 @@ impl App for Props{
             if edit.can_remove(){button(c,f,ACL_REVIEW_REMOVE,Rect::new(16.0,h-46.0,118.0,30.0),"Remove…",Kind::Quiet);}
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             if edit.can_review(){
-                button(c,f,ACL_SAVE,Rect::new(w-134.0,h-46.0,118.0,30.0),if edit.needs_scope_confirm()&&!edit.unchanged(){"Review change"}else if edit.adding(){"Add entry"}else{"Save permissions"},Kind::Accent);
+                button(c,f,ACL_SAVE,Rect::new(w-134.0,h-46.0,118.0,30.0),if edit.needs_confirmation()&&!edit.unchanged(){"Review change"}else if edit.adding(){"Add entry"}else{"Save permissions"},Kind::Accent);
             }
             return
         }
@@ -1498,9 +1529,17 @@ impl App for Props{
                 ACL_INHERIT_NEXT=>{if let Some(AclState::EnableInheritance(edit))=&mut self.acl_edit{edit.page=(edit.page+1).min(edit.pages()-1);cx.invalidate();}},
                 ACL_REVIEW_REMOVE=>{if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.review_remove();cx.invalidate();}},
                 ACL_CANCEL=>{self.cancel_propagation();self.acl_edit=None;cx.invalidate();},
+                ACL_ADVANCED=>{
+                    if let Some(AclState::Review(edit))=&mut self.acl_edit{if !edit.removing(){edit.advanced=!edit.advanced;cx.invalidate();}}
+                    if let Some(AclState::DenyReview(edit))=&mut self.acl_edit{edit.advanced=!edit.advanced;cx.invalidate();}
+                }
+                i if (ACL_EXTRA_RIGHT..ACL_EXTRA_RIGHT+4).contains(&i)=>{
+                    if let Some(AclState::Review(edit))=&mut self.acl_edit{if edit.advanced{if let Some(&(bit,_))=edit.extra_rights().get((i-ACL_EXTRA_RIGHT)as usize){edit.toggle(bit);cx.invalidate();}}}
+                    if let Some(AclState::DenyReview(edit))=&mut self.acl_edit{if edit.advanced{if let Some(&(bit,_))=edit.extra_rights().get((i-ACL_EXTRA_RIGHT)as usize){edit.toggle(bit);cx.invalidate();}}}
+                }
                 i if (ACL_RIGHT..ACL_RIGHT+acl::RIGHTS.len() as Id).contains(&i)=>{
-                    if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.toggle(acl::RIGHTS[(i-ACL_RIGHT)as usize].0);cx.invalidate();}
-                    if let Some(AclState::DenyReview(edit))=&mut self.acl_edit{edit.toggle(edit.rights()[(i-ACL_RIGHT)as usize].0);cx.invalidate();}
+                    if let Some(AclState::Review(edit))=&mut self.acl_edit{if !edit.advanced{edit.toggle(acl::RIGHTS[(i-ACL_RIGHT)as usize].0);cx.invalidate();}}
+                    if let Some(AclState::DenyReview(edit))=&mut self.acl_edit{if !edit.advanced{edit.toggle(edit.rights()[(i-ACL_RIGHT)as usize].0);cx.invalidate();}}
                 }
                 _=>{}
             }

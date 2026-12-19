@@ -499,10 +499,30 @@ release version or replace the signed latest release before the gates pass.
   preview with no writes on a disposable NTFS tree. No real alternate Windows
   account is created in CI; positive recursive Deny apply/access/recovery
   with distinct actual local and domain users requires manual acceptance
-  before release. New Windows CI pending. See [Authz context information](https://learn.microsoft.com/en-us/windows/win32/api/authz/ne-authz-authz_context_information_class)
+  before release. Recursive Deny Apply passed Windows CI (50470966588), including workspace tests; publish skipped. See [Authz context information](https://learn.microsoft.com/en-us/windows/win32/api/authz/ne-authz-authz_context_information_class)
   and [AccessCheck](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-accesscheck).
-  Next: validate both bounded Apply flows, broader rights/account variants
-  and no-propagate/advanced flags; then Sharing coverage.
+  Selected standard rights increment: separate Basic and Advanced rights
+  pages in the compact Properties editor. Allow exposes Delete, Read
+  permissions, Synchronize and (folders only) Delete children. Deny exposes
+  Delete and folder-only Delete children, with the same verified-user
+  strengthening/scope checks and reduction/removal-only existing-row flow.
+  Reject Delete children in file-inheritable scopes; require supported
+  standard ACL and noncritical concrete principal for extra Allow rights.
+  Preserve other rights and exact ACE bytes/order, refuse changes to
+  WRITE_DAC/WRITE_OWNER and sensitive Deny READ_CONTROL/SYNCHRONIZE.
+  Separate confirmation shows named rights differences plus old/new
+  mask and scope. File Allow now uses verified path/ancestor locks and
+  refuses hard links, with link-count recheck at save and verification.
+  Tests cover inappropriate scope, protected principals, unrelated ACE
+  preservation, Deny strengthening refusal, direct file Allow and scoped
+  folder Allow/Deny saved masks, existing child preservation and future
+  subfolder-only inheritance on NTFS. CI for this increment pending;
+  real desktop/account acceptance remains required. References:
+  [File access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
+  and [ACE inheritance rules](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules).
+  Next: validate the selected rights and both bounded Apply flows, evaluate
+  remaining account/rights variants and no-propagate/advanced flags;
+  then Sharing coverage.
   Effective Access increment: on an ordinary local fixed NTFS file/folder,
   open the selected item's verified path with READ_CONTROL/FILE_READ_ATTRIBUTES
   only; hold ordinary ancestor and item handles, recheck exact identity and
