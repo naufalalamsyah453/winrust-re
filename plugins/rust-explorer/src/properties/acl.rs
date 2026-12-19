@@ -30,14 +30,14 @@ pub(super) const FOLDER_RIGHTS: [(u32,&str);8]=[
     (1,"List folder"),(2,"Create files"),(4,"Create folders"),(8,"Read extended attrs"),
     (16,"Write extended attrs"),(32,"Traverse folder"),(128,"Read attributes"),(256,"Write attributes"),
 ];
-// Explicit standard folder Allow scopes; no NO_PROPAGATE or inherited bit.
-pub(super) const ALLOW_SCOPES:[(u8,&str);7]=[
+// Explicit standard folder scopes; no NO_PROPAGATE or inherited bit.
+pub(super) const FOLDER_SCOPES:[(u8,&str);7]=[
     (0,"This folder only"),(3,"This folder, subfolders and files"),
     (2,"This folder and subfolders"),(1,"This folder and files"),
     (0x0b,"Subfolders and files only"),(0x0a,"Subfolders only"),(0x09,"Files only"),
 ];
-fn allow_scope_label(flags:u8)->Option<&'static str>{
-    ALLOW_SCOPES.iter().find(|(f,_)|*f==flags).map(|(_,name)|*name)
+fn folder_scope_label(flags:u8)->Option<&'static str>{
+    FOLDER_SCOPES.iter().find(|(f,_)|*f==flags).map(|(_,name)|*name)
 }
 fn concrete_scope_sid(sid:&str)->bool{
     sid.len()<=96&&sid_bytes(sid).is_some()&&!sid.starts_with("S-1-3-")&&sid!="S-1-5-10"
@@ -53,11 +53,15 @@ impl Ace {
         self.kind == 0 && self.flags == 0 && self.mask & 0xf000_0000 == 0 && !self.sid.is_empty() && self.sid.len()<=96
     }
     fn editable_folder_scope(&self)->bool{
-        self.kind==0&&allow_scope_label(self.flags).is_some()&&self.mask!=0&&self.mask&!EDIT_MASK==0&&
+        self.kind==0&&folder_scope_label(self.flags).is_some()&&self.mask!=0&&self.mask&!EDIT_MASK==0&&
             concrete_scope_sid(&self.sid)&&!critical_allow_sid(&self.sid)
     }
     fn editable_deny(&self)->bool{
         self.kind==1&&self.flags==0&&self.mask!=0&&self.mask&!EDIT_MASK==0&&sid_bytes(&self.sid).is_some()
+    }
+    fn editable_folder_deny(&self)->bool{
+        self.kind==1&&folder_scope_label(self.flags).is_some()&&self.mask!=0&&self.mask&!EDIT_MASK==0&&
+            concrete_scope_sid(&self.sid)
     }
     pub(super) fn is_deny(&self)->bool{self.kind==1}
     pub(super) fn inheritance_caption(&self,folder:bool)->String{
@@ -88,7 +92,7 @@ impl Ace {
         let ty = match self.kind { 0 => "Allow".into(), 1 => "Deny".into(), n => format!("Advanced type {n}") };
         let origin = if self.flags & 0x10 != 0 { "Inherited" } else { "Direct" };
         let rights=if matches!(self.kind,0|1){rights_caption(self.mask,folder)}else{"Advanced rule".into()};
-        let scope=if folder{allow_scope_label(self.flags).map(|v|format!("{v} · ")).unwrap_or_default()}else{String::new()};
+        let scope=if folder{folder_scope_label(self.flags).map(|v|format!("{v} · ")).unwrap_or_default()}else{String::new()};
         format!("{ty} · {origin} · {scope}{rights} · 0x{:08X} · flags 0x{:02X} · {}", self.mask, self.flags, self.sid)
     }
 }
@@ -374,7 +378,7 @@ fn added_acl(bytes: &[u8], sid: &str, wanted: u32, folder:bool) -> Option<Vec<u8
 }
 fn added_acl_scoped(bytes:&[u8],sid:&str,wanted:u32,folder:bool,flags:u8)->Option<Vec<u8>>{
     if wanted==0||wanted&!EDIT_MASK!=0{return None}
-    if flags!=0&&(!folder||allow_scope_label(flags).is_none()||!concrete_scope_sid(sid)||critical_allow_sid(sid)){return None}
+    if flags!=0&&(!folder||folder_scope_label(flags).is_none()||!concrete_scope_sid(sid)||critical_allow_sid(sid)){return None}
     let sid_data = sid_bytes(sid)?;
     if folder&&!folder_acl_supported(bytes){return None}
     let at = insertion_offset(bytes,folder)?;
@@ -411,7 +415,7 @@ fn changed_folder_scope(bytes:&[u8],index:usize,wanted:u32,flags:u8)->Option<Vec
     if !folder_acl_supported(bytes){return None}
     let list=entries(bytes)?;let ace=list.get(index)?;
     if ace.flags==0&&flags==0{return changed_acl(bytes,index,wanted)}
-    if !ace.editable_folder_scope()||allow_scope_label(flags).is_none()||wanted==0||wanted&!EDIT_MASK!=0{return None}
+    if !ace.editable_folder_scope()||folder_scope_label(flags).is_none()||wanted==0||wanted&!EDIT_MASK!=0{return None}
     if list.iter().enumerate().any(|(i,a)|i!=index&&a.kind==0&&a.flags==flags&&a.sid==ace.sid){return None}
     let mut out=bytes.to_vec();out[ace.offset+1]=flags;
     out[ace.offset+4..ace.offset+8].copy_from_slice(&wanted.to_le_bytes());
@@ -481,7 +485,8 @@ impl Snapshot {
         if self.identity.attributes&0x10!=0&&!self.acl.as_ref().is_some_and(|a|folder_acl_supported(a)){return None}
         let ace=self.entries.get(index)?;
         (ace.editable()||(self.identity.attributes&0x10!=0&&ace.editable_folder_scope())||
-            (self.can_add_deny()&&ace.editable_deny())).then_some(index)
+            (self.can_add_deny()&&(ace.editable_deny()||
+                (self.identity.attributes&0x10!=0&&ace.editable_folder_deny())))).then_some(index)
     }
 }
 
@@ -999,9 +1004,15 @@ fn can_strengthen_deny(snapshot:&Snapshot,sid:&str)->Result<(),String>{
     Ok(())
 }
 fn added_deny_acl(bytes:&[u8],sid:&str,wanted:u32,folder:bool)->Option<Vec<u8>>{
+    added_deny_acl_scoped(bytes,sid,wanted,folder,0)
+}
+fn added_deny_acl_scoped(bytes:&[u8],sid:&str,wanted:u32,folder:bool,flags:u8)->Option<Vec<u8>>{
     if !deny_acl_supported(bytes,folder)||wanted==0||wanted&!EDIT_MASK!=0||!ordinary_user_sid(sid){return None}
+    if flags!=0&&(!folder||folder_scope_label(flags).is_none()||!concrete_scope_sid(sid)){return None}
     let list=entries(bytes)?;
-    if list.iter().any(|a|a.kind==1&&a.flags==0&&a.sid==sid){return None}
+    // Only one explicit Deny per verified SID; require review of an existing
+    // rule rather than combining multiple different scopes behind the user's back.
+    if list.iter().any(|a|a.kind==1&&a.flags&0x10==0&&a.sid==sid){return None}
     // Existing explicit denies retain their order; append at the end of
     // that prefix, before any explicit allows or inherited entries.
     let mut at=8;
@@ -1009,7 +1020,7 @@ fn added_deny_acl(bytes:&[u8],sid:&str,wanted:u32,folder:bool)->Option<Vec<u8>>{
         at=a.offset+usize::from(u16_at(bytes,a.offset+2)?);
     }
     let sid=sid_bytes(sid)?;
-    let mut ace=vec![1,0];
+    let mut ace=vec![1,flags];
     ace.extend_from_slice(&u16::try_from(8+sid.len()).ok()?.to_le_bytes());
     ace.extend_from_slice(&wanted.to_le_bytes());ace.extend_from_slice(&sid);
     rewrite_acl(bytes,at,at,&ace,1)
@@ -1026,9 +1037,31 @@ fn removed_deny_acl(bytes:&[u8],index:usize,folder:bool)->Option<Vec<u8>>{
     if !ace.editable_deny(){return None}
     rewrite_acl(bytes,ace.offset,ace.offset+usize::from(u16_at(bytes,ace.offset+2)?),&[],-1)
 }
+// A scoped rule can deny an ordinary user's selected data/attribute rights.
+// Existing rows without a freshly verified user may only reduce/remove the
+// exact existing Deny; changing scope needs the verified account flow.
+fn changed_deny_scope(bytes:&[u8],index:usize,wanted:u32,can_strengthen:bool,flags:u8)->Option<Vec<u8>>{
+    if !deny_acl_supported(bytes,true)||wanted==0||wanted&!EDIT_MASK!=0||folder_scope_label(flags).is_none(){return None}
+    let list=entries(bytes)?;let ace=list.get(index)?;
+    let stronger=wanted&!ace.mask!=0||flags!=ace.flags;
+    if stronger&&(!can_strengthen||!ordinary_user_sid(&ace.sid)){return None}
+    if ace.flags==0&&flags==0{return changed_deny_acl(bytes,index,wanted,can_strengthen,true)}
+    if !ace.editable_folder_deny(){return None}
+    if flags!=ace.flags&&list.iter().enumerate().any(|(i,a)|i!=index&&a.kind==1&&a.flags&0x10==0&&a.sid==ace.sid){return None}
+    let mut out=bytes.to_vec();out[ace.offset+1]=flags;
+    out[ace.offset+4..ace.offset+8].copy_from_slice(&wanted.to_le_bytes());
+    deny_acl_supported(&out,true).then_some(out)
+}
+fn removed_deny_scope(bytes:&[u8],index:usize)->Option<Vec<u8>>{
+    if !deny_acl_supported(bytes,true){return None}
+    let list=entries(bytes)?;let ace=list.get(index)?;
+    if ace.flags==0{return removed_deny_acl(bytes,index,true)}
+    if !ace.editable_folder_deny(){return None}
+    rewrite_acl(bytes,ace.offset,ace.offset+usize::from(u16_at(bytes,ace.offset+2)?),&[],-1)
+}
 pub(super) struct DenyEdit{
     file:File,expected:Snapshot,ace:Ace,operation:Operation,
-    pub(super) wanted:u32,can_strengthen:bool,folder_path:Option<PathBuf>,_parent_locks:Vec<File>,
+    pub(super) wanted:u32,can_strengthen:bool,folder_path:Option<PathBuf>,scope:u8,_parent_locks:Vec<File>,
 }
 impl DenyEdit{
     fn review(path:&Path,expected:&Snapshot)->Result<(File,Snapshot,Option<PathBuf>,Vec<File>),String>{
@@ -1049,19 +1082,23 @@ impl DenyEdit{
         if !deny_account_candidate(account){return Err("Choose an exact, resolved ordinary Windows user; groups and built-in accounts cannot receive new Deny rules here.".into())}
         let (file,current,folder_path,_parent_locks)=Self::review(path,expected)?;
         can_strengthen_deny(&current,&account.sid)?;
-        let matches:Vec<_>=current.entries.iter().enumerate().filter(|(_,a)|a.kind==1&&a.flags==0&&a.sid==account.sid).collect();
+        let folder=folder_path.is_some();
+        let matches:Vec<_>=current.entries.iter().enumerate().filter(|(_,a)|a.kind==1&&a.flags&0x10==0&&a.sid==account.sid).collect();
         let (ace,operation,wanted)=match matches.as_slice(){
             []=> (Ace{offset:0,kind:1,flags:0,mask:0,sid:account.sid.clone()},Operation::Add,0),
-            [(index,ace)] if ace.editable_deny()=>( (**ace).clone(),Operation::Modify(*index),ace.mask),
+            [(index,ace)] if ace.editable_deny()||(folder&&ace.editable_folder_deny())=>( (**ace).clone(),Operation::Modify(*index),ace.mask),
             _=>return Err("Multiple or unsupported explicit Deny entries for this account. No changes made.".into()),
         };
-        Ok(Self{file,expected:current,ace,operation,wanted,can_strengthen:true,folder_path,_parent_locks})
+        let scope=ace.flags;
+        Ok(Self{file,expected:current,ace,operation,wanted,can_strengthen:true,folder_path,scope,_parent_locks})
     }
     pub(super) fn begin_existing(path:&Path,expected:&Snapshot,index:usize)->Result<Self,String>{
-        let ace=expected.entries.get(index).filter(|a|a.editable_deny()).ok_or("This Deny rule is not editable.")?.clone();
+        let folder=expected.identity.attributes&0x10!=0;
+        let ace=expected.entries.get(index).filter(|a|a.editable_deny()||(folder&&a.editable_folder_deny())).ok_or("This Deny rule is not editable.")?.clone();
         let (file,current,folder_path,_parent_locks)=Self::review(path,expected)?;
         let wanted=ace.mask;
-        Ok(Self{file,expected:current,ace,operation:Operation::Modify(index),wanted,can_strengthen:false,folder_path,_parent_locks})
+        let scope=ace.flags;
+        Ok(Self{file,expected:current,ace,operation:Operation::Modify(index),wanted,can_strengthen:false,folder_path,scope,_parent_locks})
     }
     pub(super) fn ace(&self)->&Ace{&self.ace}
     pub(super) fn adding(&self)->bool{self.operation==Operation::Add}
@@ -1072,8 +1109,34 @@ impl DenyEdit{
         !self.removing()&&self.rights().iter().any(|(b,_)|*b==bit)&&(self.can_strengthen||self.ace.mask&bit!=0)
     }
     pub(super) fn toggle(&mut self,bit:u32){if self.can_toggle(bit){self.wanted^=bit}}
+    pub(super) fn scope_label(&self)->&'static str{folder_scope_label(self.scope).unwrap_or("Unsupported scope")}
+    pub(super) fn original_scope_label(&self)->&'static str{folder_scope_label(self.ace.flags).unwrap_or("Unsupported scope")}
+    pub(super) fn selected_scope(&self)->u8{self.scope}
+    pub(super) fn can_choose_scope(&self)->bool{self.folder()&&self.can_strengthen&&!self.removing()}
+    pub(super) fn scope_available(&self,flags:u8)->bool{
+        if !self.can_choose_scope(){return false}
+        let Some(bytes)=self.expected.acl.as_ref()else{return false};
+        match self.operation{
+            Operation::Add=>added_deny_acl_scoped(bytes,&self.ace.sid,self.wanted.max(1),true,flags).is_some(),
+            Operation::Modify(i)=>changed_deny_scope(bytes,i,if self.wanted==0{self.ace.mask}else{self.wanted},true,flags).is_some(),
+            _=>false,
+        }
+    }
+    pub(super) fn choose_scope(&mut self,flags:u8){if self.scope_available(flags){self.scope=flags;}}
+    fn planned(&self,bytes:&[u8])->Option<Vec<u8>>{
+        match self.operation{
+            Operation::Add if self.can_strengthen&&self.scope==0=>added_deny_acl(bytes,&self.ace.sid,self.wanted,self.folder()),
+            Operation::Add if self.can_strengthen=>added_deny_acl_scoped(bytes,&self.ace.sid,self.wanted,self.folder(),self.scope),
+            Operation::Modify(i) if self.folder()=>changed_deny_scope(bytes,i,self.wanted,self.can_strengthen,self.scope),
+            Operation::Modify(i)=>changed_deny_acl(bytes,i,self.wanted,self.can_strengthen,false),
+            Operation::Remove(i) if self.folder()=>removed_deny_scope(bytes,i),
+            Operation::Remove(i)=>removed_deny_acl(bytes,i,false),
+            _=>None,
+        }
+    }
     pub(super) fn can_review(&self)->bool{
-        self.removing()||self.wanted!=0&&self.wanted!=self.ace.mask
+        (self.removing()||self.wanted!=0&&(self.wanted!=self.ace.mask||self.scope!=self.ace.flags))&&
+            self.expected.acl.as_ref().is_some_and(|a|self.planned(a).is_some())
     }
     pub(super) fn can_strengthen(&self)->bool{self.can_strengthen}
     pub(super) fn save(&self)->Result<(),String>{
@@ -1086,14 +1149,11 @@ impl DenyEdit{
         if !self.expected.same(&now)||!now.can_add_deny()||(!self.folder()&&!single_link(file)){
             return Err("Item or permissions changed during review. Cancel and refresh.".into())
         }
-        if self.can_strengthen&&self.wanted&!self.ace.mask!=0{can_strengthen_deny(&now,&self.ace.sid)?}
+        if !self.removing()&&self.can_strengthen&&(self.wanted&!self.ace.mask!=0||self.scope!=self.ace.flags){
+            can_strengthen_deny(&now,&self.ace.sid)?
+        }
         let original=now.acl.as_ref().ok_or("DACL unavailable.")?;
-        let changed=match self.operation{
-            Operation::Add if self.can_strengthen=>added_deny_acl(original,&self.ace.sid,self.wanted,self.folder()),
-            Operation::Modify(i)=>changed_deny_acl(original,i,self.wanted,self.can_strengthen,self.folder()),
-            Operation::Remove(i)=>removed_deny_acl(original,i,self.folder()),
-            _=>None,
-        }.ok_or("Unsupported Deny change. No permissions saved.")?;
+        let changed=self.planned(original).ok_or("Unsupported Deny change. No permissions saved.")?;
         let mut aligned=vec![0u32;changed.len().div_ceil(4)];
         let dacl=aligned.as_mut_ptr().cast::<ACL>();
         unsafe{
@@ -1168,7 +1228,7 @@ impl Edit {
         let bytes=current.acl.as_ref().ok_or("Null or absent DACL cannot be edited.")?;
         let folder=folder_path.is_some();
         let scope=added_acl(bytes,sid,1,folder).map(|_|0);
-        if scope.is_none()&&(!folder||!ALLOW_SCOPES.iter().any(|(flags,_)|added_acl_scoped(bytes,sid,1,true,*flags).is_some())){
+        if scope.is_none()&&(!folder||!FOLDER_SCOPES.iter().any(|(flags,_)|added_acl_scoped(bytes,sid,1,true,*flags).is_some())){
             return Err("Duplicate explicit Allow SID/scope, unsupported ACE ordering or ACL limit.".into())
         }
         let ace=Ace{offset:0,kind:0,flags:0,mask:0,sid:sid.to_owned()};
@@ -1178,8 +1238,8 @@ impl Edit {
     pub(super) fn adding(&self) -> bool { self.operation==Operation::Add }
     pub(super) fn removing(&self) -> bool { matches!(self.operation,Operation::Remove(_)) }
     pub(super) fn unchanged(&self) -> bool { matches!(self.operation,Operation::Modify(_))&&self.wanted==self.ace.mask&&self.scope==Some(self.ace.flags) }
-    pub(super) fn scope_label(&self)->&'static str{self.scope.and_then(allow_scope_label).unwrap_or("Choose a scope")}
-    pub(super) fn original_scope_label(&self)->&'static str{allow_scope_label(self.ace.flags).unwrap_or("Unsupported scope")}
+    pub(super) fn scope_label(&self)->&'static str{self.scope.and_then(folder_scope_label).unwrap_or("Choose a scope")}
+    pub(super) fn original_scope_label(&self)->&'static str{folder_scope_label(self.ace.flags).unwrap_or("Unsupported scope")}
     pub(super) fn selected_scope(&self)->Option<u8>{self.scope}
     pub(super) fn can_choose_scope(&self)->bool{
         self.folder()&&!self.removing()&&(self.adding()||self.ace.editable_folder_scope())
@@ -1688,7 +1748,7 @@ mod tests {
         }
         let n=bytes.len()as u16;bytes[2..4].copy_from_slice(&n.to_le_bytes());
         let sid="S-1-5-21-100-200-300-1100";
-        for (flags,_) in ALLOW_SCOPES{
+        for (flags,_) in FOLDER_SCOPES{
             let added=added_acl_scoped(&bytes,sid,128,true,flags).unwrap();
             let list=entries(&added).unwrap();
             assert_eq!(list[2].flags,flags);assert_eq!(list[2].sid,sid);
@@ -1741,6 +1801,42 @@ mod tests {
         assert!(!deny_acl_supported(&generic,true));
         let mut ineffective=bytes.clone();ineffective[49]=11;ineffective[89]=0x1b;
         assert!(!deny_acl_supported(&ineffective,true));
+    }
+
+    #[test] fn scoped_folder_deny_preserves_order_and_requires_verified_scope_change(){
+        let mut bytes=vec![2,0,0,0,4,0,0,0];
+        for (kind,flags,rid) in [(1u8,3u8,22u32),(0,3,23),(1,0x13,24),(0,0x13,25)]{
+            bytes.extend([kind,flags,20,0]);bytes.extend(3u32.to_le_bytes());
+            bytes.extend([1,1,0,0,0,0,0,5]);bytes.extend(rid.to_le_bytes());
+        }
+        let n=bytes.len()as u16;bytes[2..4].copy_from_slice(&n.to_le_bytes());
+        let sid="S-1-5-21-100-200-300-1100";
+        for (flags,_) in FOLDER_SCOPES{
+            let added=added_deny_acl_scoped(&bytes,sid,3,true,flags).unwrap();
+            let list=entries(&added).unwrap();assert_eq!(list[1].sid,sid);assert_eq!(list[1].flags,flags);
+            assert_eq!(&added[8..28],&bytes[8..28]);assert_eq!(&added[list[2].offset..],&bytes[28..]);
+            assert!(added_deny_acl_scoped(&added,sid,1,true,if flags==0{3}else{0}).is_none());
+            assert!(changed_deny_scope(&added,1,7,false,flags).is_none());
+            let reduced=changed_deny_scope(&added,1,1,false,flags).unwrap();
+            assert_eq!(entries(&reduced).unwrap()[1].mask,1);
+            let new_scope=if flags==0x09{3}else{0x09};
+            assert!(changed_deny_scope(&reduced,1,1,false,new_scope).is_none());
+            let changed=changed_deny_scope(&reduced,1,3,true,new_scope).unwrap();
+            let rules=entries(&changed).unwrap();assert_eq!(rules[1].flags,new_scope);assert_eq!(rules[1].mask,3);
+            assert_eq!(removed_deny_scope(&changed,1).unwrap(),bytes);
+            assert!(changed_deny_scope(&added,3,1,true,0).is_none());
+            assert!(removed_deny_scope(&added,3).is_none());
+        }
+        // A pre-existing scoped Deny for a non-ordinary SID can be reduced
+        // or removed, never strengthened or assigned a different scope.
+        assert!(changed_deny_scope(&bytes,0,1,false,3).is_some());
+        assert!(changed_deny_scope(&bytes,0,7,true,3).is_none());
+        assert!(changed_deny_scope(&bytes,0,1,true,0x09).is_none());
+        assert!(removed_deny_scope(&bytes,0).is_some());
+        assert!(added_deny_acl_scoped(&bytes,sid,1,false,3).is_none());
+        assert!(added_deny_acl_scoped(&bytes,sid,WRITE_DAC,true,3).is_none());
+        assert!(added_deny_acl_scoped(&bytes,"S-1-1-0",1,true,3).is_none());
+        for flags in [4,8,0x13,0x80]{assert!(added_deny_acl_scoped(&bytes,sid,1,true,flags).is_none());}
     }
 
     #[test] fn real_ntfs_folder_only_deny_edits_do_not_propagate(){
@@ -1812,6 +1908,94 @@ mod tests {
         assert_eq!(initial.owner_sid,final_state.owner_sid);assert_eq!(initial.group_sid,final_state.group_sid);
         assert_eq!(initial.control&DACL_PROTECTED,final_state.control&DACL_PROTECTED);
         assert!(before_future.same(&inspect(&future).unwrap()));assert!(before_future_sub.same(&inspect(&future_sub).unwrap()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test] fn real_ntfs_scoped_folder_deny_changes_only_target_and_future_inheritance(){
+        use windows_sys::Win32::Security::{GetSecurityDescriptorDacl,Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW};
+        let root=std::env::temp_dir().join(format!("wr-props-folder-scoped-deny-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let Ok((_,attr,locks))=super::super::versions::target(&root)else{
+            std::fs::remove_dir_all(root).unwrap();eprintln!("Scoped Deny fixture requires ordinary fixed NTFS");return
+        };
+        drop(attr);drop(locks);
+        let account=process_account().unwrap();let parent=open(&root,true).unwrap();
+        let text=winrust_common::wide(&format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)",account.sid));
+        unsafe{
+            let mut sd=std::ptr::null_mut();
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(),SDDL_REVISION_1,&mut sd,std::ptr::null_mut()),0);
+            let _sd=Local(sd.cast());let(mut present,mut defaulted)=(0,0);let mut dacl=std::ptr::null_mut();
+            assert_ne!(GetSecurityDescriptorDacl(sd,&mut present,&mut dacl,&mut defaulted),0);assert_ne!(present,0);
+            assert_eq!(SetSecurityInfo(parent.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|DACL_PROTECTION_INFO,
+                std::ptr::null_mut(),std::ptr::null_mut(),dacl,std::ptr::null_mut()),0);
+        }
+        drop(parent);
+        let folder=root.join("folder");let sibling=root.join("sibling");
+        let sub=folder.join("sub");let child=folder.join("child.txt");let nested=sub.join("nested.txt");
+        std::fs::create_dir_all(&sub).unwrap();std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(&child,b"child content").unwrap();std::fs::write(&nested,b"nested content").unwrap();
+        let unchanged_paths=[&root,&sibling,&sub,&child,&nested];
+        let unchanged:Vec<_>=unchanged_paths.iter().map(|p|inspect(p).unwrap()).collect();
+        let check_unchanged=||{
+            for (path,before) in unchanged_paths.iter().zip(&unchanged){
+                assert!(before.same(&inspect(path).unwrap()),"Unexpected descendant or parent change: {}",path.display());
+            }
+            assert_eq!(std::fs::read(&child).unwrap(),b"child content");assert_eq!(std::fs::read(&nested).unwrap(),b"nested content");
+        };
+        let initial=inspect(&folder).unwrap();assert!(initial.can_add_deny());
+        let account=Account{name:"Fixture SID".into(),kind:"User",sid:"S-1-5-21-100-200-300-1100".into()};
+        let mut cancelled=DenyEdit::begin_for_account(&folder,&initial,&account).unwrap();
+        assert_eq!(cancelled.selected_scope(),0);cancelled.choose_scope(3);cancelled.toggle(2);
+        assert!(cancelled.can_review());drop(cancelled);
+        assert!(initial.same(&inspect(&folder).unwrap()));check_unchanged();
+        let mut add=DenyEdit::begin_for_account(&folder,&initial,&account).unwrap();
+        for (flags,_) in FOLDER_SCOPES{assert!(add.scope_available(flags));}
+        add.choose_scope(3);add.toggle(2);assert!(add.can_review());
+        let busy=OpenOptions::new().access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&folder).unwrap();
+        assert!(add.save().is_err());drop(busy);
+        assert!(initial.same(&inspect(&folder).unwrap()));check_unchanged();
+        add.save().unwrap();drop(add);check_unchanged();
+        let added=inspect(&folder).unwrap();
+        let index=added.entries.iter().position(|a|a.sid==account.sid&&a.kind==1).unwrap();
+        assert_eq!(added.entries[index].flags,3);assert_eq!(added.entries[index].mask,2);
+        assert!(same_acl(&added.acl,&added_deny_acl_scoped(initial.acl.as_ref().unwrap(),&account.sid,2,true,3)));
+        assert!(DenyEdit::begin_for_account(&folder,&initial,&account).is_err());
+        let first_file=folder.join("new-before.txt");let first_sub=folder.join("new-before-sub");
+        std::fs::write(&first_file,b"before").unwrap();std::fs::create_dir(&first_sub).unwrap();
+        let first_file_acl=inspect(&first_file).unwrap();let first_sub_acl=inspect(&first_sub).unwrap();
+        assert!(first_file_acl.entries.iter().any(|a|a.sid==account.sid&&a.kind==1&&a.flags==0x10&&a.mask==2));
+        assert!(first_sub_acl.entries.iter().any(|a|a.sid==account.sid&&a.kind==1&&a.flags==0x13&&a.mask==2));
+        let mut row=DenyEdit::begin_existing(&folder,&added,index).unwrap();
+        assert!(!row.can_choose_scope());row.choose_scope(0x09);row.toggle(1);
+        assert_eq!(row.selected_scope(),3);assert_eq!(row.wanted,2);assert!(!row.can_review());drop(row);
+        let mut change=DenyEdit::begin_for_account(&folder,&added,&account).unwrap();
+        assert!(!change.adding());assert!(change.can_choose_scope());change.choose_scope(0x09);
+        assert!(change.can_review()); // scope-only change must be confirmable
+        change.save().unwrap();drop(change);check_unchanged();
+        let scoped=inspect(&folder).unwrap();assert_eq!(scoped.entries[index].flags,0x09);assert_eq!(scoped.entries[index].mask,2);
+        let mut strengthen=DenyEdit::begin_for_account(&folder,&scoped,&account).unwrap();
+        strengthen.toggle(1);strengthen.save().unwrap();drop(strengthen);
+        let stronger=inspect(&folder).unwrap();assert_eq!(stronger.entries[index].mask,3);
+        let mut reduce=DenyEdit::begin_existing(&folder,&stronger,index).unwrap();
+        reduce.toggle(1);assert_eq!(reduce.selected_scope(),0x09);reduce.save().unwrap();drop(reduce);check_unchanged();
+        let reduced=inspect(&folder).unwrap();assert_eq!(reduced.entries[index].mask,2);
+        assert!(first_file_acl.same(&inspect(&first_file).unwrap()));assert!(first_sub_acl.same(&inspect(&first_sub).unwrap()));
+        let later_file=folder.join("new-after.txt");let later_sub=folder.join("new-after-sub");
+        std::fs::write(&later_file,b"after").unwrap();std::fs::create_dir(&later_sub).unwrap();
+        let later_file_acl=inspect(&later_file).unwrap();let later_sub_acl=inspect(&later_sub).unwrap();
+        assert!(later_file_acl.entries.iter().any(|a|a.sid==account.sid&&a.kind==1&&a.flags==0x10&&a.mask==2));
+        assert!(later_sub_acl.entries.iter().any(|a|a.sid==account.sid&&a.kind==1&&a.flags==0x19&&a.mask==2));
+        let mut remove=DenyEdit::begin_existing(&folder,&reduced,index).unwrap();
+        assert!(remove.can_remove());remove.review_remove();assert!(remove.can_review());remove.save().unwrap();drop(remove);
+        let after=inspect(&folder).unwrap();assert!(same_acl(&initial.acl,&after.acl));
+        assert_eq!(initial.owner_sid,after.owner_sid);assert_eq!(initial.group_sid,after.group_sid);
+        assert_eq!(initial.control&DACL_PROTECTED,after.control&DACL_PROTECTED);check_unchanged();
+        assert!(first_file_acl.same(&inspect(&first_file).unwrap()));assert!(first_sub_acl.same(&inspect(&first_sub).unwrap()));
+        assert!(later_file_acl.same(&inspect(&later_file).unwrap()));assert!(later_sub_acl.same(&inspect(&later_sub).unwrap()));
+        let final_child=folder.join("new-final.txt");std::fs::write(&final_child,b"final").unwrap();
+        assert!(!inspect(&final_child).unwrap().entries.iter().any(|a|a.sid==account.sid));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2103,7 +2287,7 @@ mod tests {
         assert!(cancelled.needs_scope_confirm());assert!(cancelled.can_review());drop(cancelled);
         assert!(initial.same(&inspect(&folder).unwrap()));check_unchanged();
         let mut add=Edit::begin_add(&folder,&initial,sid).unwrap();
-        for (flags,_) in ALLOW_SCOPES{assert!(add.scope_available(flags));}
+        for (flags,_) in FOLDER_SCOPES{assert!(add.scope_available(flags));}
         add.choose_scope(3);add.toggle(128);
         let busy=OpenOptions::new().access_mode(FILE_LIST_DIRECTORY)
             .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)

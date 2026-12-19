@@ -216,7 +216,7 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),AllowScope(acl::Edit),AllowConfirm(acl::Edit),DenyReview(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveChoice,EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize}}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),AllowScope(acl::Edit),AllowConfirm(acl::Edit),DenyReview(acl::DenyEdit),DenyScope(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveChoice,EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize}}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 type EffectiveLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::AccessReport,String>>>>;
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
@@ -906,6 +906,24 @@ impl App for Props{
             button(c,f,ACL_CANCEL,Rect::new(w-112.0,h-46.0,96.0,30.0),"Close",Kind::Accent);
             return
         }
+        if let Some(AclState::DenyScope(edit))=&self.acl_edit{
+            c.text_fit("Choose Deny scope",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            for (i,(flags,name)) in acl::FOLDER_SCOPES.iter().enumerate(){
+                let rect=Rect::new(12.0,82.0+i as f32*32.0,w-24.0,29.0);
+                let selected=edit.selected_scope()==*flags;
+                if edit.scope_available(*flags){
+                    button(c,f,ACL_SCOPE_CHOICE+i as Id,rect,&format!("{} {name}",if selected{"●"}else{"○"}),if selected{Kind::Accent}else{Kind::Quiet});
+                }else{
+                    c.text_fit(&format!("Unavailable · {name}"),rect,look::BODY,look::T2,Align::Center);
+                }
+            }
+            c.text_fit("Deny may block access, even through a group Allow.",Rect::new(16.0,315.0,w-32.0,23.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Existing child ACLs stay; new children may inherit Deny.",Rect::new(16.0,341.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            button(c,f,ACL_SCOPE_BACK,Rect::new(w-134.0,h-46.0,118.0,30.0),"Back",Kind::Quiet);
+            return
+        }
         if let Some(AclState::DenyReview(edit))=&self.acl_edit{
             c.text_fit(if edit.can_strengthen(){"Choose the rights to deny"}else{"Reduce denied rights"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
@@ -923,8 +941,17 @@ impl App for Props{
                 else{c.text_fit(&caption,rect,look::BODY,look::T2,Align::Center);}
             }
             c.text_fit(&format!("Denied mask: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,287.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit(if edit.can_strengthen(){if edit.folder(){"Deny can block access to this folder and paths within it."}else{"Deny can override a group Allow and block file access."}}else{"To add denied rights, choose the verified user via Deny…"},Rect::new(16.0,319.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
-            c.text_fit(if edit.folder(){"Scope: this folder only. Child ACLs stay unchanged."}else{"Scope: this file only. Effective access is not calculated."},Rect::new(16.0,345.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            if edit.folder(){
+                if edit.can_choose_scope(){
+                    button(c,f,ACL_SCOPE_OPEN,Rect::new(12.0,317.0,w-24.0,28.0),&format!("Applies to: {}  ›",edit.scope_label()),Kind::Quiet);
+                }else{
+                    c.text_fit(&format!("Applies to: {}",edit.scope_label()),Rect::new(16.0,318.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+                }
+                c.text_fit(if edit.can_strengthen(){"Deny may block access to this folder and its paths."}else{"To change scope or add rights, choose verified user via Deny…"},Rect::new(16.0,346.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            }else{
+                c.text_fit(if edit.can_strengthen(){"Deny can override a group Allow and block file access."}else{"To add denied rights, choose the verified user via Deny…"},Rect::new(16.0,319.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+                c.text_fit("Scope: this file only. Effective access is not calculated.",Rect::new(16.0,345.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
             if edit.can_remove(){button(c,f,ACL_DENY_REMOVE,Rect::new(16.0,h-46.0,112.0,30.0),"Remove rule…",Kind::Quiet);}
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             if edit.can_review(){button(c,f,ACL_DENY_REVIEW,Rect::new(w-134.0,h-46.0,118.0,30.0),"Review change",Kind::Accent);}
@@ -936,17 +963,27 @@ impl App for Props{
             for (i,line) in edit.ace().sid.as_bytes().chunks(48).enumerate(){
                 c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,76.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T2,Align::Start);
             }
-            c.text_fit(&format!("Denied: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,112.0,w-32.0,25.0),look::BODY,look::T1,Align::Start);
-            let mut y=142.0;
+            let folder=edit.folder();
+            if folder{
+                c.text_fit(&format!("Previous: {}",if edit.adding(){"No rule"}else{edit.original_scope_label()}),Rect::new(16.0,109.0,w-32.0,20.0),look::BODY,look::T2,Align::Start);
+                c.text_fit(&format!("New: {}",if edit.removing(){"Remove rule"}else{edit.scope_label()}),Rect::new(16.0,130.0,w-32.0,20.0),look::BODY,look::T1,Align::Start);
+            }
+            c.text_fit(&format!("Denied: 0x{:08X} → 0x{:08X}",edit.ace().mask,edit.wanted),Rect::new(16.0,if folder{150.0}else{112.0},w-32.0,25.0),look::BODY,look::T1,Align::Start);
+            let mut y=if folder{177.0}else{142.0};
             for &(bit,label) in edit.rights(){
                 let old=edit.ace().mask&bit!=0;let new=edit.wanted&bit!=0;
                 if old!=new{
-                    c.text_fit(&format!("{}: {}",label,if new{"Deny"}else{"Remove denial"}),Rect::new(16.0,y,w-32.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
-                    y+=21.0;
+                    c.text_fit(&format!("{}: {}",label,if new{"Deny"}else{"Remove denial"}),Rect::new(16.0,y,w-32.0,if folder{17.0}else{20.0}),Font::new(12.0,400),look::T1,Align::Start);
+                    y+=if folder{17.0}else{21.0};
                 }
             }
-            c.text_fit("Adding Deny may block access; removing Deny may grant it.",Rect::new(16.0,321.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
-            c.text_fit(if edit.folder(){"Child ACLs stay intact; access via this folder may change."}else{"Only the reviewed explicit entry changes. No elevation."},Rect::new(16.0,346.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("Adding Deny may block access; removing Deny may grant it.",Rect::new(16.0,321.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+            if folder{
+                c.text_fit("Child ACLs stay; access via this folder may change.",Rect::new(16.0,342.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+                c.text_fit("New children may inherit changed Deny rules.",Rect::new(16.0,362.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+            }else{
+                c.text_fit("Only the reviewed explicit entry changes. No elevation.",Rect::new(16.0,346.0,w-32.0,23.0),Font::new(12.0,400),look::T2,Align::Start);
+            }
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_DENY_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Confirm change",Kind::Accent);
             return
@@ -1030,7 +1067,7 @@ impl App for Props{
         if let Some(AclState::AllowScope(edit))=&self.acl_edit{
             c.text_fit("Choose permission scope",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,49.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            for (i,(flags,name)) in acl::ALLOW_SCOPES.iter().enumerate(){
+            for (i,(flags,name)) in acl::FOLDER_SCOPES.iter().enumerate(){
                 let rect=Rect::new(12.0,82.0+i as f32*32.0,w-24.0,29.0);
                 let selected=edit.selected_scope()==Some(*flags);
                 if edit.scope_available(*flags){
@@ -1176,7 +1213,7 @@ impl App for Props{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
             c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2{if self.folder(){" · Folder permissions"}else{" · Permissions"}}else if self.tab==3{" · Shares"}else if self.tab==4{" · Versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){if self.can_add_deny(){"Scoped Allow · Folder-only Deny"}else if self.can_add_acl(){"Direct Allow rules · This folder only"}else if self.can_change_owner(){"Change folder owner · Access rules view only"}else{"Folder permissions · View only"}}else if self.can_add_deny(){"Manage owner and direct Allow / Deny rules"}else{"Manage owner and supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){if self.can_add_deny(){"Scoped Allow / Deny"}else if self.can_add_acl(){"Direct Allow rules · This folder only"}else if self.can_change_owner(){"Change folder owner · Access rules view only"}else{"Folder permissions · View only"}}else if self.can_add_deny(){"Manage owner and direct Allow / Deny rules"}else{"Manage owner and supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
@@ -1206,19 +1243,29 @@ impl App for Props{
                 ACL_SCOPE_OPEN=>{
                     if matches!(&self.acl_edit,Some(AclState::Review(e)) if e.can_choose_scope()){
                         if let Some(AclState::Review(edit))=self.acl_edit.take(){self.acl_edit=Some(AclState::AllowScope(edit));cx.invalidate();}
+                    }else if matches!(&self.acl_edit,Some(AclState::DenyReview(e)) if e.can_choose_scope()){
+                        if let Some(AclState::DenyReview(edit))=self.acl_edit.take(){self.acl_edit=Some(AclState::DenyScope(edit));cx.invalidate();}
                     }
                 },
                 ACL_SCOPE_BACK=>{
                     if matches!(&self.acl_edit,Some(AclState::AllowScope(_))){
                         if let Some(AclState::AllowScope(edit))=self.acl_edit.take(){self.acl_edit=Some(AclState::Review(edit));cx.invalidate();}
+                    }else if matches!(&self.acl_edit,Some(AclState::DenyScope(_))){
+                        if let Some(AclState::DenyScope(edit))=self.acl_edit.take(){self.acl_edit=Some(AclState::DenyReview(edit));cx.invalidate();}
                     }
                 },
-                i if (ACL_SCOPE_CHOICE..ACL_SCOPE_CHOICE+acl::ALLOW_SCOPES.len() as Id).contains(&i)=>{
+                i if (ACL_SCOPE_CHOICE..ACL_SCOPE_CHOICE+acl::FOLDER_SCOPES.len() as Id).contains(&i)=>{
+                    let flags=acl::FOLDER_SCOPES[(i-ACL_SCOPE_CHOICE)as usize].0;
                     if matches!(&self.acl_edit,Some(AclState::AllowScope(_))){
                         if let Some(AclState::AllowScope(mut edit))=self.acl_edit.take(){
-                            let flags=acl::ALLOW_SCOPES[(i-ACL_SCOPE_CHOICE)as usize].0;
                             if edit.scope_available(flags){edit.choose_scope(flags);self.acl_edit=Some(AclState::Review(edit));}
                             else{self.acl_edit=Some(AclState::AllowScope(edit));}
+                            cx.invalidate();
+                        }
+                    }else if matches!(&self.acl_edit,Some(AclState::DenyScope(_))){
+                        if let Some(AclState::DenyScope(mut edit))=self.acl_edit.take(){
+                            if edit.scope_available(flags){edit.choose_scope(flags);self.acl_edit=Some(AclState::DenyReview(edit));}
+                            else{self.acl_edit=Some(AclState::DenyScope(edit));}
                             cx.invalidate();
                         }
                     }
