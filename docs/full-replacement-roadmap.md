@@ -9,6 +9,18 @@ a descriptive release title is separate from the version. A draft PR may run
 Windows tests; the release job is restricted to main. Do not bump the actual
 release version or replace the signed latest release before the gates pass.
 
+## Handover checkpoint (19 Dec 2026)
+
+Start with [README — Developer handover](../README.md#developer-handover--resume-here-19-dec-2026).
+Last implementation: [64d2140](https://github.com/naufalalamsyah453/winrust-re/commit/64d2140586b27454410caeaf3085ab2940b70a47),
+verified Windows CI [50478529201](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50478529201):
+build, workspace tests, rust-search tests and restore/app-renderer tests passed;
+publish skipped. A later documentation-only commit may be the branch tip.
+Draft PR #1 is open; no release gate is signed off by this CI run alone.
+Next implementation: exact named-user Sharing selection, then guarded managed
+share Read/Change permission edits. Continue in dev-full-roadmap; preserve
+the P0 gates and safety/acceptance matrix below.
+
 ## P0 — file manager and window reliability
 - [ ] Transitions: restore/minimize from taskbar, opening, tiling, resize:
   inspect real frames on Windows with custom and native renderer, no ghost/black
@@ -633,8 +645,9 @@ release version or replace the signed latest release before the gates pass.
   with full ACE-byte snapshot comparison and verified folder/ancestor locks.
   Other/advanced ACLs are inspection-only. Descriptor tests evaluate both
   modes, no broad grant, marker mismatch, active connection refusal, empty,
-  absent and NULL DACL and multiple-entry inspection. Windows CI pending;
-  live SMB service, actual authenticated access/denial and competing-client
+  absent and NULL DACL and multiple-entry inspection. Windows CI passed
+  (50478529201), including full build and test steps; publish skipped.
+  Live SMB service, actual authenticated access/denial and competing-client
   acceptance remain required. Next: exact named-user share selection, guarded
   permission changes and client acceptance. See [SHARE_INFO_502](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/ns-lmshare-share_info_502).
   Previous Versions now queries existing
@@ -706,9 +719,11 @@ release version or replace the signed latest release before the gates pass.
   folders, other datasets and unsupported layouts are not inferred.
   Guarded File History file copy passed Windows CI (run 50434392530).
   Bounded VSS folder copy also passed Windows CI (run 50435802976); real VSS acceptance remains pending.
-  Next: Windows CI and real VSS folder acceptance, real configured File History
-  acceptance, catalog-aware File History folder recovery, and broader
-  ACL/Deny rights/account classes, validate direct/scoped folder Deny and Allow, folder-only disable/re-enable inheritance and named-user Effective Access, and expand sharing coverage; implement reviewed propagation to existing descendants; real file inheritance, folder-only and Deny acceptance.
+  Next: named-account Sharing and managed permission changes, real VSS folder
+  and configured File History acceptance, catalog-aware File History folder
+  recovery, remaining supported ACL/Deny rights/account classes and advanced
+  ACE types, real file/folder inheritance, ownership, current/named-user
+  Effective Access and bounded existing-child Allow/Deny Apply acceptance.
 - [ ] MTP/PTP browsing and transfer (requires physical phone).
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;
