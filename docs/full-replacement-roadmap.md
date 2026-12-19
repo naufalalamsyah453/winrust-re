@@ -209,8 +209,9 @@ release version or replace the signed latest release before the gates pass.
   are not evaluated. Folder owner reviews explicitly apply to the selected
   folder alone: send only OWNER_SECURITY_INFORMATION on its handle, never
   enumerate descendants or issue recursive ownership/DACL changes. File owner
-  change passed Windows CI (50438986707); new folder owner/ancestor guard CI
-  pending. Tests include a nested folder with file/subfolder descriptor and
+  change passed Windows CI (50438986707). First folder owner CI (50439906494)
+  failed during compilation (E0502); compute the folder flag before the
+  mutable account input borrow. Replacement CI pending. Tests include a nested folder with file/subfolder descriptor and
   content comparison, cancelled review, stale review, a redirected/reparse
   ancestor fixture when the runner permits links, and real owner mutation when
   the token allows a distinct eligible owner. A refused fixture reports the

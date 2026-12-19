@@ -631,8 +631,10 @@ impl App for Props{
             button(c,f,SHARE_CONFIRM,Rect::new(w-120.0,h-46.0,104.0,30.0),if create{"Create share"}else{"Remove share"},Kind::Accent);
             return
         }
+        // Read the selected item type before borrowing the account input mutably.
+        let owner_folder=self.folder();
         if let Some(AclState::Sid(sid))=&mut self.acl_edit{
-            c.text_fit(if self.acl_owner_mode{if self.folder(){"Choose a new folder owner"}else{"Choose a new file owner"}}else{"Choose who gets access"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(if self.acl_owner_mode{if owner_folder{"Choose a new folder owner"}else{"Choose a new file owner"}}else{"Choose who gets access"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
             c.text_fit(if self.acl_owner_mode{"Windows account or group"}else{"Windows account, group, or exact SID"},Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
             field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,if self.acl_owner_mode{r"PC\username or DOMAIN\group"}else{r"PC\username, DOMAIN\group, or S-1-…"});
