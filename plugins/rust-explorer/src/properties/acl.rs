@@ -1,5 +1,5 @@
 //! Bounded native discretionary ACL inspection and single-entry add/edit/remove.
-//! Never takes ownership, changes inheritance policy, or edits a directory ACL.
+//! Owner changes are explicit, nonrecursive and permission-checked. Never changes inheritance policy or edits a directory ACL.
 use super::{Rows, row, principal, wide_os};
 use std::{fs::{File, OpenOptions}, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}, path::Path};
 use windows_sys::Win32::{
@@ -14,6 +14,7 @@ use windows_sys::Win32::{
 
 const READ_CONTROL: u32 = 0x0002_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
 const INFO: u32 = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
 // Specific file rights only. Preserve standard rights, generic rights, and all other bits.
@@ -269,12 +270,14 @@ pub(super) struct Snapshot {
     identity: Identity,
     control: u16,
     sddl: String,
+    owner_sid: Option<String>,
+    group_sid: Option<String>,
     acl: Option<Vec<u8>>,
     pub(super) entries: Vec<Ace>,
 }
 impl Snapshot {
     fn same(&self, other: &Self) -> bool {
-        self.identity == other.identity && self.control == other.control && self.sddl == other.sddl && same_acl(&self.acl,&other.acl)
+        self.identity == other.identity && self.control == other.control && self.sddl == other.sddl && self.owner_sid == other.owner_sid && self.group_sid == other.group_sid && same_acl(&self.acl,&other.acl)
     }
     fn owner_group(&self) -> (String, String) {
         let owner = self.sddl.strip_prefix("O:").map(|v| v.split("G:").next().unwrap_or(v).split("D:").next().unwrap_or(v)).unwrap_or("");
@@ -290,6 +293,10 @@ impl Snapshot {
         rows.extend(self.entries.iter().map(|a| row(&a.label(), a.description(self.identity.attributes&0x10!=0))));
         rows.push(row("Advanced SDDL", self.sddl.clone()));
         rows
+    }
+    pub(super) fn can_change_owner(&self) -> bool {
+        self.identity.attributes&0x10==0 && self.acl.is_some() &&
+            self.owner_sid.as_deref().and_then(sid_bytes).is_some() && self.group_sid.is_some()
     }
     pub(super) fn can_add(&self) -> bool {
         self.identity.attributes & 0x10 == 0 && self.acl.as_ref().and_then(|a| insertion_offset(a)).is_some()
@@ -321,13 +328,23 @@ fn identity(file: &File) -> Result<Identity, String> {
         created: (u64::from(i.ftCreationTime.dwHighDateTime) << 32) | u64::from(i.ftCreationTime.dwLowDateTime),
         attributes: i.dwFileAttributes & (0x10 | 0x400) })
 }
+// Security descriptor pointers are owned by the GetSecurityInfo allocation
+// and are copied while that allocation is still live.
+fn descriptor_sid(sid:*mut std::ffi::c_void)->Option<String>{
+    use windows_sys::Win32::Security::{GetLengthSid,IsValidSid};
+    if sid.is_null()||unsafe{IsValidSid(sid)}==0{return None}
+    let n=unsafe{GetLengthSid(sid)}as usize;
+    if !(8..=68).contains(&n){return None}
+    sid_text(unsafe{std::slice::from_raw_parts(sid.cast::<u8>(),n)})
+}
 fn snapshot(file: &File) -> Result<Snapshot, String> {
     let identity = identity(file)?;
     let mut sd = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut owner=std::ptr::null_mut();let mut group=std::ptr::null_mut();
     unsafe {
         let code = GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, INFO,
-            std::ptr::null_mut(), std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd);
+            &mut owner, &mut group, &mut dacl, std::ptr::null_mut(), &mut sd);
         let _sd = Local(sd.cast());
         if code != 0 || sd.is_null() { return Err(format!("Cannot read security descriptor (Windows error {code}).")); }
         let mut control = 0u16;
@@ -346,7 +363,7 @@ fn snapshot(file: &File) -> Result<Snapshot, String> {
             Some(std::slice::from_raw_parts(dacl.cast::<u8>(), size).to_vec())
         };
         let entries = match &acl { Some(a) => entries(a).ok_or("Unsupported ACL encoding.")?, None => Vec::new() };
-        Ok(Snapshot { identity, control, sddl, acl, entries })
+        Ok(Snapshot { identity, control, sddl, owner_sid:descriptor_sid(owner), group_sid:descriptor_sid(group), acl, entries })
     }
 }
 pub(super) fn inspect(path: &Path) -> Result<Snapshot, String> { snapshot(&open(path, false)?) }
@@ -366,6 +383,54 @@ fn fixed_ntfs_file(file: &File, id: Identity) -> bool {
     let ok = unsafe { GetVolumeInformationByHandleW(file.as_raw_handle(), std::ptr::null_mut(), 0,
         std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), fs.as_mut_ptr(), fs.len() as u32) };
     ok != 0 && String::from_utf16_lossy(&fs).trim_end_matches('\0').eq_ignore_ascii_case("NTFS")
+}
+
+// Request only WRITE_OWNER, not WRITE_DAC; Windows checks the current token
+// and the requested new SID. Never enable SeTakeOwnership/SeRestorePrivilege.
+fn open_owner(path:&Path)->Result<File,String>{
+    OpenOptions::new().access_mode(READ_CONTROL|FILE_READ_ATTRIBUTES|WRITE_OWNER)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path).map_err(|e|format!("Cannot open file with change-owner permission: {e}"))
+}
+fn owner_set(file:&File,sid:&str)->Result<(),String>{
+    let bytes=sid_bytes(sid).ok_or("Unsupported owner SID.")?;
+    let mut aligned=[0u32;17];
+    unsafe{
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(),aligned.as_mut_ptr().cast::<u8>(),bytes.len());
+        let code=SetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION,
+            aligned.as_mut_ptr().cast(),std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut());
+        if code!=0{return Err(format!("Windows refused the owner change (error {code}). Required rights or eligible owner may be missing."))}
+    }
+    Ok(())
+}
+fn verified_owner_change(before:&Snapshot,after:&Snapshot,wanted:&str)->bool{
+    // The owner-defaulted bit may be normalized when an owner is explicitly
+    // assigned. Other retrieved security descriptor control bits must match.
+    before.identity==after.identity && after.owner_sid.as_deref()==Some(wanted)
+        && before.group_sid==after.group_sid && (before.control^after.control)&!0x1==0
+        && same_acl(&before.acl,&after.acl)
+}
+pub(super) struct OwnerEdit{file:File,expected:Snapshot,pub(super) account:Account}
+impl OwnerEdit{
+    pub(super) fn begin(path:&Path,expected:&Snapshot,account:Account)->Result<Self,String>{
+        if !expected.can_change_owner()||sid_bytes(&account.sid).is_none(){return Err("Owner editing is not supported for this item or identity.".into())}
+        if expected.owner_sid.as_deref()==Some(account.sid.as_str()){return Err("This account already owns the file.".into())}
+        let file=open_owner(path)?;
+        let now=snapshot(&file)?;
+        if !expected.same(&now){return Err("File identity or permissions changed. Refresh Properties.".into())}
+        if !fixed_ntfs_file(&file,now.identity){return Err("Only ordinary files on local fixed NTFS volumes support owner changes.".into())}
+        Ok(Self{file,expected:now,account})
+    }
+    pub(super) fn old_sid(&self)->&str{self.expected.owner_sid.as_deref().unwrap_or("")}
+    pub(super) fn save(&self)->Result<(),String>{
+        let now=snapshot(&self.file)?;
+        if !self.expected.same(&now){return Err("Owner or permissions changed during review. Cancel and refresh.".into())}
+        owner_set(&self.file,&self.account.sid)?;
+        let after=snapshot(&self.file).map_err(|e|format!("Windows accepted the owner change, but verification failed: {e}. Refresh and review."))?;
+        if !verified_owner_change(&now,&after,&self.account.sid){return Err("Windows accepted the owner change, but the retrieved descriptor differs from the review. Refresh; no automatic rollback.".into())}
+        Ok(())
+    }
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -431,7 +496,7 @@ impl Edit {
         let after = snapshot(&self.file).map_err(|e| format!("Write returned success, but verification failed: {e}. Refresh before any further edit."))?;
         let wanted_entries = entries(&changed).ok_or("Saved ACL verification unavailable.")?;
         if after.identity != now.identity || after.entries != wanted_entries
-            || after.owner_group() != now.owner_group() || (after.control ^ now.control) & 0x1000 != 0 {
+            || after.owner_sid != now.owner_sid || after.group_sid != now.group_sid || (after.control ^ now.control) & 0x1000 != 0 {
             return Err("Windows saved the ACL, but verification found a different result. Refresh and review; no automatic rollback.".into());
         }
         // Verify all used ACE bytes, including opaque entries and order.
@@ -553,6 +618,66 @@ mod tests {
         assert!(removed_acl(&only,0).is_none());
         let system=added_acl(&only,"S-1-5-18",1).unwrap();
         assert!(removed_acl(&system,1).is_none());
+    }
+
+    #[test] fn owner_verification_rejects_changed_group_acl_or_identity() {
+        let id=Identity{volume:1,index:2,created:3,attributes:0};
+        let before=Snapshot{identity:id,control:0x1004,sddl:String::new(),
+            owner_sid:Some("S-1-5-32-544".into()),group_sid:Some("S-1-5-32-545".into()),
+            acl:Some(acl_bytes()),entries:Vec::new()};
+        let wanted="S-1-5-21-1-2-3-4";
+        let mut after=before.clone();after.owner_sid=Some(wanted.into());
+        assert!(verified_owner_change(&before,&after,wanted));
+        after.control^=1;assert!(verified_owner_change(&before,&after,wanted));
+        after.control^=0x1000;assert!(!verified_owner_change(&before,&after,wanted));after.control^=0x1000;
+        after.group_sid=Some("S-1-5-18".into());assert!(!verified_owner_change(&before,&after,wanted));after.group_sid=before.group_sid.clone();
+        after.identity.index+=1;assert!(!verified_owner_change(&before,&after,wanted));after.identity=before.identity;
+        after.acl.as_mut().unwrap()[12]^=2;assert!(!verified_owner_change(&before,&after,wanted));
+    }
+
+    #[test] fn disposable_ntfs_owner_review_and_change_when_token_allows() {
+        let root=std::env::temp_dir().join(format!("wr-props-owner-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path=root.join("owner.txt");
+        std::fs::write(&path,b"owner fixture").unwrap();
+        let current=process_account().unwrap();
+        let initial=inspect(&path).unwrap();
+        let attr=open(&path,false).unwrap();
+        if !fixed_ntfs_file(&attr,initial.identity){
+            drop(attr);std::fs::remove_dir_all(root).unwrap();
+            eprintln!("Owner integration fixture requires fixed local NTFS");return
+        }
+        drop(attr);
+        let old=initial.owner_sid.clone().unwrap();
+        let same=Account{name:"Existing owner".into(),kind:"Test",sid:old.clone()};
+        assert!(OwnerEdit::begin(&path,&initial,same).is_err());
+        // Some runners create files owned by Administrators; others already
+        // own them as the current token user. For the latter, try a different
+        // eligible owner only on our scratch file, without enabling privileges.
+        let mut before=initial.clone();
+        if old==current.sid{
+            let Ok(handle)=open_owner(&path)else{
+                std::fs::remove_dir_all(root).unwrap();
+                eprintln!("Runner does not grant WRITE_OWNER; mutation not exercised");return
+            };
+            let result=owner_set(&handle,"S-1-5-32-544");
+            drop(handle);
+            if result.is_err(){
+                assert!(initial.same(&inspect(&path).unwrap()));
+                std::fs::remove_dir_all(root).unwrap();
+                eprintln!("Runner cannot assign Administrators as owner; mutation not exercised");return
+            }
+            before=inspect(&path).unwrap();
+            assert!(verified_owner_change(&initial,&before,"S-1-5-32-544"));
+        }
+        assert_ne!(before.owner_sid.as_deref(),Some(current.sid.as_str()));
+        let edit=OwnerEdit::begin(&path,&before,current.clone()).unwrap();
+        edit.save().unwrap();drop(edit);
+        let after=inspect(&path).unwrap();
+        assert!(verified_owner_change(&before,&after,&current.sid));
+        assert!(OwnerEdit::begin(&path,&before,current.clone()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"owner fixture");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test] fn real_ntfs_edit_verifies_one_mask_and_refuses_stale_review() {

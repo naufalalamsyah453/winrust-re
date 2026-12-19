@@ -42,6 +42,8 @@ const ACL_REVIEW_ADD:Id=134;
 const ACL_REVIEW_REMOVE:Id=135;
 const ACL_CURRENT:Id=136;
 const ACL_USE_ACCOUNT:Id=137;
+const ACL_OWNER:Id=138;
+const ACL_OWNER_CONFIRM:Id=139;
 const ACL_LOOKUP_MESSAGE:u32=0x8000+57;
 const SHARE_CREATE:Id=140;
 const SHARE_REMOVE:Id=150;
@@ -193,7 +195,7 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit)}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),Owner(acl::OwnerEdit)}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 enum ShareMessage{Inspected(Result<shares::Inspection,String>),Done(Result<String,String>,Result<shares::Inspection,String>)}
 enum VersionState{Idle,Loading,Ready(versions::Inspection),Error(String)}
@@ -211,18 +213,18 @@ impl VersionChoice{
 struct VersionEdit{choice:VersionChoice,name:TextField}
 enum VersionMessage{Inspected(Result<versions::Inspection,String>),Done(Result<String,String>,Result<versions::Inspection,String>),HistoryDone(Result<String,String>,file_history::View)}
 struct Props{path:PathBuf,meta:Option<std::fs::Metadata>,tab:usize,page:usize,scan:Option<size_scan::View>,scan_worker:Option<std::sync::Arc<size_scan::Worker>>,details:Rows,security:Result<acl::Snapshot,String>,sharing:ShareState,
-    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_lookup:Option<AccountLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
+    name:TextField,flags:u32,original_flags:u32,extension_confirm:Option<String>,hwnd:isize,file_type:String,opens_with:String,time_edit:Option<TimeEdit>,acl_edit:Option<AclState>,acl_owner_mode:bool,acl_lookup:Option<AccountLookup>,share_edit:Option<ShareEdit>,share_generation:u64,share_working:bool,versions:VersionState,version_edit:Option<VersionEdit>,version_generation:u64,version_working:bool,history_generation:u64,history:file_history::View}
 
 impl Props{
     fn new(path:PathBuf)->Self{
         let mut p=Self{path,meta:None,tab:0,page:0,scan:None,scan_worker:None,details:Vec::new(),security:Err("Permissions not read".into()),sharing:ShareState::Idle,
-            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
+            name:TextField::new(),flags:0,original_flags:0,extension_confirm:None,hwnd:0,file_type:String::new(),opens_with:String::new(),time_edit:None,acl_edit:None,acl_owner_mode:false,acl_lookup:None,share_edit:None,share_generation:0,share_working:false,versions:VersionState::Idle,version_edit:None,version_generation:0,version_working:false,history_generation:0,history:file_history::View::Idle};
         p.refresh();p
     }
     fn refresh(&mut self){
         self.stop_scan();self.scan=None;
         self.meta=std::fs::symlink_metadata(&self.path).ok();
-        self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;self.acl_edit=None;
+        self.name.set_text(&label(&self.path));self.extension_confirm=None;self.time_edit=None;self.acl_edit=None;self.acl_owner_mode=false;
         self.original_flags=self.meta.as_ref().map_or(0,|m|m.file_attributes()&EDITABLE_FLAGS);self.flags=self.original_flags;
         (self.file_type,self.opens_with)=if self.meta.as_ref().is_some_and(|m|m.is_dir()){("File folder".into(),String::new())}else{association(&self.path)};
         self.details=if self.meta.as_ref().is_some_and(|m|m.is_file()&&m.file_attributes()&0x400==0){version(&self.path)}else{Vec::new()};self.security=acl::inspect(&self.path);self.share_generation=self.share_generation.wrapping_add(1);self.sharing=ShareState::Idle;self.share_edit=None;
@@ -421,6 +423,7 @@ impl Props{
         if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
         let Some(index)=self.acl_row(row)else{return};
         let Ok(snapshot)=&self.security else{return};
+        self.acl_owner_mode=false;
         match acl::Edit::begin(&self.path,snapshot,index){
             Ok(edit)=>{self.acl_edit=Some(AclState::Review(edit));cx.invalidate();}
             Err(err)=>cx.toast(err,None),
@@ -432,7 +435,15 @@ impl Props{
     fn add_acl(&mut self,cx:&mut Cx){
         if !self.can_add_acl(){return}
         if self.dirty(){cx.toast("Apply or refresh pending properties before editing permissions.",None);return}
-        self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+        self.acl_owner_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
+    }
+    fn can_change_owner(&self)->bool{
+        self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_change_owner())
+    }
+    fn choose_owner(&mut self,cx:&mut Cx){
+        if !self.can_change_owner(){return}
+        if self.dirty(){cx.toast("Apply or refresh pending properties before changing the owner.",None);return}
+        self.acl_owner_mode=true;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
     }
     fn begin_add_sid(&mut self,sid:&str,cx:&mut Cx){
         let Ok(snapshot)=&self.security else{return};
@@ -444,7 +455,10 @@ impl Props{
     fn review_add_acl(&mut self,cx:&mut Cx){
         let Some(AclState::Sid(field))=&self.acl_edit else{return};
         let query=field.text.trim().to_owned();
-        if query.starts_with("S-") {self.begin_add_sid(&query,cx);return}
+        if query.starts_with("S-") {
+            if self.acl_owner_mode{cx.toast("Choose a resolvable account name or the current WinRust account for ownership.",None);return}
+            self.begin_add_sid(&query,cx);return
+        }
         if !acl::valid_account_query(&query){cx.toast("Enter an exact Windows account or group name.",None);return}
         if self.acl_lookup.is_some(){cx.toast("A previous account lookup is still running. Try again when it finishes.",None);return}
         let slot:AccountLookup=std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -470,8 +484,17 @@ impl Props{
     }
     fn use_acl_account(&mut self,cx:&mut Cx){
         let Some(AclState::Account(account))=&self.acl_edit else{return};
-        let sid=account.sid.clone();
-        self.begin_add_sid(&sid,cx);
+        if self.acl_owner_mode{
+            let account=account.clone();
+            let Ok(snapshot)=&self.security else{return};
+            match acl::OwnerEdit::begin(&self.path,snapshot,account){
+                Ok(edit)=>{self.acl_edit=Some(AclState::Owner(edit));cx.invalidate();}
+                Err(e)=>cx.toast(e,None),
+            }
+        }else{
+            let sid=account.sid.clone();
+            self.begin_add_sid(&sid,cx);
+        }
     }
     fn finish_acl_lookup(&mut self,cx:&mut Cx){
         let result=self.acl_lookup.as_ref().and_then(|slot|slot.lock().ok()?.take());
@@ -485,6 +508,15 @@ impl Props{
             Ok(account)=>self.acl_edit=Some(AclState::Account(account)),
             Err(e)=>{let mut field=TextField::new();field.set_text(&query);self.acl_edit=Some(AclState::Sid(field));cx.toast(e,None);}
         }
+        cx.invalidate();
+    }
+    fn save_owner(&mut self,cx:&mut Cx){
+        if !matches!(&self.acl_edit,Some(AclState::Owner(_))){return}
+        let Some(AclState::Owner(edit))=self.acl_edit.take()else{return};
+        let result=edit.save();
+        drop(edit);
+        self.refresh();self.start_scan();
+        match result{Ok(())=>cx.toast("File owner changed and verified.",None),Err(e)=>cx.toast(e,None)}
         cx.invalidate();
     }
     fn save_acl(&mut self,cx:&mut Cx){
@@ -600,16 +632,16 @@ impl App for Props{
             return
         }
         if let Some(AclState::Sid(sid))=&mut self.acl_edit{
-            c.text_fit("Choose who gets access",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(if self.acl_owner_mode{"Choose a new file owner"}else{"Choose who gets access"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("Windows account, group, or exact SID",Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
-            field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,r"PC\username, DOMAIN\group, or S-1-…");
+            c.text_fit(if self.acl_owner_mode{"Windows account or group"}else{"Windows account, group, or exact SID"},Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            field::field(c,f,ACL_SID,Rect::new(16.0,133.0,w-32.0,34.0),sid,if self.acl_owner_mode{r"PC\username or DOMAIN\group"}else{r"PC\username, DOMAIN\group, or S-1-…"});
             c.text_fit("A qualified name avoids choosing the wrong account.",Rect::new(16.0,181.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             c.text_fit("Windows may look up names in connected domains.",Rect::new(16.0,207.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CURRENT,Rect::new(16.0,249.0,192.0,32.0),"Current WinRust account",Kind::Quiet);
-            c.text_fit("Manual SID entry does not verify an account name.",Rect::new(16.0,293.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit(if self.acl_owner_mode{"Windows decides whether you may assign this owner."}else{"Manual SID entry does not verify an account name."},Rect::new(16.0,293.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-224.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
-            let search=if sid.text.trim().starts_with("S-"){"Review SID"}else{"Find account"};
+            let search=if !self.acl_owner_mode&&sid.text.trim().starts_with("S-"){"Review SID"}else{"Find account"};
             button(c,f,ACL_REVIEW_ADD,Rect::new(w-120.0,h-46.0,104.0,30.0),search,Kind::Accent);
             return
         }
@@ -636,9 +668,28 @@ impl App for Props{
             for (i,line) in account.sid.as_bytes().chunks(48).enumerate(){
                 c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,226.0+i as f32*20.0,w-32.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
             }
-            c.text_fit(if account.kind=="Process token user"{"This may differ from your signed-in account after elevation."}else{"Verify this identity before choosing its allowed rights."},Rect::new(16.0,281.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit(if account.kind=="Process token user"{"This may differ from your signed-in account after elevation."}else if self.acl_owner_mode{"Verify this identity before reviewing the owner change."}else{"Verify this identity before choosing its allowed rights."},Rect::new(16.0,281.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
-            button(c,f,ACL_USE_ACCOUNT,Rect::new(w-134.0,h-46.0,118.0,30.0),"Choose rights",Kind::Accent);
+            button(c,f,ACL_USE_ACCOUNT,Rect::new(w-134.0,h-46.0,118.0,30.0),if self.acl_owner_mode{"Review change"}else{"Choose rights"},Kind::Accent);
+            return
+        }
+        if let Some(AclState::Owner(edit))=&self.acl_edit{
+            c.text_fit("Review file owner change",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,54.0,w-32.0,26.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Current owner SID",Rect::new(16.0,87.0,w-32.0,22.0),look::BODY,look::T2,Align::Start);
+            for (i,line) in edit.old_sid().as_bytes().chunks(48).enumerate(){
+                c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,111.0+i as f32*20.0,w-32.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
+            }
+            c.text_fit("New owner SID (confirmed account)",Rect::new(16.0,162.0,w-32.0,22.0),look::BODY,look::T2,Align::Start);
+            for (i,line) in edit.account.sid.as_bytes().chunks(48).enumerate(){
+                c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,186.0+i as f32*20.0,w-32.0,20.0),Font::new(12.0,400),look::T1,Align::Start);
+            }
+            c.text_fit("Only the owner of this file is requested to change.",Rect::new(16.0,245.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            c.text_fit("Existing access rules and primary group are verified.",Rect::new(16.0,272.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("The new owner may be able to manage file permissions.",Rect::new(16.0,299.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit("Windows may refuse the change. No automatic elevation.",Rect::new(16.0,326.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            button(c,f,ACL_CANCEL,Rect::new(w-238.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
+            button(c,f,ACL_OWNER_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Change owner",Kind::Accent);
             return
         }
         if let Some(AclState::Review(edit))=&self.acl_edit{
@@ -708,13 +759,15 @@ impl App for Props{
             let change_app=self.tab==0&&!self.folder()&&k=="Opens with";
             let edit_time=if self.tab==0&&self.editable(){TimeField::from_label(k)}else{None};
             let edit_acl=self.acl_row(self.page*PAGE+i).is_some();
+            let change_owner=row_index==0&&self.can_change_owner();
             let remove_share=self.share_row(self.page*PAGE+i).is_some();
             let copy_version=self.version_row(row_index).is_some();
-            let reserve=if change_app||edit_time.is_some()||edit_acl||remove_share||copy_version{70.0}else{0.0};
+            let reserve=if change_app||edit_time.is_some()||edit_acl||change_owner||remove_share||copy_version{70.0}else{0.0};
             c.text_fit(v,Rect::new(20.0+kw,y,w-40.0-kw-reserve,24.0),look::BODY,look::T1,Align::Start);
             if change_app{button(c,f,DEFAULT_APPS,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if let Some(kind)=edit_time{button(c,f,kind.id(),Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
             if edit_acl{button(c,f,ACL_EDIT+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Edit…",Kind::Quiet);}
+            if change_owner{button(c,f,ACL_OWNER,Rect::new(w-85.0,y+1.0,64.0,22.0),"Change…",Kind::Quiet);}
             if remove_share{button(c,f,SHARE_REMOVE+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Remove…",Kind::Quiet);}
             if copy_version{button(c,f,VERSION_COPY+i as Id,Rect::new(w-85.0,y+1.0,64.0,22.0),"Copy…",Kind::Quiet);}
         }
@@ -731,7 +784,7 @@ impl App for Props{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
             c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · Versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · View only"}else{"View access rules; edit supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · View only"}else{"Manage owner and supported direct Allow rules"},3=>"Exact local folder shares · not parent shares",4=>"Save copy only · File History catalog unverified",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);
@@ -759,6 +812,7 @@ impl App for Props{
                 ACL_REVIEW_ADD=>self.review_add_acl(cx),
                 ACL_CURRENT=>self.current_acl_account(cx),
                 ACL_USE_ACCOUNT=>self.use_acl_account(cx),
+                ACL_OWNER_CONFIRM=>self.save_owner(cx),
                 ACL_REVIEW_REMOVE=>{if let Some(AclState::Review(edit))=&mut self.acl_edit{edit.review_remove();cx.invalidate();}},
                 ACL_CANCEL=>{self.acl_edit=None;cx.invalidate();},
                 i if (ACL_RIGHT..ACL_RIGHT+acl::RIGHTS.len() as Id).contains(&i)=>{
@@ -773,6 +827,7 @@ impl App for Props{
             i if b==Button::Left&&(VERSION_COPY..VERSION_COPY+PAGE as Id).contains(&i)=>self.open_version(self.page*PAGE+(i-VERSION_COPY)as usize,cx),
             SHARE_CREATE if b==Button::Left=>self.new_share(cx),
             ACL_ADD if b==Button::Left=>self.add_acl(cx),
+            ACL_OWNER if b==Button::Left=>self.choose_owner(cx),
             i if b==Button::Left&&(SHARE_REMOVE..SHARE_REMOVE+PAGE as Id).contains(&i)=>self.remove_share(self.page*PAGE+(i-SHARE_REMOVE)as usize,cx),
             i if b==Button::Left&&(ACL_EDIT..ACL_EDIT+PAGE as Id).contains(&i)=>self.open_acl(self.page*PAGE+(i-ACL_EDIT)as usize,cx),
             EDIT_MODIFIED=>self.edit_timestamp(TimeField::Modified,cx),
