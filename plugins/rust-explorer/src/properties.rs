@@ -539,7 +539,7 @@ impl Props{
         self.acl_owner_mode=true;self.acl_deny_mode=false;self.acl_effective_mode=false;self.acl_edit=Some(AclState::Sid(TextField::new()));cx.invalidate();
     }
     fn can_disable_inheritance(&self)->bool{
-        self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_disable_inheritance())
+        self.tab==2&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_disable_inheritance())
     }
     fn can_enable_inheritance(&self)->bool{
         self.tab==2&&!self.folder()&&self.editable()&&self.security.as_ref().is_ok_and(|s|s.can_enable_inheritance())
@@ -574,6 +574,7 @@ impl Props{
     fn save_inheritance(&mut self,cx:&mut Cx){
         if !matches!(&self.acl_edit,Some(AclState::Inheritance(_))){return}
         let Some(AclState::Inheritance(edit))=self.acl_edit.take()else{return};
+        if edit.folder(){self.stop_scan();}
         let result=edit.save();drop(edit);
         self.refresh();self.start_scan();
         match result{Ok(())=>cx.toast("Inheritance disabled; existing access rules retained and verified.",None),Err(e)=>cx.toast(e,None)}
@@ -971,9 +972,10 @@ impl App for Props{
             c.text_fit(&format!("{inherited} inherited rules become direct rules"),Rect::new(20.0,136.0,w-40.0,26.0),look::BODY,look::T1,Align::Start);
             c.text_fit("No rules or rights are removed.",Rect::new(20.0,168.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
             c.text_fit("Future permission changes in the parent will not flow",Rect::new(16.0,221.0,w-32.0,22.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("to this file automatically.",Rect::new(16.0,244.0,w-32.0,22.0),look::BODY,look::T1,Align::Start);
-            c.text_fit("This affects one file only.",Rect::new(16.0,279.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
-            c.text_fit("Re-enable later to review and add eligible parent rules.",Rect::new(16.0,307.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            c.text_fit(if edit.folder(){"to this folder automatically."}else{"to this file automatically."},Rect::new(16.0,244.0,w-32.0,22.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(if edit.folder(){"Existing child permissions are not rewritten."}else{"This affects one file only."},Rect::new(16.0,279.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(if edit.folder(){"New children may still inherit these retained rules."}else{"Re-enable later to review and add eligible parent rules."},Rect::new(16.0,307.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
+            if edit.folder(){c.text_fit("Re-enable for folders is not yet supported in WinRust.",Rect::new(16.0,333.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);}
             button(c,f,ACL_CANCEL,Rect::new(w-252.0,h-46.0,96.0,30.0),"Cancel",Kind::Quiet);
             button(c,f,ACL_INHERIT_CONFIRM,Rect::new(w-148.0,h-46.0,132.0,30.0),"Keep & disable",Kind::Accent);
             return
