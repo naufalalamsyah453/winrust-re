@@ -237,6 +237,7 @@ impl Props{
                     VersionState::Ready(info)=>info.rows(),
                     VersionState::Error(err)=>vec![row("VSS versions","Information unavailable."),row("Reason",err.clone()),row("Note","This does not mean there are no backups.")],
                 });
+                rows.extend(self.history.candidate_rows());
                 rows
             },
         }
@@ -298,8 +299,11 @@ impl Props{
     fn start_versions(&mut self){
         if self.hwnd==0||self.tab!=4||self.meta.is_none()||self.version_working{return}
         self.history_generation=self.history_generation.wrapping_add(1);self.history=file_history::View::Loading;
-        let hg=self.history_generation;let hwnd=self.hwnd;
-        std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,HISTORY_MESSAGE,(hg,file_history::inspect())));
+        let hg=self.history_generation;let hwnd=self.hwnd;let history_path=self.path.clone();
+        std::thread::spawn(move||{
+            let view=file_history::inspect(&history_path,|view|{crate::fm::live::post_boxed(hwnd,HISTORY_MESSAGE,(hg,view));});
+            crate::fm::live::post_boxed(hwnd,HISTORY_MESSAGE,(hg,view));
+        });
         self.version_generation=self.version_generation.wrapping_add(1);self.versions=VersionState::Loading;
         let generation=self.version_generation;let hwnd=self.hwnd;let path=self.path.clone();
         std::thread::spawn(move||crate::fm::live::post_boxed(hwnd,VERSION_MESSAGE,(generation,VersionMessage::Inspected(versions::inspect(&path)))));
@@ -526,7 +530,7 @@ impl App for Props{
         let card=Rect::new(12.0,108.0,w-24.0,232.0);c.fill(card,8.0,look::CARD);
         for(i,(k,v))in rows.iter().skip(self.page*PAGE).take(PAGE).enumerate(){
             let y=111.0+i as f32*25.0;let row_index=self.page*PAGE+i;
-            let kw=if self.tab==4&&row_index>=file_history::ROW_COUNT+4{(w*0.46).clamp(178.0,210.0)}else{(w*0.29).clamp(96.0,134.0)};
+            let kw=if self.tab==4&&(row_index>=file_history::ROW_COUNT+4||k.starts_with("FH ")){(w*0.46).clamp(178.0,210.0)}else{(w*0.29).clamp(96.0,134.0)};
             c.text_fit(k,Rect::new(20.0,y,kw-7.0,24.0),look::BODY,look::T2,Align::Start);
             let change_app=self.tab==0&&!self.folder()&&k=="Opens with";
             let edit_time=if self.tab==0&&self.editable(){TimeField::from_label(k)}else{None};
@@ -554,7 +558,7 @@ impl App for Props{
             button(c,f,PREV,Rect::new(12.0,346.0,78.0,28.0),"Previous",Kind::Quiet);button(c,f,NEXT,Rect::new(w-90.0,346.0,78.0,28.0),"Next",Kind::Quiet);
             c.text_fit(&format!("{} / {}{}",self.page+1,pages,if self.tab==2&&!self.folder(){" · Permissions"}else if self.tab==3{" · Shares"}else if self.tab==4{" · VSS versions"}else{" · Read-only"}),Rect::new(96.0,346.0,w-192.0,28.0),look::BODY,look::T2,Align::Center);
         }else if self.tab!=0{
-            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Exact local folder shares · not parent shares",4=>"VSS copies · File History configuration only",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(match self.tab{2=>if self.folder(){"Folder permissions · Read-only"}else{"Explicit standard Allow entries can be edited"},3=>"Exact local folder shares · not parent shares",4=>"VSS copies · File History list only (catalog unverified)",_=>"File metadata · Read-only"},Rect::new(16.0,346.0,w-32.0,28.0),look::BODY,look::T2,Align::Start);
         }
         let y=h-42.0;
         button(c,f,COPY,Rect::new(12.0,y,68.0,30.0),"Copy",Kind::Quiet);

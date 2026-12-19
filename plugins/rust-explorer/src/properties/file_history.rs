@@ -1,6 +1,8 @@
 //! File History configuration read-only adapter. A configured backup target is
 //! not proof that a backup exists, is connected, or contains the current item.
 use super::{Rows,row};
+use std::path::Path;
+mod store;
 use windows::Win32::{
     Storage::FileHistory::{FhConfigMgr,IFhConfigMgr,FHCFG_E_CONFIG_FILE_NOT_FOUND,
         FHCFG_E_TARGET_NOT_CONFIGURED,FHCFG_E_TARGET_NOT_CONNECTED,FH_STATUS_DISABLED,
@@ -16,7 +18,7 @@ pub(super) enum View{
     Loading,
     MissingConfig,
     Unavailable(String),
-    Configured{status:String,target:String},
+    Configured{status:String,target:String,listing:Option<Result<store::Listing,String>>},
 }
 impl View{
     pub(super) fn rows(&self)->Rows{
@@ -25,10 +27,20 @@ impl View{
             Self::Loading=>("Checking configuration…".into(),"Checking target…".into()),
             Self::MissingConfig=>("No current user configuration".into(),"Not established".into()),
             Self::Unavailable(e)=>(format!("Unavailable: {e}"),"Not established".into()),
-            Self::Configured{status,target}=>(status.clone(),target.clone()),
+            Self::Configured{status,target,..}=>(status.clone(),target.clone()),
         };
-        vec![row("File History",status),row("Backup target",target),
-            row("History versions","Not enumerated")]
+        let summary=match self{
+            Self::Configured{listing:Some(Ok(list)),..}=>list.summary(),
+            Self::Configured{listing:Some(Err(e)),..}=>format!("Unavailable: {e}"),
+            Self::Configured{listing:None,..}=>"Checking direct copies…".into(),
+            _=>"Not enumerated".into(),
+        };
+        vec![row("File History",status),row("Backup target",target),row("History versions",summary)]
+    }
+    pub(super) fn candidate_rows(&self)->Rows{
+        let Self::Configured{listing:Some(Ok(list)),..}=self else{return Vec::new()};
+        list.candidates.iter().map(|candidate|row(&format!("FH {}",candidate.date),
+            format!("{} · list only · {}",crate::size_text(candidate.bytes),candidate.path.display()))).collect()
     }
 }
 struct Com;
@@ -54,7 +66,7 @@ fn safe_display(s:String)->String{
     // Replace control characters to preserve the row/clipboard structure.
     s.chars().map(|c|if c.is_control(){'�'}else{c}).collect()
 }
-pub(super) fn inspect()->View{
+pub(super) fn inspect(path:&Path,emit:impl FnOnce(View))->View{
     let _com=match Com::init(){Ok(c)=>c,Err(e)=>return View::Unavailable(format!("COM {}",e.code()))};
     // Only inspect existing configuration for the current Windows caller.
     // In particular: never CreateDefaultConfiguration or SaveConfiguration,
@@ -70,16 +82,20 @@ pub(super) fn inspect()->View{
         Ok(value)=>status_text(value.0),
         Err(e)=>format!("Status unavailable ({})",e.code()),
     };
-    let target=match unsafe{mgr.GetDefaultTarget()}{
+    let(target,url)=match unsafe{mgr.GetDefaultTarget()}{
         Ok(t)=>match unsafe{t.GetStringProperty(FH_TARGET_URL)}{
-            Ok(value)=>safe_display(value.to_string()),
-            Err(e)=>format!("Path unavailable ({})",e.code()),
+            Ok(value)=>{let s=value.to_string();(safe_display(s.clone()),Some(s))},
+            Err(e)=>(format!("Path unavailable ({})",e.code()),None),
         },
-        Err(e)if e.code()==FHCFG_E_TARGET_NOT_CONFIGURED=>"No target configured".into(),
-        Err(e)if e.code()==FHCFG_E_TARGET_NOT_CONNECTED=>"Target not connected".into(),
-        Err(e)=>format!("Target unavailable ({})",e.code()),
+        Err(e)if e.code()==FHCFG_E_TARGET_NOT_CONFIGURED=>("No target configured".into(),None),
+        Err(e)if e.code()==FHCFG_E_TARGET_NOT_CONNECTED=>("Target not connected".into(),None),
+        Err(e)=>(format!("Target unavailable ({})",e.code()),None),
     };
-    View::Configured{status,target}
+    let listing=if let Some(url)=url{
+        emit(View::Configured{status:status.clone(),target:target.clone(),listing:None});
+        Some(store::inspect(path,&url))
+    }else{Some(Err("No accessible configured backup target.".into()))};
+    View::Configured{status,target,listing}
 }
 #[cfg(test)]
 mod tests{
@@ -91,13 +107,13 @@ mod tests{
         assert_eq!(status_text(FH_STATUS_ENABLED.0),"Enabled");
         assert_eq!(status_text(FH_STATUS_REHYDRATING.0),"Reassociating configuration");
         assert_eq!(status_text(900),"Unknown configuration status");
-        let rows=View::Configured{status:status_text(FH_STATUS_DISABLED.0),target:"E:\\".into()}.rows();
-        assert_eq!(rows[2].1,"Not enumerated");
+        let rows=View::Configured{status:status_text(FH_STATUS_DISABLED.0),target:"E:\\".into(),listing:Some(Err("test".into()))}.rows();
+        assert_eq!(rows[2].1,"Unavailable: test");
     }
     #[test]
     fn all_states_preserve_vss_row_mapping(){
         for v in [View::Idle,View::Loading,View::MissingConfig,View::Unavailable("test".into()),
-            View::Configured{status:"Enabled".into(),target:"E:\\".into()}]{
+            View::Configured{status:"Enabled".into(),target:"E:\\".into(),listing:None}]{
             assert_eq!(v.rows().len(),ROW_COUNT);
         }
         assert_eq!(vss_row(2),None);

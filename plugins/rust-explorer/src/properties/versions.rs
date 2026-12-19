@@ -1,7 +1,7 @@
 //! Previous Versions from existing local client-accessible VSS snapshots.
 //! Queries only; never creates, deletes, mounts, or restores a shadow volume.
 //! An explicitly selected ordinary saved file can be exported as a NEW sibling.
-use super::{Rows, row, wide_os};
+use super::{Rows, row};
 use std::{fs::{File, OpenOptions}, io::{self, Read, Seek, SeekFrom}, os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Component, Path, PathBuf, Prefix}, time::{Duration, Instant}};
 use windows::{
@@ -28,12 +28,12 @@ const REPARSE:u32=0x400;
 const UNSUPPORTED_FILE:u32=0x4000|0x1000|0x0040_0000; // encrypted, offline or recall-on-data-access
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct Stamp { volume:u32,index:u64,created:u64,modified:u64,bytes:u64,attrs:u32 }
+pub(super) struct Stamp { volume:u32,index:u64,created:u64,modified:u64,pub(super) bytes:u64,pub(super) attrs:u32 }
 impl Stamp {
-    fn dir(&self)->bool{self.attrs&DIR!=0}
+    pub(super) fn dir(&self)->bool{self.attrs&DIR!=0}
     fn same_object(&self,b:&Self)->bool{self.volume==b.volume&&self.index==b.index&&self.created==b.created&&self.dir()==b.dir()}
 }
-fn stamp(file:&File)->Result<Stamp,String>{
+pub(super) fn stamp(file:&File)->Result<Stamp,String>{
     let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
     if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut i)}==0{return Err(format!("Cannot verify file identity: {}",io::Error::last_os_error()))}
     let index=(u64::from(i.nFileIndexHigh)<<32)|u64::from(i.nFileIndexLow);
@@ -46,7 +46,7 @@ fn open_attr(path:&Path)->io::Result<File>{
     OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)
 }
-fn final_path(file:&File,flags:u32)->Result<String,String>{
+pub(super) fn final_path(file:&File,flags:u32)->Result<String,String>{
     let mut w=vec![0u16;32768];
     let n=unsafe{GetFinalPathNameByHandleW(file.as_raw_handle(),w.as_mut_ptr(),w.len()as u32,flags)}as usize;
     if n==0||n>=w.len(){return Err("Cannot resolve the handle's volume path.".into())}
@@ -69,7 +69,7 @@ fn device(s:&str)->bool{
     let Some(n)=s.strip_prefix(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy")else{return false};
     !n.is_empty()&&n.len()<=10&&n.bytes().all(|x|x.is_ascii_digit())
 }
-fn valid_component(s:&str)->bool{
+pub(super) fn valid_component(s:&str)->bool{
     if s.is_empty()||s=="."||s==".."||s.ends_with(['.',' '])||s.encode_utf16().count()>255||s.chars().any(|c|c.is_control()||matches!(c,'\\'|'/'|':'|'*'|'?'|'"'|'<'|'>'|'|')){return false}
     let stem=s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     !matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$")
@@ -99,8 +99,8 @@ fn lock_parents(path:&Path)->Result<Vec<File>,String>{
     Ok(locks)
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(super) struct Target{pub(super) path:PathBuf,volume:String,parts:Vec<String>,stamp:Stamp}
-fn target(path:&Path)->Result<(Target,File,Vec<File>),String>{
+pub(super) struct Target{pub(super) path:PathBuf,volume:String,pub(super) parts:Vec<String>,pub(super) stamp:Stamp}
+pub(super) fn target(path:&Path)->Result<(Target,File,Vec<File>),String>{
     let locks=lock_parents(path)?;
     let f=open_attr(path).map_err(|e|format!("Cannot open selected item: {e}"))?;
     let stamp=stamp(&f)?;
@@ -147,7 +147,7 @@ fn wmi_bool(o:&IWbemClassObject,name:&str)->Result<bool,String>{
 }
 /// DMTF datetime includes a signed minute offset. Convert to UTC for display
 /// and chronological sorting; invalid/unspecified times stay unknown.
-fn dmtf(s:&str)->Option<(u64,String)>{
+pub(super) fn dmtf(s:&str)->Option<(u64,String)>{
     use windows_sys::Win32::System::Time::FileTimeToSystemTime;
     let b=s.as_bytes();
     if b.len()!=25||b[14]!=b'.'||!matches!(b[21],b'+'|b'-')||!b[..14].iter().chain(&b[15..21]).chain(&b[22..]).all(|x|x.is_ascii_digit()){return None}

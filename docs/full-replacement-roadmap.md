@@ -199,20 +199,30 @@ replace the signed latest release until all required acceptance gates pass.
   in-place restore or silent overwrite; a refused/incomplete publication
   retains the distinctly named staging file for review. Exports inherit
   destination permissions and do not restore metadata, ACLs or EAs.
-  Directory version listing only; folder recovery, larger/unsupported
-  files, non-client-accessible snapshots, remote/other backup providers,
-  File History configuration is now read independently on a separate
-  background COM worker using IFhConfigMgr (current caller, read-only).
-  The Versions tab shows its configuration state and configured target
-  separately from VSS, including explicit missing/unavailable states.
-  A configured target does not establish that it is connected or contains
-  a version of the selected item; the catalog remains unqueried. No service
-  start, configuration changes, target provisioning, raw backup scan,
-  network path access, or elevation. The configuration API is deprecated:
-  unsupported systems show an unavailable state rather than guessed data.
-  File History backup discovery and restore remain pending. Real VSS
-  snapshots, File History states and permission failures require Windows
-  acceptance tests.
+  Directory VSS versions are list-only; folder recovery, larger/unsupported
+  files, non-client-accessible snapshots and remote/other backup providers
+  remain pending. File History configuration is read independently on a
+  separate background COM worker using IFhConfigMgr (current caller,
+  read-only); unsupported providers report unavailable. Direct-copy discovery
+  uses the current user's LocalAppData known folder and both local Config1/
+  Config2.xml files (Windows XML parser, DTD and external resolution off,
+  bounded depth/read). Require agreement on the user ID, computer, relative
+  store, configured target drive and volume GUID, match the connected
+  volume's GUID and both target-side XML copies. Only one exact mapped
+  directory under FileHistory/user/computer/Data is inspected for the
+  selected ordinary live NTFS file, never other datasets. Reject reparse
+  points, remote paths, unavailable files and inconsistent configurations.
+  Match the exact stem/extension and valid UTC timestamp, verify ordinary
+  handles, sort by date and show actual sizes; limit to 16,384 entries,
+  256 matches and eight seconds between I/O operations. Show incomplete/
+  unreadable results explicitly. Configuration is posted before scanning;
+  VSS rows and action mapping do not shift when History results arrive.
+  These direct-name candidates are list-only and catalog-unverified:
+  no backup data read, service start, config change, catalog mutation,
+  network scan or elevation. Overflow ($OF), staging, renamed/deleted
+  items, folders, other datasets and unsupported layouts are not inferred.
+  Next: guarded File History copy-out, catalog-aware/folder recovery, and
+  real Windows acceptance tests for both backup providers.
 - [ ] MTP/PTP browsing and transfer (requires physical phone).
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;
@@ -303,6 +313,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Large folder merge | Use scratch trees around 1,024, 10,000 and 42,807 files including many subfolders, large files, duplicate leaf names, matching folders, and mixed conflicts. Record scan/staging/verification/finalization times and peak memory, search for paths, test filtered Keep/Replace and page navigation, and verify byte/item counts and recovery maps. Test changed siblings and ancestors, late arrivals, cancellation during staging, rollback and cap/path-budget refusal. No publishing until physical-volume and real desktop checks pass. |
 | Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count and clear-queue. Modify a waiting source or replace its destination directory: it must be skipped. Confirm cut/delete are not silently queued. |
 | Properties | During a large nested folder scan, verify counts, logical and allocation totals update before completion; stop, recalculate, rename/refresh and close without stale results. Compare final totals with a scratch tree, verify empty folders are zero and unreadable/reparse paths report partial. A regular file's logical size must appear immediately. Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. On a disposable ordinary NTFS file, edit one explicit Allow ACE data right, verify the exact SID, other ACE bytes, owner/group and content stay unchanged; deny stale and unsupported writes. Verify denied WRITE_DAC and cancel on the real desktop. Query SMB with Server available/unavailable and with denied management rights; on a disposable folder create a unique current-account read-only share, confirm read works and remote writes are denied, duplicate name is refused, another account cannot use it, then remove after all connections close. Confirm file contents and NTFS ACL unchanged; do not run network mutations in CI. With a disposable file and an existing client-accessible VSS snapshot, verify same-volume/path matching, missing and inaccessible items, no false empty result on WMI error; save a separate version, compare all primary bytes, verify original and colliding target unchanged, and verify no snapshot mutation. Test a vanished snapshot and a denied destination. Without real VSS, exercise parser and same-handle copy publication on disposable files. |
+| File History direct candidates | Use a disposable Windows user and configured local drive with at least two saved versions of a scratch file. Verify exact names, sizes, newest-first dates, unsupported folder/remote cases, disconnected or reused drive letter, mismatched config pairs/user ID, denied or locked files, reparse points and different stems/extensions. Backup and configuration remain unchanged; verify VSS actions stay mapped and no incomplete discovery is described as absence of backups. Include removable drive testing. |
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
 | USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
 | Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. |
