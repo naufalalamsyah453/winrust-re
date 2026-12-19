@@ -422,12 +422,13 @@ static ASKING:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(f
 /// until the user explicitly chooses the action button.
 pub fn ask_delete(owner:isize, paths:Vec<std::path::PathBuf>, permanent:bool){
     if paths.is_empty()||ASKING.swap(true,Relaxed){return}
+    let queue_review=!permanent&&crate::jobs::busy();
     if std::thread::Builder::new().name("delete-confirmation".into()).spawn(move||{
-        let _=run(Box::new(DeleteConfirm{owner,paths,permanent,busy:false}),Options{class:"WinRustDeleteConfirmation",size:(440.0,210.0),icon:0,place_file:None});
+        let _=run(Box::new(DeleteConfirm{owner,paths,permanent,busy:false,queue_review}),Options{class:"WinRustDeleteConfirmation",size:(440.0,210.0),icon:0,place_file:None});
         ASKING.store(false,Relaxed);
     }).is_err(){ASKING.store(false,Relaxed);}
 }
-struct DeleteConfirm{owner:isize,paths:Vec<std::path::PathBuf>,permanent:bool,busy:bool}
+struct DeleteConfirm{owner:isize,paths:Vec<std::path::PathBuf>,permanent:bool,busy:bool,queue_review:bool}
 impl App for DeleteConfirm{
     fn title(&self)->String{"Delete items".into()}
     fn popup(&self)->bool{true}
@@ -436,23 +437,80 @@ impl App for DeleteConfirm{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
-        let title=if self.permanent{"Delete permanently?"}else{"Move to Recycle Bin?"};
+        let waiting=self.queue_review||(!self.permanent&&crate::jobs::busy());
+        let title=if self.permanent{"Delete permanently?"}else if waiting{"Queue recycle review?"}else{"Move to Recycle Bin?"};
         c.text_fit(title,Rect::new(20.0,14.0,w-40.0,35.0),Font::new(22.0,600),look::T1,Align::Start);
         let subject=if let [p]=self.paths.as_slice(){p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()}else{format!("{} selected items",self.paths.len())};
         c.text_fit(&subject,Rect::new(20.0,54.0,w-40.0,28.0),look::BODY,look::T1,Align::Start);
-        let body=if self.busy{"Another file operation is running. Try again."}else if self.permanent{"This action cannot be undone."}else{"You can restore these items from the Recycle Bin."};
+        let body=if self.busy&&waiting{"Queue unavailable or file not supported."}else if self.busy{"Another file operation is running. Try again."}else if self.permanent{"This action cannot be undone."}else if waiting{"Review this file again when its turn arrives."}else{"You can restore these items from the Recycle Bin."};
         c.text_fit(body,Rect::new(20.0,90.0,w-40.0,28.0),look::BODY,look::T2,Align::Start);
         button(c,f,DISMISS,Rect::new(w-220.0,h-50.0,90.0,32.0),"Cancel",Kind::Quiet);
-        button(c,f,CONFIRM,Rect::new(w-120.0,h-50.0,100.0,32.0),if self.permanent{"Delete"}else{"Recycle"},Kind::Danger);
+        if self.busy&&waiting{c.text_fit("One ordinary NTFS file only; retry when idle.",Rect::new(20.0,119.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
+        button(c,f,CONFIRM,Rect::new(w-120.0,h-50.0,100.0,32.0),if self.permanent{"Delete"}else if waiting{"Queue review"}else{"Recycle"},if waiting{Kind::Accent}else{Kind::Danger});
     }
-    fn click(&mut self,id:Id,_:Button,_:f32,_:f32,cx:&mut Cx){
+    fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
+        if !matches!(b,Button::Left){return}
         match id{
             DISMISS=>cx.close_window(),
-            CONFIRM=>{if crate::jobs::delete(self.owner,self.paths.clone(),self.permanent){cx.close_window()}else{self.busy=true;cx.invalidate();}},
+            CONFIRM=>{
+                self.queue_review=self.queue_review||(!self.permanent&&crate::jobs::busy());
+                let accepted=if self.queue_review{
+                    crate::jobs::queue_recycle(self.owner,&self.paths)
+                }else{crate::jobs::delete(self.owner,self.paths.clone(),self.permanent)};
+                if accepted{cx.close_window()}else{self.busy=true;cx.invalidate();}
+            },
             _=>{}
         }
     }
     fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
+}
+
+/// Reuse the progress job's review-window tracking: clicking its status bar
+/// reveals the pending confirmation, not a competing progress window.
+pub(crate) fn ask_queued_recycle(owner:isize,p:Arc<Progress>,source:std::path::PathBuf,size:u64)->bool{
+    if p.cancelled()||unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(owner as _)}==0{return false}
+    p.waiting_conflict.store(true,Relaxed);
+    let answer=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _=run(Box::new(QueuedRecycleReview{owner,p:p.clone(),answer:answer.clone(),source,size}),Options{
+        class:"WinRustQueuedRecycleReview",size:(650.0,270.0),icon:0,place_file:None
+    });
+    p.conflict_hwnd.store(0,Relaxed);
+    p.waiting_conflict.store(false,Relaxed);
+    answer.load(Relaxed)&&!p.cancelled()&&unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(owner as _)}!=0
+}
+struct QueuedRecycleReview{
+    owner:isize,p:Arc<Progress>,answer:Arc<std::sync::atomic::AtomicBool>,
+    source:std::path::PathBuf,size:u64,
+}
+impl App for QueuedRecycleReview{
+    fn title(&self)->String{"Review queued recycle".into()}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
+    fn min_size(&self)->(f32,f32){(560.0,270.0)}
+    fn start(&mut self,h:isize){self.p.conflict_hwnd.store(h,Relaxed);winrust_ui::window::post(h,TICK,0,0);}
+    fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
+        let(w,h)=f.size;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        c.text_fit("Move waiting file to Recycle Bin?",Rect::new(20.0,14.0,w-40.0,37.0),Font::new(23.0,600),look::T1,Align::Start);
+        c.text_fit(&self.source.file_name().unwrap_or(self.source.as_os_str()).to_string_lossy(),Rect::new(20.0,58.0,w-40.0,27.0),look::BODY,look::T1,Align::Start);
+        c.text_fit(&self.source.parent().map_or_else(String::new,|p|p.display().to_string()),Rect::new(20.0,86.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(&format!("Size: {}",crate::size_text(self.size)),Rect::new(20.0,115.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Nothing has been recycled yet. Confirm to continue.",Rect::new(20.0,148.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
+        c.text_fit("Cancel any Windows warning about permanent deletion.",Rect::new(20.0,176.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        button(c,f,DISMISS,Rect::new(w-240.0,h-48.0,100.0,30.0),"Cancel",Kind::Quiet);
+        button(c,f,CONFIRM,Rect::new(w-130.0,h-48.0,110.0,30.0),"Recycle",Kind::Danger);
+    }
+    fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
+        if !matches!(b,Button::Left){return}
+        match id{
+            DISMISS=>cx.close_window(),
+            CONFIRM=>{if !self.p.cancelled()&&unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(self.owner as _)}!=0{self.answer.store(true,Relaxed);}cx.close_window()},
+            _=>{}
+        }
+    }
+    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{if vk==0x1b{cx.close_window();true}else{false}}
+    fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){
+        if msg==TICK&&(self.p.cancelled()||unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(self.owner as _)}==0){cx.close_window()}
+    }
 }
 
 pub fn job_error(message:String){

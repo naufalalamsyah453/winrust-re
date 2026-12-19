@@ -76,9 +76,9 @@ struct JobSpec{owner:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,work:Work,
 /// Explicitly admitted operation classes. A clipboard move needs its own
 /// guarded worker; ordinary copy eligibility must never admit a cut.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum QueueKind{Copy,Cut}
+pub(crate) enum QueueKind{Copy,Cut,Recycle}
 impl QueueKind{
-    pub(crate) fn label(self)->&'static str{match self{Self::Copy=>"Copy",Self::Cut=>"Move"}}
+    pub(crate) fn label(self)->&'static str{match self{Self::Copy=>"Copy",Self::Cut=>"Move",Self::Recycle=>"Recycle"}}
 }
 /// The immutable identity and reviewed route of a waiting transfer.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -92,7 +92,7 @@ const QUEUE_LIMIT:usize=16;
 impl Scheduler{
     fn admit(&mut self,mut job:JobSpec,queueable:bool)->Admission{
         if !self.running{self.running=true;return Admission::Start(job)}
-        let eligible=matches!((job.queue_route.as_ref().map(|(kind,_,_)|*kind),job.cut.is_some()),(Some(QueueKind::Copy),false)|(Some(QueueKind::Cut),true));
+        let eligible=matches!((job.queue_route.as_ref().map(|(kind,_,_)|*kind),job.cut.is_some()),(Some(QueueKind::Copy),false)|(Some(QueueKind::Recycle),false)|(Some(QueueKind::Cut),true));
         if !queueable||!eligible||self.pending.len()>=QUEUE_LIMIT{return Admission::Rejected}
         // Never reuse an ID, even after a job starts or is cancelled. A delayed
         // click on an old row must not cancel a newly admitted job.
@@ -734,6 +734,86 @@ fn commit_clipboard_cut(expected:u32,file:&fs::File,target:&Path,p:&Progress)->R
     impl Drop for ClipboardLock{fn drop(&mut self){unsafe{let _=CloseClipboard();}}}
     let _lock=ClipboardLock;
     commit_cut_at_sequence(expected,crate::sh::clipboard_sequence(),file,target,p)
+}
+
+/// A queued recycle is a deferred *review*, never an unattended deletion.
+/// The Shell recycle API is pathname-based. Hold parent locks, block writers
+/// and verify the exact item again at the Shell's pre-delete callback.
+#[derive(Clone)]
+struct QueuedRecycle{source:PathBuf,parent:QueueDir,stamp:ReplaceStamp}
+impl QueuedRecycle{
+    fn capture(paths:&[PathBuf])->Option<Self>{
+        let [source]=paths else{return None};
+        let excluded=|path:&Path|path.components().any(|c|
+            c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin")||c.as_os_str().eq_ignore_ascii_case("System Volume Information"));
+        if excluded(source){return None}
+        let (_locks,parent)=recovery::lock_external_parent(source).ok()?;
+        if excluded(&parent.canonical)||!fs::canonicalize(source).ok()?.file_name()?.eq_ignore_ascii_case(source.file_name()?){return None}
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let file=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(source).ok()?;
+        if !cut_ntfs(&file){return None}
+        let stamp=replace_stamp_handle(&file)?;
+        if stamp.volume!=parent.volume{return None}
+        Some(Self{source:source.clone(),parent,stamp})
+    }
+    fn matches(&self,candidate:&Path)->bool{
+        // The callback must name the reviewed file in the same actual parent,
+        // not another path, even if the Shell returns a differently cased name.
+        candidate.file_name().zip(self.source.file_name()).is_some_and(|(a,b)|a.eq_ignore_ascii_case(b))
+            &&candidate.parent().and_then(queue_dir).as_ref()==Some(&self.parent)
+            &&replace_stamp(candidate).as_ref()==Some(&self.stamp)
+            &&self.source.parent().and_then(queue_dir).as_ref()==Some(&self.parent)
+            &&replace_stamp(&self.source).as_ref()==Some(&self.stamp)
+    }
+    fn execute(&self,p:&Arc<Progress>,review:impl FnOnce()->bool,commit:impl FnOnce(&Self,&Arc<Progress>)->Result<(),String>)->Result<(),String>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT};
+        p.total_files.store(1,Relaxed);
+        *p.current.lock().unwrap()=self.source.display().to_string();
+        *p.route.lock().unwrap()=format!("{} → Recycle Bin",self.source.display());
+        if p.cancelled()||!self.matches(&self.source){return Err("Queued recycle skipped: file or parent changed, or request cancelled. Nothing recycled.".into())}
+        // No handles are held while the user decides. Revalidate afterwards.
+        if !review()||p.cancelled(){return Err("Queued recycle cancelled. Nothing recycled.".into())}
+        let (_locks,parent)=recovery::lock_external_parent(&self.source)?;
+        if parent!=self.parent{return Err("Queued recycle skipped: parent changed during review.".into())}
+        // Windows must be allowed to rename to the Recycle Bin. No write
+        // sharing; unlike the guarded Cut, this is NOT an exclusive rename.
+        let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&self.source)
+            .map_err(|e|format!("Cannot hold queued recycle source: {e}"))?;
+        if !cut_ntfs(&file)||replace_stamp_handle(&file).as_ref()!=Some(&self.stamp)||!self.matches(&self.source){
+            return Err("Queued recycle skipped: file changed during review. Nothing recycled.".into())
+        }
+        if !p.begin_finalize(){return Err("Queued recycle cancelled. Nothing recycled.".into())}
+        commit(self,p)?;
+        drop(file);
+        if !destination_free(&self.source){
+            return Err("Windows reported recycling, but the original path still exists or could not be checked. Inspect both locations.".into())
+        }
+        p.files.store(1,Relaxed);
+        Ok(())
+    }
+}
+
+/// Only called by the initial WinRust delete confirmation. Even if the
+/// scheduler becomes idle before admission, the fresh review is mandatory.
+pub(crate) fn queue_recycle(owner:isize,paths:&[PathBuf])->bool{
+    let Some(guard)=QueuedRecycle::capture(paths)else{return false};
+    let route=Some((QueueKind::Recycle,guard.source.display().to_string(),"Recycle Bin (review required)".into()));
+    schedule(owner,"Review queued recycle".into(),None,route,move|p|{
+        guard.execute(p,
+            ||crate::transfer_popup::ask_queued_recycle(owner,p.clone(),guard.source.clone(),guard.stamp.size),
+            |checked,p|{
+                if unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(owner as _)}==0{
+                    return Err("Queued recycle cancelled: originating window closed.".into())
+                }
+                let verifier=(*checked).clone();
+                p.system_assisted.store(true,Relaxed);
+                crate::sh::recycle_reviewed_file(owner,&checked.source,p.clone(),move|path|verifier.matches(path))
+                    .map_err(|e|format!("Queued recycle refused or not confirmed by Windows: {e}. Inspect the original location and Recycle Bin; no permanent fallback was requested."))
+            })
+    })
 }
 
 const REPLACE_BATCH_LIMIT:usize=64;
@@ -3601,6 +3681,46 @@ mod queue_tests{
         assert!(matches!(q.admit(cut,true),Admission::Queued(1)));
         assert_eq!(q.entries()[0].kind,QueueKind::Cut);
         assert_eq!(q.complete().unwrap().what,"cut");
+    }
+    #[test]
+    fn scheduler_admits_reviewed_recycle_but_not_permanent_delete(){
+        let mut q=Scheduler::default();
+        assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
+        let mut recycle=spec("recycle");
+        recycle.queue_route=Some((QueueKind::Recycle,"src".into(),"Recycle Bin".into()));
+        assert!(matches!(q.admit(recycle,true),Admission::Queued(1)));
+        assert_eq!(q.entries()[0].kind,QueueKind::Recycle);
+        let mut permanent=spec("permanent");
+        permanent.queue_route=None;
+        assert!(matches!(q.admit(permanent,true),Admission::Rejected));
+        let ticket=q.entries()[0].ticket;
+        assert!(q.drop_ticket(ticket).is_some());assert!(q.complete().is_none());
+    }
+    #[test]
+    fn queued_recycle_requires_fresh_review_and_refuses_changed_file_or_parent(){
+        let root=std::env::temp_dir().join(format!("wr-queue-recycle-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let parent=root.join("parent");fs::create_dir_all(&parent).unwrap();
+        let source=parent.join("a.txt");fs::write(&source,b"original").unwrap();
+        let capture=||QueuedRecycle::capture(std::slice::from_ref(&source)).expect("ordinary local NTFS file");
+        let guard=capture();
+        assert!(guard.execute(&Progress::new("Review".into()),||false,|_,_|panic!("no commit without review")).is_err());
+        assert_eq!(fs::read(&source).unwrap(),b"original");
+        assert!(guard.execute(&Progress::new("Review".into()),||{fs::write(&source,b"changed during review").unwrap();true},|_,_|panic!("changed source")).is_err());
+        assert_eq!(fs::read(&source).unwrap(),b"changed during review");
+        let guard=capture();
+        fs::rename(&parent,root.join("old-parent")).unwrap();fs::create_dir(&parent).unwrap();
+        fs::rename(root.join("old-parent").join("a.txt"),&source).unwrap();
+        assert!(guard.execute(&Progress::new("Review".into()),||panic!("stale parent"),|_,_|panic!("stale parent")).is_err());
+        let guard=capture();let other=parent.join("other.txt");fs::write(&other,b"other").unwrap();
+        assert!(!guard.matches(&other));
+        assert!(guard.execute(&Progress::new("Review".into()),||true,|checked,_|{
+            assert!(checked.matches(&source));Ok(()) // No actual deletion in CI.
+        }).is_err(),"a success without removal is not accepted");
+        assert!(source.exists()&&other.exists());
+        assert!(QueuedRecycle::capture(&[source.clone(),other]).is_none());
+        assert!(QueuedRecycle::capture(std::slice::from_ref(&parent)).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn scheduler_lists_waiting_routes_in_run_order(){

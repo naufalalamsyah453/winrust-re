@@ -211,13 +211,34 @@ pub fn clip_get() -> Option<(Vec<PathBuf>, bool)> {
 
 // System-assisted transfers keep the existing permission and conflict
 // decisions, but the only transfer progress UI is WinRust's own popup.
-use std::sync::{Arc, Mutex, atomic::Ordering::Relaxed};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool,Ordering::Relaxed}};
 use crate::jobs::Progress;
 
+/// Explicit deferred recycle proof. The callback must see the same guarded
+/// filesystem item, the recycle intent flag, and a returned recycle item.
+struct RecycleProof{
+    verify:Box<dyn Fn(&std::path::Path)->bool+Send+Sync>,
+    pre:AtomicBool,post:AtomicBool,
+}
+impl RecycleProof{
+    fn new(verify:impl Fn(&std::path::Path)->bool+Send+Sync+'static)->Self{
+        Self{verify:Box::new(verify),pre:false.into(),post:false.into()}
+    }
+    fn allow(&self,flags:u32,path:Option<&std::path::Path>)->bool{
+        // TSF_DELETE_RECYCLE_IF_POSSIBLE (0x80). Missing intent is a veto.
+        flags&0x80!=0&&path.is_some_and(|p|(self.verify)(p))&&!self.pre.swap(true,Relaxed)
+    }
+    fn finish(&self,hr:HRESULT,recycled_item:bool)->bool{
+        let ok=self.pre.load(Relaxed)&&hr==S_OK&&recycled_item;
+        self.post.store(ok,Relaxed);ok
+    }
+    fn confirmed(&self)->bool{self.pre.load(Relaxed)&&self.post.load(Relaxed)}
+}
 #[implement(IFileOperationProgressSink)]
 struct TransferSink {
     progress: Arc<Progress>,
     failure: Arc<Mutex<Option<HRESULT>>>,
+    recycle: Option<Arc<RecycleProof>>,
 }
 impl TransferSink {
     fn check(&self) -> Result<()> {
@@ -225,6 +246,7 @@ impl TransferSink {
     }
     fn pre(&self, item: Ref<'_, IShellItem>) -> Result<()> {
         self.check()?;
+        if self.recycle.is_some(){self.record_failure(E_ABORT);return Err(E_ABORT.into())}
         if let Ok(item) = item.ok() {
             unsafe {
                 if let Ok(name) = item.GetDisplayName(SIGDN_NORMALDISPLAY) {
@@ -258,8 +280,30 @@ impl IFileOperationProgressSink_Impl for TransferSink_Impl {
     fn PostMoveItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR, hr: HRESULT, _: Ref<'_, IShellItem>) -> Result<()> { self.post(hr) }
     fn PreCopyItem(&self, _: u32, item: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR) -> Result<()> { self.pre(item) }
     fn PostCopyItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR, hr: HRESULT, _: Ref<'_, IShellItem>) -> Result<()> { self.post(hr) }
-    fn PreDeleteItem(&self, _: u32, item: Ref<'_, IShellItem>) -> Result<()> { self.pre(item) }
-    fn PostDeleteItem(&self, _: u32, _: Ref<'_, IShellItem>, hr: HRESULT, _: Ref<'_, IShellItem>) -> Result<()> { self.post(hr) }
+    fn PreDeleteItem(&self, flags: u32, item: Ref<'_, IShellItem>) -> Result<()> {
+        let Some(proof)=&self.recycle else{return self.pre(item)};
+        self.check()?;
+        let path=item.ok().ok().and_then(|item|unsafe{
+            let name=item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path=name.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(name.0 as *const c_void));path
+        });
+        if !proof.allow(flags,path.as_deref()){
+            self.record_failure(E_ABORT);
+            return Err(E_ABORT.into())
+        }
+        Ok(())
+    }
+    fn PostDeleteItem(&self, _: u32, _: Ref<'_, IShellItem>, hr: HRESULT, new_item: Ref<'_, IShellItem>) -> Result<()> {
+        let Some(proof)=&self.recycle else{return self.post(hr)};
+        self.record_failure(hr);
+        // A null new item means no Recycle Bin result; do not claim success.
+        if !proof.finish(hr,new_item.ok().is_ok()){
+            self.record_failure(E_ABORT);
+            return Err(E_ABORT.into())
+        }
+        Ok(())
+    }
     fn PreNewItem(&self, _: u32, item: Ref<'_, IShellItem>, _: &PCWSTR) -> Result<()> { self.pre(item) }
     fn PostNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, hr: HRESULT, _: Ref<'_, IShellItem>) -> Result<()> { self.post(hr) }
     fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
@@ -296,7 +340,7 @@ fn transfer_operation(owner: isize) -> Result<IFileOperation> {
 fn perform_with_progress(fo: &IFileOperation, progress: Arc<Progress>) -> Result<()> {
     if progress.cancelled() { return Err(E_ABORT.into()); }
     let failure = Arc::new(Mutex::new(None));
-    let sink: IFileOperationProgressSink = TransferSink { progress: progress.clone(), failure: failure.clone() }.into();
+    let sink: IFileOperationProgressSink = TransferSink { progress: progress.clone(), failure: failure.clone(), recycle:None }.into();
     unsafe {
         let cookie = fo.Advise(&sink)?;
         let performed = fo.PerformOperations();
@@ -326,6 +370,38 @@ pub(crate) fn transfer_with_progress(owner: isize, from: &[PathBuf], to: &PathBu
         }
     }
     perform_with_progress(&fo, progress)
+}
+
+/// Request recycling and preserve Windows' warnings. Never use the silent
+/// normal-delete flags for a deferred, explicitly reviewed request.
+fn reviewed_recycle_flags()->FILEOPERATION_FLAGS{
+    // FOFX_RECYCLEONDELETE (0x00080000), FOF_WANTNUKEWARNING (0x4000).
+    FOF_ALLOWUNDO|FOF_SILENT|FILEOPERATION_FLAGS(0x00080000|0x4000)
+}
+pub(crate) fn recycle_reviewed_file(owner:isize,path:&PathBuf,progress:Arc<Progress>,
+    verify:impl Fn(&std::path::Path)->bool+Send+Sync+'static)->Result<()>{
+    if progress.cancelled(){return Err(E_ABORT.into())}
+    let _apartment=OleApartment::new()?;
+    let proof=Arc::new(RecycleProof::new(verify));
+    let failure=Arc::new(Mutex::new(None));
+    let sink:IFileOperationProgressSink=TransferSink{
+        progress:progress.clone(),failure:failure.clone(),recycle:Some(proof.clone())
+    }.into();
+    unsafe{
+        let fo:IFileOperation=CoCreateInstance(&FileOperation,None,CLSCTX_ALL)?;
+        fo.SetOwnerWindow(HWND(owner as *mut c_void))?;
+        fo.SetOperationFlags(reviewed_recycle_flags())?;
+        let item:IShellItem=SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()),None)?;
+        let cookie=fo.Advise(&sink)?;
+        let queued=fo.DeleteItem(&item,None);
+        let performed=queued.and_then(|_|fo.PerformOperations());
+        let aborted=fo.GetAnyOperationsAborted();
+        let _=fo.Unadvise(cookie);
+        performed?;
+        if aborted?.as_bool()||!proof.confirmed(){return Err(E_ABORT.into())}
+        if let Some(hr)=*failure.lock().unwrap(){hr.ok()?;}
+    }
+    Ok(())
 }
 
 /// Clipboard data with virtual items (phones, archives) must stay in its
@@ -577,6 +653,26 @@ pub(crate) fn hdrop_paths(o: &IDataObject) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_recycle_requires_matching_item_and_recycle_proof(){
+        let expected=PathBuf::from(r"C:\\a.txt");
+        let proof=RecycleProof::new(move|p|p==expected.as_path());
+        assert!(!proof.allow(0,Some(std::path::Path::new(r"C:\\a.txt"))));
+        assert!(!proof.allow(0x80,None));
+        assert!(!proof.allow(0x80,Some(std::path::Path::new(r"C:\\b.txt"))));
+        assert!(!proof.finish(S_OK,true));
+        assert!(proof.allow(0x80,Some(std::path::Path::new(r"C:\\a.txt"))));
+        assert!(!proof.allow(0x80,Some(std::path::Path::new(r"C:\\a.txt"))));
+        assert!(!proof.finish(S_OK,false));
+        assert!(!proof.confirmed());
+        assert!(!proof.finish(E_ABORT,true));
+        assert!(proof.finish(S_OK,true));
+        assert!(proof.confirmed());
+        let flags=reviewed_recycle_flags().0;
+        assert_ne!(flags&0x00080000,0);assert_ne!(flags&0x4000,0);
+        assert_eq!(flags&(FOF_NOCONFIRMATION.0|FOF_NOERRORUI.0),0);
+    }
 
     #[test]
     fn filesystem_clipboard_has_wide_double_nul_dropfiles() {
