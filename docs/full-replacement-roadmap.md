@@ -18,8 +18,9 @@ build, workspace tests, rust-search tests and restore/app-renderer tests passed;
 publish skipped. A later documentation-only commit may be the branch tip.
 Draft PR #1 is open; no release gate is signed off by this CI run alone.
 Named-user Sharing selection passed Windows CI (50480744404, commit 5fb9992).
-Guarded managed-share Read/Change edits are implemented (CI pending). Next:
-check that CI, then remaining P0 work. Run one CI at a time. Continue in dev-full-roadmap; preserve
+Guarded managed-share Read/Change edits passed Windows CI (50482138263, commit
+0213bd9); real-client acceptance is still open. Next: remaining P0 work in the
+order listed in README “What to do next”. Run one CI at a time. Continue in dev-full-roadmap; preserve
 the P0 gates and safety/acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -666,7 +667,7 @@ the P0 gates and safety/acceptance matrix below.
   marker, so the managed-share guard is not widened. Unit tests cover the
   accepted/refused SID classes, creator binding and non-transferability; real
   named-user authenticated access/denial and domain/Entra accounts are still
-  untested. Permission-change increment (19 Dec 2026, Windows CI pending): the
+  untested. Permission-change increment (19 Dec 2026, Windows CI 50482138263 passed): the
   share details page offers To Change / To Read only for an idle share whose
   marker, exact path, single Allow ACE (Read or Change, flags 0) and creator
   match this operator. Review shows old/new level and the grantee SID; apply
