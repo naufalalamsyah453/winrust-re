@@ -136,3 +136,50 @@ fn start_stands_in_the_middle_of_the_screen_and_search_hangs_from_its_top_over_a
     assert_eq!(pixels, search.surfaces().0.pixels(), "an opacity-only exit reuses its pixels");
     assert!(search.frame(&mut g, 5200).done);
 }
+
+#[test]
+fn shadow_geometry_uses_visible_body_pose_instead_of_resting_box() {
+    let pose = Pose { opacity: 0.4, dx: 5.0, dy: 18.0, k: 0.96, clip: None };
+    let shade = shadow_geometry(&[], (400.0, 300.0), 22.0, &pose, (120.0, 135.0), (400.0, 300.0));
+    assert_eq!(shade.parts, vec![(Rect::new(120.0, 135.0, 400.0, 300.0), 22.0)]);
+    assert_eq!(shade.origin, (520.0, 435.0));
+    assert_eq!((shade.k, shade.dx, shade.dy), (pose.k, pose.dx, pose.dy));
+    // A clip reveal's outline belongs to the revealed portion, not the
+    // full-sized box which will exist at the end of the transition.
+    let clipped = Pose { clip: Some(Inset::new(200.0, 100.0, 0.0, 100.0, 18.0)), ..pose };
+    let partial = shadow_geometry(&[], (400.0, 300.0), 22.0, &clipped, (120.0, 135.0), (400.0, 300.0));
+    assert_eq!(partial.parts, vec![(Rect::new(220.0, 335.0, 200.0, 100.0), 18.0)]);
+    let empty = Pose { clip: Some(Inset::new(300.0, 0.0, 0.0, 0.0, 22.0)), ..pose };
+    assert!(shadow_geometry(&[], (400.0, 300.0), 22.0, &empty, (120.0, 135.0), (0.0, 0.0)).parts.is_empty());
+    // Calendar/notification cards retain the gap, and each gets the same
+    // transform as the corresponding real content.
+    let cards = [Rect::new(0.0, 0.0, 400.0, 100.0), Rect::new(0.0, 112.0, 400.0, 188.0)];
+    let multi = shadow_geometry(&cards, (400.0, 300.0), 22.0, &pose, (120.0, 135.0), (400.0, 300.0));
+    assert_eq!(multi.parts, vec![(Rect::new(120.0, 135.0, 400.0, 100.0), 22.0), (Rect::new(120.0, 247.0, 400.0, 188.0), 22.0)]);
+    assert_eq!((multi.k, multi.dx, multi.dy), (pose.k, pose.dx, pose.dy));
+    // Only opacity changes: the cached shadow texture is still valid.
+    let faded = Pose { opacity: 0.8, ..pose };
+    assert_eq!(shade, shadow_geometry(&[], (400.0, 300.0), 22.0, &faded, (120.0, 135.0), (400.0, 300.0)));
+}
+
+#[test]
+fn popup_frame_couples_shadow_opacity_and_reuses_resting_texture() {
+    unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).ok().ok() };
+    let mut g = Gfx::new(1.5).unwrap();
+    let a = Anchor { side: Side::Bottom, button: (1000, 846, 1032, 886), bar: (0, 846, 1440, 900), screen: (1440, 900), origin: (0, 0) };
+    let mut grab = |_x, _y, w: i32, h: i32| Some(vec![0xff10_1010u32; (w * h) as usize]);
+    let mut p = Popup::new(&mut g, Box::new(TrayPanel::new(cells, |_, _, _| {})), a, 0, &mut grab);
+    let first = p.frame(&mut g, 0);
+    assert!(first.ready, "backing surfaces are valid before reveal");
+    assert_eq!(first.shadow_alpha, first.alpha);
+    let middle = p.frame(&mut g, 70);
+    assert!(middle.ready);
+    assert_eq!(middle.shadow_alpha, middle.alpha);
+    assert_ne!(middle.shadow_gen, first.shadow_gen, "the shadow follows the moving panel");
+    let rest = p.frame(&mut g, 5000);
+    assert!(rest.ready && rest.alpha == 255 && rest.shadow_alpha == 255);
+    assert_eq!(rest.shadow_gen, p.frame(&mut g, 5100).shadow_gen, "resting shadow is not repainted each pulse");
+    assert!(rest.shadow.0 <= rest.win.0 && rest.shadow.1 <= rest.win.1, "motion room is included in shadow padding");
+    assert!(rest.shadow.0 + rest.shadow.2 >= rest.win.0 + rest.win.2);
+    assert!(rest.shadow.1 + rest.shadow.3 >= rest.win.1 + rest.win.3);
+}

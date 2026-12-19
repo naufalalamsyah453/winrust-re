@@ -33,12 +33,14 @@ passed Windows CI [50545717212](https://github.com/naufalalamsyah453/winrust-re/
 Deferred single-file Recycle review (commit `4cb14dc`) passed Windows CI
 [50547656600](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50547656600);
 publish skipped; real-desktop acceptance open.
-Latest increment (20 Dec 2026): bounded multi-file deferred Cut, up to 16 ordinary
+Bounded multi-file deferred Cut (commit `78f93c4`), up to 16 ordinary
 files in a single source folder on the same fixed local NTFS volume, no replacement.
 All source handles and parent chains are locked before mutation; clipboard held
 during bounded sequential moves, stop on uncertainty and retain clipboard on failure.
-CI and manual acceptance pending. Next: prioritize owner-reported shell popup
-shadow/empty-outline regression, then wider Recycle review/conflict/recovery parity.
+Windows CI [50551910059](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50551910059) passed; publish skipped. Manual acceptance remains open.
+Latest increment (20 Dec 2026): shared shell-panel shadow/first-frame synchronization.
+CI and real-desktop acceptance pending. Next: inspect CI, then continue guarded
+Recycle review and conflict/recovery parity; validate shell popup behavior on Windows.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -48,10 +50,23 @@ Run one CI at a time; preserve the acceptance matrix below.
   Owner report (20 Dec 2026): empty shadows/outlines are gone in WinRust app
   windows but remain in shell components (Start Menu, Quick Settings, etc.).
   Treat this as an open shell-popup regression, separate from the improved app
-  window path. Audit common shell popup lifecycle, first rendered frame,
-  compositor shadow/border and animated hide, including other flyouts, multiple
-  transition modes and mixed DPI. Preserve Start Power-menu persistence.
-  No full P0 transition acceptance has been recorded.
+  window path. Shared host increment (20 Dec 2026): when a popup moves, scales
+  or is clipped, paint its shadow/outer ring with the actual visible card
+  geometry and matching transform and alpha, not the resting rectangle. Use
+  full motion padding; reuse shadow texture for opacity-only/settled frames.
+  Suppress native DWM borders/corners and show/hide transitions on the shell's
+  own HWNDs only; keep the existing custom animations. Prepare and check all
+  backing surfaces before showing any window, check commit on all frames, wait
+  only on the composed reveal, use native cloak when supported, reveal body
+  before auxiliaries, and hide auxiliaries before dropping the surfaces. Reset
+  entry clock on reveal so the wait does not eat the animation. Failed frame or
+  show closes the popup (reopen to retry); best-effort DWM attrs and separate
+  layered HWNDs are not a guarantee of atomic presentation. Tests verify
+  visible clip/moving/multi-card geometry, equal body/shadow alpha, 150% motion
+  padding and stable resting cache. CI and actual Windows frames pending.
+  Preserve Start Power-menu persistence; verify all shared-host flyouts and any
+  other separate popup hosts, both renderers, all modes and mixed DPI. No full
+  P0 transition acceptance has been recorded.
 - [ ] Start Menu Power dropdown: keep the launcher visible by drawing the
   flyout in the same Start panel, anchored to its footer button, in compact
   and fullscreen layouts. Toggle, Esc and clicks elsewhere inside Start
@@ -251,7 +266,7 @@ Run one CI at a time; preserve the acceptance matrix below.
   cover stale clipboard, cancellation, changed second file, duplicate/mixed
   targets and sources, parent replacement, late preflight collision, partial
   success with a late rename collision, and successful retry of remaining files.
-  CI and real Windows acceptance pending. Folder, mixed-source, cross-volume,
+  Windows CI passed (50551910059); real Windows acceptance pending. Folder, mixed-source, cross-volume,
   and over-limit cuts remain immediate-only.
   Deferred Recycle review increment (20 Dec 2026): a busy transfer can admit
   just one ordinary fixed-local NTFS file with a captured parent identity and file
@@ -988,7 +1003,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Scenario | Acceptance criteria |
 | --- | --- |
 | Opening, taskbar restore/minimize | Record at the highest practical frame rate; inspect initial, moving and final frames. No black rectangle, transparent border around the animation, duplicate window, stale snapshot, missing animation or size jump. Test every transition type, including disabled, both renderers and app launch from icon/desktop. |
-| Shell popup empty shadow/outline | Open/close Start, Quick Settings, notification/calendar and other shell flyouts repeatedly, keyboard and mouse, in every transition mode and mixed DPI. Verify no empty border/shadow appears before first content or after disappearance; animations stay visible and smooth, Power dropdown does not dismiss Start. Owner reports app-window artifact fixed, shell popup artifact still present. |
+| Shell popup empty shadow/outline | Open/close Start, Quick Settings, notification/calendar and other shell flyouts repeatedly, keyboard and mouse, in every transition mode and mixed DPI. Verify no empty border/shadow appears before first content or after disappearance; animations stay visible and smooth, Power dropdown does not dismiss Start. Owner reported app-window artifact fixed, shell popup artifact still present before this increment; shared-host fix awaits real desktop acceptance. Verify normal resting shadow, valid first frame, click-away and immediate/animated close as well. |
 | Native drag-resize and tiling | Test normal, maximized, left/right tile, repeated resize, mixed DPI and rapid restore. Content and shadow must agree each frame; no flashing old geometry. |
 | Transfer progress | Copy a large test file, pause/resume, hide the popup, click the explorer status progress to reopen. Repeat for cut, recycle and permanent delete (scratch only). The same operation stays visible; no duplicate popup or fake throughput. |
 | Replacement conflict | Copy and same-volume Cut a single file and mixed batch (conflicting and new names); choose Replace (keep backups), compare new destinations and preserved previous destinations byte-for-byte, verify source identity for Cut and item-only progress. Also test cancel during preparation, Keep both, Skip, duplicate names, same-file source, locked source, late destination, recreated source and replaced source directory. Verify reverse-order recovery without overwriting new arrivals and inspect the recovery plan. Cross-volume Cut offers a retained-original replacement option for the bounded one-directory file selection; unsupported folder merges continue with explicit system review. |

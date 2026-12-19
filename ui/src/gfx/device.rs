@@ -422,18 +422,24 @@ pub fn trim() {
 
 /// Everything that was painted and presented since the last call reaches the screen together. Once per frame of an owner.
 pub fn commit() {
-    let Some(d) = current_dev() else { return };
-    let Some(dc) = d.dcomp.as_ref() else { return };
-    // SAFETY: plain calls on the devices.
-    let lost = unsafe { dc.Commit().is_err_and(|e| device_gone(&e)) || d.d3d.GetDeviceRemovedReason().is_err() };
-    if lost {
-        lose_device();
-    }
+    let _ = commit_checked();
 }
 
-/// Only used for explicit activation, on the app's own UI thread. Unlike
-/// commit(), this reports ordinary commit errors too and waits for processing.
-pub(crate) fn commit_and_wait() -> bool {
+/// Submit without waiting; a popup host can close instead of leaving a
+/// detached visual on screen when the compositor rejects this frame.
+pub fn commit_checked() -> bool {
+    let Some(d) = current_dev() else { return !composing() };
+    let Some(dc) = d.dcomp.as_ref() else { return !composing() };
+    // SAFETY: plain calls on the devices.
+    let result = unsafe { dc.Commit() };
+    let lost = result.as_ref().is_err_and(device_gone) || unsafe { d.d3d.GetDeviceRemovedReason().is_err() };
+    if lost { lose_device(); }
+    result.is_ok() && !lost
+}
+
+/// Use only on the owning UI thread at a reveal/activation boundary, not
+/// on each animation frame. Reports commit errors and waits for processing.
+pub fn commit_and_wait() -> bool {
     let Some(d) = current_dev() else { return false };
     let Some(dc) = d.dcomp.as_ref() else { return false };
     let result = unsafe { dc.Commit().and_then(|()| dc.WaitForCommitCompletion()) };

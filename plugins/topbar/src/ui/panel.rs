@@ -411,6 +411,8 @@ pub struct Shown {
     pub shadow_alpha: u8,
     /// How many times the shadow was painted anew (its window must be presented again).
     pub shadow_gen: u32,
+    /// All required backing surfaces were painted successfully for this frame.
+    pub(crate) ready: bool,
     /// The scrim's rectangle (the screen) and opacity.
     pub scrim: Option<((i32, i32, i32, i32), u8)>,
     /// What of the panel window catches the mouse once it stands still: its box, rounded (a composed window has no per-pixel
@@ -463,8 +465,7 @@ pub struct Popup {
     glass: Option<(Picture, i32, i32)>,
     surf: Surface,
     shade: Surface,
-    shade_h: f32,
-    shade_cards: Vec<Rect>,
+    shade_geometry: Option<ShadowGeometry>,
     shade_gen: u32,
     scrim: Surface,
     scrim_done: bool,
@@ -552,7 +553,7 @@ impl Popup {
             (x0, y0, x1 - x0, y1 - y0)
         });
         let win = (room.0 - m_px, room.1 - m_px, room.2 + 2 * m_px, room.3 + 2 * m_px);
-        let sh = shadow_room(&look, room, s);
+        let sh = shadow_room(&look, win, s);
         // what the glass blurs: the panel window and the blur's reach beyond it
         let reach_px = (look.blur * 3.0 * s).ceil() as i32;
         let cr = (win.0 - reach_px, win.1 - reach_px, win.2 + 2 * reach_px, win.3 + 2 * reach_px);
@@ -592,8 +593,7 @@ impl Popup {
             glass: None,
             surf: Surface::composed(),
             shade: Surface::composed(),
-            shade_h: -1.0,
-            shade_cards: Vec::new(),
+            shade_geometry: None,
             shade_gen: 0,
             scrim: Surface::composed(),
             scrim_done: false,
@@ -973,9 +973,9 @@ impl Popup {
         let fits = self.at.0 >= room.0 && self.at.1 >= room.1 && self.at.0 + bw <= room.0 + room.2 && self.at.1 + bh <= room.1 + room.3;
         if !fits {
             self.win = (self.at.0 - m_px, self.at.1 - m_px, bw + 2 * m_px, bh + 2 * m_px);
-            self.sh = shadow_room(&self.look, (self.at.0, self.at.1, bw, bh), s);
+            self.sh = shadow_room(&self.look, self.win, s);
         }
-        self.shade_h = -1.0; // the shadow is painted anew on the next frame
+        self.shade_geometry = None; // the shadow is painted anew on the next frame
         if let Some((x, y)) = self.ptr {
             let (lx, ly) = self.local(x, y);
             self.hover = self.content.hit(lx, ly);
@@ -1003,7 +1003,7 @@ impl Popup {
         if let Some(sz) = self.content.resized(g, now) {
             self.resize(sz);
         }
-        let (pose, open) = self.pose(now);
+        let (pose, _open) = self.pose(now);
         let (w, full_h) = self.size;
         let h = self.content.extent().map_or(full_h, |e| e.min(full_h));
         let (mx, my) = self.inset();
@@ -1015,34 +1015,42 @@ impl Popup {
         let leaving = self.closing.map_or(0, |(tc, _)| now.saturating_sub(tc).max(1));
         let (win, hover, press) = (self.win, self.hover, self.press);
 
-        // the shadow is painted once, at rest (again when the box changes its height); its opacity follows the panel's
+        // Match the visible body, not its eventual resting rectangle. Reuse
+        // the corner/edge shadow bitmaps under the same transform as content.
+        // At rest (or on an opacity-only transition) this still paints once.
         let cards = self.content.cards();
-        if (self.shade_h - h).abs() > 0.01 || self.shade_cards != cards || (self.sh.2 > 0 && !self.shade.is_current()) {
-            self.shade_h = h;
-            self.shade_cards.clone_from(&cards);
-            self.shade_gen += 1;
-            let (sw, sh) = (self.sh.2, self.sh.3);
-            if sw > 0 {
-                let (px, py) = ((self.at.0 - self.sh.0) as f32 / s, (self.at.1 - self.sh.1) as f32 / s);
-                let rs = if cards.is_empty() { vec![Rect::new(px, py, w, h)] } else { cards.iter().map(|k| k.shift(px, py)).collect() };
-                let _ = g.paint(&mut self.shade, sw, sh, |c| {
-                    for r in &rs {
-                        c.shadow(*r, look.radius, look.shadow.dy, look.shadow.blur, look.shadow.color);
-                        c.ring(r.inset(-1.0), look.radius + 1.0, 1.0, look.ring_out);
-                    }
-                    for r in &rs {
-                        c.erase(*r, look.radius);
-                    }
-                });
+        let mut shadow_ready = true;
+        if self.sh.2 > 0 {
+            let (px, py) = ((self.at.0 - self.sh.0) as f32 / s, (self.at.1 - self.sh.1) as f32 / s);
+            let geometry = shadow_geometry(&cards, (w, h), look.radius, &pose, (px, py), (ox, oy));
+            if self.shade_geometry.as_ref() != Some(&geometry) || !self.shade.is_current() {
+                let (sw, sh) = (self.sh.2, self.sh.3);
+                shadow_ready = g.paint(&mut self.shade, sw, sh, |c| {
+                    c.transformed(geometry.origin.0, geometry.origin.1, geometry.k, geometry.dx, geometry.dy, |c| {
+                        for (r, radius) in &geometry.parts {
+                            c.shadow(*r, *radius, look.shadow.dy, look.shadow.blur, look.shadow.color);
+                            c.ring(r.inset(-1.0), *radius + 1.0, 1.0, look.ring_out);
+                        }
+                        for (r, radius) in &geometry.parts {
+                            c.erase(*r, *radius);
+                        }
+                    });
+                }).is_ok() && self.shade.is_current() && self.shade.size() == (sw, sh);
+                if shadow_ready {
+                    self.shade_geometry = Some(geometry);
+                    self.shade_gen = self.shade_gen.wrapping_add(1);
+                } else {
+                    self.shade_geometry = None;
+                }
             }
         }
 
         // the sheet that dims the screen: painted once, its opacity comes and goes with the panel
         let scrim = self.look.scrim.map(|sc| {
             if !self.scrim_done || !self.scrim.is_current() {
-                self.scrim_done = true;
                 let (sw, sh) = (self.screen.0, self.screen.1);
-                let _ = g.paint(&mut self.scrim, sw, sh, |c| c.fill(Rect::new(0.0, 0.0, sw as f32 / s, sh as f32 / s), 0.0, sc.color));
+                self.scrim_done = g.paint(&mut self.scrim, sw, sh, |c| c.fill(Rect::new(0.0, 0.0, sw as f32 / s, sh as f32 / s), 0.0, sc.color)).is_ok()
+                    && self.scrim.is_current() && self.scrim.size() == (sw, sh);
             }
             let fade = |ms: u32, t: u64| {
                 let (dur, _) = anim::timing(style::anim(), ms, 0);
@@ -1059,10 +1067,9 @@ impl Popup {
         // Freeze its last exit frame; input is already disabled while closing.
         let fade_only = self.id == Id::Search && self.closing.is_some_and(|(tc, _)|
             tc.saturating_sub(self.t0) >= u64::from(self.entry.dur.max(self.content.settle())));
-        let paint = !fade_only || !self.fade_cached;
-        self.fade_cached = fade_only;
+        let paint = !fade_only || !self.fade_cached || !self.surf.is_current();
         let Self { content, mo, cap, cap_kept, glass, surf, .. } = self;
-        if paint { let _ = g.paint(surf, win.2, win.3, |c| {
+        let painted = if paint { g.paint(surf, win.2, win.3, |c| {
             if let Some((px, (cx, cy, cw, ch))) = cap.take() {
                 *glass = c.glass(&px, cw, ch, look.blur, look.saturate).map(|p| (p, cx, cy));
                 // kept to bake the glass again after a lost device, but not a full-screen grab (15 MB held for a rare event):
@@ -1113,10 +1120,12 @@ impl Popup {
                 }
                 c.transformed(0.0, 0.0, 1.0, mx, my, |c| c.transformed(ox, oy, pose.k, pose.dx, pose.dy, |c| content.overlay(c, &mut f)));
             });
-        }); }
-
+        }).is_ok() } else { true };
+        let surface_ready = painted && surf.is_current() && surf.size() == (win.2, win.3);
+        self.fade_cached = fade_only && surface_ready;
         self.posed = Some((pose, (ox, oy)));
-        let shadow_k = if pose.clip.is_some() { open } else { pose.opacity };
+        let alpha = (255.0 * pose.opacity.clamp(0.0, 1.0)).round() as u8;
+        // Opacity of the shadow and the actual panel must agree in every frame.
         // standing still: the box (rounded), not the room around it that the motion needed; the window has no per-pixel hit test
         // (not while the content changes its size: a region set now would cut the frame that is still on its way to the screen)
         let shape = (self.closing.is_none() && at_rest(&pose) && self.content.reach() <= 0.0 && !self.content.animating(now)).then(|| {
@@ -1125,10 +1134,11 @@ impl Popup {
         });
         let shown = Shown {
             win: self.win,
-            alpha: (255.0 * pose.opacity.clamp(0.0, 1.0)).round() as u8,
+            alpha,
             shadow: self.sh,
-            shadow_alpha: (255.0 * shadow_k.clamp(0.0, 1.0)).round() as u8,
+            shadow_alpha: if self.sh.2 > 0 { alpha } else { 0 },
             shadow_gen: self.shade_gen,
+            ready: surface_ready && shadow_ready && (scrim.is_none() || self.scrim_done),
             scrim,
             shape,
             busy: self.busy(now),
@@ -1138,6 +1148,40 @@ impl Popup {
         self.last = shown;
         shown
     }
+}
+
+/// Shadow source geometry in its own padded window. Each rectangle uses
+/// the same origin, scale, translation and clip as the body's visible card.
+#[derive(Clone, Debug, PartialEq)]
+struct ShadowGeometry {
+    parts: Vec<(Rect, f32)>,
+    origin: (f32, f32),
+    k: f32,
+    dx: f32,
+    dy: f32,
+}
+fn shadow_geometry(cards: &[Rect], (w, h): (f32, f32), radius: f32, pose: &Pose, (px, py): (f32, f32), (ox, oy): (f32, f32)) -> ShadowGeometry {
+    let mut parts = Vec::new();
+    let mut push = |r: Rect, radius: f32| {
+        if r.w > 0.0 && r.h > 0.0 {
+            parts.push((r.shift(px, py), radius.max(0.0).min(r.w.min(r.h) / 2.0)));
+        }
+    };
+    if cards.is_empty() {
+        if let Some(clip) = pose.clip {
+            let x = clip.left.clamp(0.0, w);
+            let y = clip.top.clamp(0.0, h);
+            let right = (w - clip.right).clamp(0.0, w);
+            let bottom = (h - clip.bottom).clamp(0.0, h);
+            push(Rect::new(x, y, right - x, bottom - y), clip.radius);
+        } else {
+            push(Rect::new(0.0, 0.0, w, h), radius);
+        }
+    } else {
+        // The multi-card renderer masks individually, not by the panel clip.
+        for card in cards { push(*card, radius); }
+    }
+    ShadowGeometry { parts, origin: (px + ox, py + oy), k: pose.k, dx: pose.dx, dy: pose.dy }
 }
 
 /// The pose has settled (the box is where it rests, fully opaque, nothing of it clipped).

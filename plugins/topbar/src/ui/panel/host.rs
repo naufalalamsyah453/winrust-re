@@ -3,6 +3,7 @@
 use super::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_XBUTTONDOWN};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK};
 
 const OUTSIDE_CLICK: u32 = 0x8000 + 91;
 
@@ -155,6 +156,18 @@ pub(crate) fn whwnd(h: HWND) -> windows::Win32::Foundation::HWND {
     windows::Win32::Foundation::HWND(h.cast())
 }
 
+// Only the shell's own popup HWNDs are decorated by this renderer. DWM's
+// independent show/hide animation and native outer border would otherwise
+// animate a bare window as well as our already animated transparent surface.
+fn popup_dwm(window: HWND, attribute: i32, value: u32) -> bool {
+    !window.is_null() && unsafe { DwmSetWindowAttribute(window, attribute as u32, (&raw const value).cast(), 4) >= 0 }
+}
+fn custom_popup_frame(window: HWND) {
+    let _ = popup_dwm(window, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+    let _ = popup_dwm(window, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+    let _ = popup_dwm(window, DWMWA_WINDOW_CORNER_PREFERENCE, 1); // DWMWCP_DONOTROUND: renderer supplies corners
+}
+
 /// Creates the two windows. `bar` is the bar's window (kept above the panels); `notify` is called when a panel opens or
 /// closes, so the bar redraws its lit button.
 pub fn init(hi: HINSTANCE, scale: f32, bar: HWND, notify: fn()) -> bool {
@@ -215,6 +228,7 @@ pub fn init(hi: HINSTANCE, scale: f32, bar: HWND, notify: fn()) -> bool {
             hi,
             std::ptr::null(),
         );
+        for window in [panel, shadow, scrim, live] { custom_popup_frame(window); }
         gfx::through(whwnd(shadow));
         gfx::through(whwnd(scrim));
         // files dragged from a normal-rights window onto an elevated panel (the Start menu pins what is dropped on it)
@@ -272,21 +286,43 @@ pub fn open(content: Box<dyn Content>, anchor: Anchor) {
         h.popup = Some(p);
         h.shown = (0, 0, 0, 0, 0, 0);
         h.scrim_shown = 0;
-        h.frame_with(t, false);
+        // Hidden windows must already own valid, committed surfaces before
+        // any is revealed. Never show a shadow when the body failed to paint.
+        if !h.frame_with(t, false) { return; }
         let shadowed = h.popup.as_ref().is_some_and(|p| p.last().shadow.2 > 0);
-        // SAFETY: show our own windows without activating them; the panel takes the focus only when it wants the keyboard.
-        unsafe {
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            if dims {
-                SetWindowPos(h.scrim, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
-            }
-            if shadowed {
-                SetWindowPos(h.shadow, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
+        let cloaked = gfx::composing() && popup_dwm(h.panel, DWMWA_CLOAK, 1);
+        let visible = unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            SetWindowPos(h.panel, HWND_TOPMOST, 0, 0, 0, 0, flags) != 0
+        };
+        // If DWM supports cloaking, let it see the shown HWND before the
+        // body is released. The earlier checked commit also covers fallback.
+        let released = if cloaked {
+            unsafe { let _ = DwmFlush(); }
+            popup_dwm(h.panel, DWMWA_CLOAK, 0)
+        } else { true };
+        if !visible || !released {
+            h.hide();
+            if cloaked && !released { let _ = popup_dwm(h.panel, DWMWA_CLOAK, 0); }
+            return;
+        }
+        // Reveal the body first. Auxiliary windows are already painted
+        // and cannot lead it; the custom animation is driven by the timer.
+        if gfx::composing() { unsafe { let _ = DwmFlush(); } }
+        let auxiliary = unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let scrim_ok = !dims || SetWindowPos(h.scrim, h.panel, 0, 0, 0, 0, flags) != 0;
+            let shadow_ok = if shadowed {
+                SetWindowPos(h.shadow, h.panel, 0, 0, 0, 0, flags) != 0
             } else {
                 ShowWindow(h.shadow, SW_HIDE);
-            }
-            SetWindowPos(h.panel, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
-        }
+                true
+            };
+            scrim_ok && shadow_ok
+        };
+        if !auxiliary { h.hide(); return; }
+        // The sync on first reveal is not part of the entry animation.
+        if let Some(p) = h.popup.as_mut() { p.t0 = now(); }
         h.stack();
         if act && !NO_FOCUS.load(Relaxed) {
             winrust_common::fg::force(h.panel); // WM_ACTIVATE still handles keyboard and ordinary focus changes
@@ -419,38 +455,48 @@ impl Host {
         }
     }
 
-    fn frame_with(&mut self, t: u64, live: bool) {
-        let Some(p) = self.popup.as_mut() else { return };
+    fn frame_with(&mut self, t: u64, live: bool) -> bool {
+        let Some(p) = self.popup.as_mut() else { return false };
         let shown = p.frame(&mut self.gfx, t);
-        let (win, sh) = (shown.win, shown.shadow);
-        let s = whwnd(self.shadow);
-        let key = (sh.0, sh.1, sh.2, sh.3, shown.shadow_alpha, shown.shadow_gen);
-        // (a composed surface skips what it already told its window, so it is presented every frame: nothing to save, and a
-        // surface made anew after a lost device finds its way to the window)
-        if (key != self.shown || gfx::composing()) && sh.2 > 0 {
-            self.shown = key;
-            let _ = p.surfaces().1.present(s, sh.0, sh.1, shown.shadow_alpha);
-        }
-        if let Some((r, a)) = shown.scrim
-            && (a != self.scrim_shown || gfx::composing())
-        {
-            self.scrim_shown = a;
-            let _ = p.scrim_surface().present(whwnd(self.scrim), r.0, r.1, a);
-        }
-        // the window is cut to its box before the frame that shows it (and uncut before the one that moves it)
-        gfx::shape(whwnd(self.panel), shown.shape.as_ref().map(std::slice::from_ref));
-        let _ = p.surfaces().0.present(whwnd(self.panel), win.0, win.1, shown.alpha);
-        gfx::commit();
-        let done = shown.done;
-        if live && !done {
-            self.live();
-        }
-        if done {
+        // An instant exit must not submit another opaque frame before hide.
+        if shown.done || !shown.ready {
             self.hide();
-        } else {
-            self.timer(shown.busy);
-            self.pulse(shown.pulse);
+            return false;
         }
+        let (win, sh) = (shown.win, shown.shadow);
+        // Present the main body first, then its matching auxiliaries. In
+        // composition all of these go into one commit. For a layered window
+        // this order also avoids putting an empty outline on screen first.
+        gfx::shape(whwnd(self.panel), shown.shape.as_ref().map(std::slice::from_ref));
+        let mut ok = p.surfaces().0.present(whwnd(self.panel), win.0, win.1, shown.alpha);
+        let key = (sh.0, sh.1, sh.2, sh.3, shown.shadow_alpha, shown.shadow_gen);
+        if ok && (!live || key != self.shown || gfx::composing()) && sh.2 > 0 {
+            ok = p.surfaces().1.present(whwnd(self.shadow), sh.0, sh.1, shown.shadow_alpha);
+            if ok { self.shown = key; }
+        }
+        if ok && let Some((r, a)) = shown.scrim
+            && (!live || a != self.scrim_shown || gfx::composing())
+        {
+            ok = p.scrim_surface().present(whwnd(self.scrim), r.0, r.1, a);
+            if ok { self.scrim_shown = a; }
+        }
+        if ok {
+            if !live && gfx::composing() {
+                ok = gfx::commit_and_wait();
+            } else {
+                ok = gfx::commit_checked();
+            }
+        }
+        if !ok {
+            // Fail closed on a paint/present/device error; the next user
+            // open retries. Don't leave a visible detached shadow or scrim.
+            self.hide();
+            return false;
+        }
+        if live { self.live(); }
+        self.timer(shown.busy);
+        self.pulse(shown.pulse);
+        true
     }
 
     fn pulse(&mut self, ms: u32) {
@@ -478,7 +524,7 @@ impl Host {
             unsafe { UnhookWindowsHookEx(self.outside_hook) };
             self.outside_hook = std::ptr::null_mut();
         }
-        let had = self.popup.take().is_some(); // its surfaces go off the windows' visuals with it
+        let had = self.popup.is_some();
         (self.lent, self.under) = (None, 0);
         if tipped {
             super::tip::hide();
@@ -488,10 +534,13 @@ impl Host {
         self.thumbs.clear();
         // SAFETY: hiding our own windows.
         unsafe {
-            ShowWindow(self.panel, SW_HIDE);
             ShowWindow(self.shadow, SW_HIDE);
             ShowWindow(self.scrim, SW_HIDE);
+            ShowWindow(self.panel, SW_HIDE);
+            if had && gfx::composing() { let _ = DwmFlush(); }
         }
+        // Detach the visuals only after the HWNDs are hidden.
+        self.popup = None;
         if had {
             gfx::commit();
             gfx::trim(); // a closed panel gives its GPU memory back

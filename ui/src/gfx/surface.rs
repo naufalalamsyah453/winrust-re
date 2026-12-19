@@ -260,20 +260,25 @@ impl Surface {
         unsafe {
             let id = c.surf.as_raw() as usize;
             if tgt.content != id {
-                ok &= tgt.visual.SetContent(&c.surf).is_ok();
-                tgt.content = id;
+                let bound = tgt.visual.SetContent(&c.surf).is_ok();
+                if bound { tgt.content = id; }
+                ok &= bound;
             }
             if tgt.opacity != alpha {
-                ok &= tgt.visual.SetOpacity2(f32::from(alpha) / 255.0).is_ok();
-                tgt.opacity = alpha;
+                let faded = tgt.visual.SetOpacity2(f32::from(alpha) / 255.0).is_ok();
+                if faded { tgt.opacity = alpha; }
+                ok &= faded;
             }
             let rect = (x, y, c.w, c.h);
             if tgt.rect != rect {
-                let _ = SetWindowPos(hwnd, None, x, y, c.w, c.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
-                tgt.rect = rect;
+                let moved = SetWindowPos(hwnd, None, x, y, c.w, c.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW).is_ok();
+                if moved { tgt.rect = rect; }
+                ok &= moved;
             }
         }
-        c.bound.set(Some(key));
+        // Record only successful content binding; even if another aspect
+        // failed, dropping this surface must correctly detach its visual.
+        if tgt.content == c.surf.as_raw() as usize { c.bound.set(Some(key)); }
         ok
     }
 }
