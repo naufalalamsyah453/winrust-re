@@ -225,7 +225,7 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 enum ShareEdit{Create(TextField),Remove(shares::Share)}
-enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),AllowScope(acl::Edit),AllowConfirm(acl::Edit),DenyReview(acl::DenyEdit),DenyScope(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveChoice,EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize},PropagationLoading,PropagationError(String),Propagation{report:acl::PropagationReport,page:usize},PropagationConfirm{report:acl::PropagationReport,page:usize},PropagationApplying{total:usize},PropagationResult(Result<acl::PropagationOutcome,String>)}
+enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),AllowScope(acl::Edit),AllowConfirm(acl::Edit),DenyReview(acl::DenyEdit),DenyScope(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveChoice,EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize},PropagationLoading,PropagationError(String),Propagation{report:acl::PropagationReport,page:usize},PropagationConfirm{report:acl::PropagationReport,page:usize},PropagationApplying{total:usize,deny:bool},PropagationResult(Result<acl::PropagationOutcome,String>)}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 type EffectiveLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::AccessReport,String>>>>;
 type PropagationLookup=(std::sync::Arc<std::sync::atomic::AtomicBool>,std::sync::Arc<std::sync::Mutex<Option<Result<acl::PropagationReport,String>>>>);
@@ -508,7 +508,7 @@ impl Props{
     fn launch_propagation_apply(&mut self,cx:&mut Cx){
         if self.propagation_apply_lookup.is_some(){return}
         let Some(AclState::PropagationConfirm{report,..})=self.acl_edit.take()else{return};
-        let total=report.apply_count();
+        let total=report.apply_count();let deny=report.rule.is_deny();
         if total==0{self.acl_edit=Some(AclState::Propagation{report,page:0});cx.invalidate();return}
         self.stop_scan();
         let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -524,7 +524,7 @@ impl Props{
             unsafe{windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as *mut _,ACL_PROPAGATION_APPLY_MESSAGE,0,0);}
         });
         match spawned{
-            Ok(_)=>{self.propagation_apply_lookup=Some((cancel,count,slot));self.acl_edit=Some(AclState::PropagationApplying{total});}
+            Ok(_)=>{self.propagation_apply_lookup=Some((cancel,count,slot));self.acl_edit=Some(AclState::PropagationApplying{total,deny});}
             Err(e)=>{self.acl_edit=Some(AclState::PropagationResult(Err(format!("Could not start Apply: {e}"))));}
         }
         cx.invalidate();
@@ -986,26 +986,32 @@ impl App for Props{
             return
         }
         if let Some(AclState::PropagationConfirm{report,..})=&self.acl_edit{
-            c.text_fit("Apply Allow to existing children?",Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
-            c.text_fit(&label(&self.path),Rect::new(16.0,52.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
-            c.text_fit(&format!("{} missing rules · {}",report.apply_count(),report.scope()),Rect::new(16.0,80.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
-            c.text_fit(&format!("Allow mask 0x{:08X}",report.rule.mask),Rect::new(16.0,106.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+            let deny=report.rule.is_deny();
+            c.text_fit(if deny{"Apply Deny to existing children?"}else{"Apply Allow to existing children?"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(&label(&self.path),Rect::new(16.0,48.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            if let Some(account)=&report.deny_account{
+                c.text_fit(&format!("Verified user: {}",account.name),Rect::new(16.0,71.0,w-32.0,22.0),Font::new(12.0,500),look::T1,Align::Start);
+            }
+            c.text_fit(&format!("{} missing rules · {}",report.apply_count(),report.scope()),Rect::new(16.0,94.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(&format!("{} mask 0x{:08X}",if deny{"Deny"}else{"Allow"},report.rule.mask),Rect::new(16.0,117.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
             for (i,line) in report.rule.sid.as_bytes().chunks(48).take(2).enumerate(){
-                c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,134.0+i as f32*20.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
+                c.text_fit(std::str::from_utf8(line).unwrap_or("Unsupported SID"),Rect::new(16.0,137.0+i as f32*20.0,w-32.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
             }
             c.fill(Rect::new(12.0,184.0,w-24.0,118.0),8.0,look::CARD);
-            for (i,line) in ["This can grant access to existing files and folders.","Only the reviewed missing Allow will be added.","The original folder and unrelated rules stay unchanged.","Changed or blocked permissions stop the operation."].iter().enumerate(){
+            let lines=if deny{["This can remove the selected user's access.","Only the reviewed missing Deny will be added.","Operator access is checked; S4U is an estimate.","Blocked or changed permissions stop the operation."]}
+                else{["This can grant access to existing files and folders.","Only the reviewed missing Allow will be added.","The original folder and unrelated rules stay unchanged.","Changed or blocked permissions stop the operation."]};
+            for (i,line) in lines.iter().enumerate(){
                 c.text_fit(line,Rect::new(20.0,190.0+i as f32*25.0,w-40.0,24.0),Font::new(12.0,400),look::T1,Align::Start);
             }
             c.text_fit("Windows does not provide an atomic tree ACL write.",Rect::new(16.0,316.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             c.text_fit("Partial changes may remain if stopped; no automatic undo.",Rect::new(16.0,340.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
             button(c,f,ACL_PROPAGATION_BACK,Rect::new(16.0,h-46.0,96.0,30.0),"Back",Kind::Quiet);
-            button(c,f,ACL_PROPAGATION_CONFIRM,Rect::new(w-156.0,h-46.0,140.0,30.0),"Apply Allow",Kind::Accent);
+            button(c,f,ACL_PROPAGATION_CONFIRM,Rect::new(w-156.0,h-46.0,140.0,30.0),if deny{"Apply Deny"}else{"Apply Allow"},Kind::Accent);
             return
         }
-        if let Some(AclState::PropagationApplying{total})=&self.acl_edit{
+        if let Some(AclState::PropagationApplying{total,deny})=&self.acl_edit{
             let (cancelled,done)=self.propagation_apply_lookup.as_ref().map_or((false,0),|(c,n,_)|(c.load(std::sync::atomic::Ordering::Relaxed),n.load(std::sync::atomic::Ordering::Relaxed)));
-            c.text_fit(if cancelled{"Stopping after current item…"}else{"Applying reviewed Allow…"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit(if cancelled{"Stopping after current item…"}else if *deny{"Applying reviewed Deny…"}else{"Applying reviewed Allow…"},Rect::new(16.0,10.0,w-32.0,36.0),Font::new(20.0,600),look::T1,Align::Start);
             c.text_fit(&format!("{done} / {total} writes verified"),Rect::new(16.0,70.0,w-32.0,28.0),look::BODY,look::T1,Align::Start);
             c.fill(Rect::new(16.0,106.0,w-32.0,8.0),4.0,look::CARD);
             if done>0{c.fill(Rect::new(16.0,106.0,(w-32.0)*done as f32/(*total).max(1) as f32,8.0),4.0,look::T1);}
@@ -1016,7 +1022,7 @@ impl App for Props{
         }
         if let Some(AclState::PropagationResult(result))=&self.acl_edit{
             let (title,summary,detail)=match result{
-                Ok(outcome)=>(if outcome.failure.is_some(){"Apply stopped or incomplete"}else{"Allow permissions applied"},
+                Ok(outcome)=>(if outcome.failure.is_some(){"Apply stopped or incomplete"}else if outcome.deny{"Deny permissions applied"}else{"Allow permissions applied"},
                     format!("{} / {} writes verified",outcome.verified.len(),outcome.total),
                     outcome.failure.clone().unwrap_or_else(||"Final tree recheck passed.".into())),
                 Err(error)=>("Apply not started","No writes attempted".into(),error.clone()),

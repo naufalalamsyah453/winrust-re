@@ -1,6 +1,6 @@
 //! Bounded native discretionary ACL inspection and single-entry add/edit/remove.
 //! Owner, inheritance, direct folder edits and narrowly reviewed recursive Allow are permission-checked.
-//! Recursive Deny and broader propagation remain preview-only.
+//! Recursive Deny is restricted to the verified ordinary-user flow; unsupported plans remain preview-only.
 use super::{Rows, row, principal, wide_os};
 use std::{fs::{File, OpenOptions}, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}, path::{Path,PathBuf}};
 use windows_sys::Win32::{
@@ -1348,12 +1348,13 @@ pub(super) struct PropagationRow{pub(super) path:String,pub(super) status:Propag
 pub(super) struct PropagationReport{
     pub(super) rule:Ace,pub(super) rows:Vec<PropagationRow>,pub(super) partial:bool,
     root:PathBuf,expected:Snapshot,plan:Result<Vec<Option<Vec<u8>>>,String>,
+    pub(super) deny_account:Option<Account>,deny_error:Option<String>,
 }
 impl PropagationReport{
     pub(super) fn pages(&self)->usize{self.rows.len().div_ceil(3).max(1)}
     pub(super) fn scope(&self)->&'static str{folder_scope_label(self.rule.flags).unwrap_or("Unsupported")}
     pub(super) fn apply_count(&self)->usize{self.plan.as_ref().map_or(0,|p|p.iter().filter(|v|v.is_some()).count())}
-    pub(super) fn apply_note(&self)->&str{match &self.plan{Ok(_)=>"Eligible Allow plan. Confirm before writing.",Err(e)=>e}}
+    pub(super) fn apply_note(&self)->&str{match &self.plan{Ok(_) if self.rule.kind==1=>"Verified user Deny plan. Confirm before writing.",Ok(_)=>"Eligible Allow plan. Confirm before writing.",Err(e)=>e}}
     pub(super) fn summary(&self)->String{
         let count=|s|self.rows.iter().filter(|r|r.status==s).count();
         let candidate=count(PropagationStatus::Candidate);let matching=count(PropagationStatus::Matching);
@@ -1364,6 +1365,7 @@ impl PropagationReport{
         let mut text=format!("Read-only existing-children preview\r\n{} SID {} · mask 0x{:08X} · {}\r\n{}\r\n{}\r\nNo ACLs changed. Matches do not prove provenance. Candidates require revalidation.\r\n",
             if self.rule.kind==0{"Allow"}else{"Deny"},self.rule.sid,self.rule.mask,self.scope(),self.summary(),
             if self.partial{"Partial coverage: blocked branches or scan limit."}else{"No blocked branches or scan limit encountered."});
+        if let Some(account)=&self.deny_account{text.push_str(&format!("Verified Deny account: {} · {}\r\n",account.name,account.sid));}
         text.push_str(&format!("Apply review: {}\r\n",self.apply_note()));
         for row in &self.rows{
             text.push_str(&format!("{} | {} | {}\r\n",row.path,row.status.label(),row.flags.map_or_else(||"—".into(),|f|format!("Flags 0x{f:02X}"))));
@@ -1463,26 +1465,200 @@ fn preview_propagation_limited(path:&Path,expected:&Snapshot,rule:&Ace,
         !expected.acl.as_ref().is_some_and(|a|deny_acl_supported(a,true)){
         return Err("Select one saved, unambiguous, supported inheritable Allow or Deny rule.".into())
     }
+    // Account/S4U resolution may contact the domain; do it before locking
+    // the directory. An unavailable identity still permits read-only preview.
+    let deny_guard=(rule.kind==1).then(||RecursiveDenyGuard::new(rule,expected));
+    propagation_cancelled(cancel)?;
     let (root,live,_locks)=super::versions::target(path)?;
     let file=open(&root.path,false)?;
     if identity(&live)?!=expected.identity||!expected.same(&snapshot(&file)?){
         return Err("Folder identity or ACL changed. Refresh Properties.".into())
     }
-    let mut report=PropagationReport{rule:rule.clone(),rows:Vec::new(),partial:false,root:root.path.clone(),expected:expected.clone(),plan:Err("Preview not complete.".into())};
+    let (deny_account,deny_error)=match &deny_guard{
+        Some(Ok(guard))=>(Some(guard.account.clone()),None),
+        Some(Err(error))=>(None,Some(error.clone())),
+        None=>(None,None),
+    };
+    let mut report=PropagationReport{rule:rule.clone(),rows:Vec::new(),partial:false,root:root.path.clone(),expected:expected.clone(),plan:Err("Preview not complete.".into()),deny_account,deny_error};
     propagation_scan_dir(&root,&root.path,rule.flags,1,limit.min(PROPAGATION_LIMIT),&mut report,cancel)?;
     propagation_cancelled(cancel)?;
     if !expected.same(&snapshot(&file)?){return Err("Folder ACL changed during preview. Refresh Properties.".into())}
-    report.plan=propagation_plan(&report);
+    report.plan=match propagation_plan(&report){
+        Ok(plans)=>match deny_guard{
+            Some(Ok(guard))=>guard.check_plan(&report,&plans,cancel).map(|_|plans),
+            Some(Err(error))=>Err(error),
+            None=>Ok(plans),
+        },
+        Err(error)=>Err(error),
+    };
+    propagation_cancelled(cancel)?;
     Ok(report)
 }
 
 
+
+// Stronger recursive Deny requires a freshly reverse-resolved ordinary
+// user, not a group or merely a syntactically valid SID. Refuse ambiguous
+// or unavailable S4U group information rather than guessing membership.
+fn recursive_deny_account(sid:&str)->Result<Account,String>{
+    use windows_sys::Win32::Security::LookupAccountSidW;
+    if !ordinary_user_sid(sid){return Err("Recursive Deny requires an ordinary Windows user.".into())}
+    let bytes=sid_bytes(sid).ok_or("Invalid user SID.")?;
+    let mut aligned=vec![0u32;bytes.len().div_ceil(4)];
+    unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),aligned.as_mut_ptr().cast::<u8>(),bytes.len());}
+    let mut name=[0u16;512];let mut name_len=name.len()as u32;
+    let mut domain=[0u16;512];let mut domain_len=domain.len()as u32;let mut usage=0;
+    if unsafe{LookupAccountSidW(std::ptr::null(),aligned.as_mut_ptr().cast(),name.as_mut_ptr(),&mut name_len,domain.as_mut_ptr(),&mut domain_len,&mut usage)}==0||
+        account_kind(usage)!=Some("User"){
+        return Err("Recursive Deny requires an exactly resolved ordinary user, not an unknown SID or group.".into())
+    }
+    let name=account_text(&name).filter(|n|!n.is_empty()).ok_or("Unsupported user name.")?;
+    let domain=account_text(&domain).filter(|d|!d.is_empty()).ok_or("User domain unavailable.")?;
+    let account=resolve_account(&format!("{domain}\\{name}"))?;
+    if account.sid!=sid||!deny_account_candidate(&account){return Err("User SID/type changed during verification.".into())}
+    Ok(account)
+}
+fn protected_deny_group(sid:&str)->bool{
+    // Include deny-only memberships: an administrative account with a
+    // filtered token must not be treated as a confirmed ordinary user.
+    if matches!(sid,"S-1-5-114"|"S-1-5-32-544"|"S-1-5-32-548"|"S-1-5-32-549"|"S-1-5-32-550"|"S-1-5-32-551"|"S-1-5-32-552"|"S-1-5-32-578"){return true}
+    if let Some(rest)=sid.strip_prefix("S-1-5-21-"){
+        let parts:Vec<_>=rest.split('-').collect();
+        if parts.len()==4{return matches!(parts[3],"498"|"512"|"516"|"518"|"519"|"520"|"521"|"526"|"527")}
+    }
+    false
+}
+fn deny_group_check(context:&NamedAccessContext)->Result<(),String>{
+    use windows_sys::Win32::Security::{TOKEN_GROUPS,SID_AND_ATTRIBUTES};
+    use windows_sys::Win32::Security::Authorization::AuthzContextInfoGroupsSids;
+    let mut len=0u32;
+    unsafe{AuthzGetInformationFromContext(context.client.0,AuthzContextInfoGroupsSids,0,&mut len,std::ptr::null_mut());}
+    let start=std::mem::offset_of!(TOKEN_GROUPS,Groups);
+    if (len as usize)<start||len>1_048_576{return Err("User group information unavailable or too large.".into())}
+    let mut data=vec![0usize;(len as usize).div_ceil(size_of::<usize>())];
+    let capacity=len;
+    if unsafe{AuthzGetInformationFromContext(context.client.0,AuthzContextInfoGroupsSids,capacity,&mut len,data.as_mut_ptr().cast())}==0||
+        len>capacity||(len as usize)<start{return Err("Cannot verify the user's group membership.".into())}
+    let n=unsafe{*data.as_ptr().cast::<u32>()}as usize;
+    let end=start.checked_add(n.checked_mul(size_of::<SID_AND_ATTRIBUTES>()).ok_or("Invalid group count.")?).ok_or("Invalid group buffer.")?;
+    if end>len as usize{return Err("Invalid group buffer.".into())}
+    let base=data.as_ptr() as usize;
+    let limit=base+len as usize;
+    let groups=unsafe{std::slice::from_raw_parts(data.as_ptr().cast::<u8>().add(start).cast::<SID_AND_ATTRIBUTES>(),n)};
+    for group in groups{
+        let ptr=group.Sid as usize;
+        if ptr<base||ptr.checked_add(8).is_none_or(|end|end>limit){return Err("User group SID outside the reviewed buffer.".into())}
+        let count=unsafe{*group.Sid.cast::<u8>().add(1)}as usize;
+        if count>15||ptr.checked_add(8+4*count).is_none_or(|end|end>limit){return Err("Invalid user group SID.".into())}
+        let sid=descriptor_sid(group.Sid).ok_or("Unsupported user group SID.")?;
+        if protected_deny_group(&sid){return Err("Recursive Deny is unavailable for administrator/operator group members.".into())}
+    }
+    Ok(())
+}
+fn recursive_deny_eligible(snapshot:&Snapshot,sid:&str,operator:&str)->bool{
+    ordinary_user_sid(sid)&&sid!=operator&&snapshot.owner_sid.as_deref().is_some_and(|owner|owner!=sid)&&
+        snapshot.group_sid.as_deref().is_some_and(|group|group!=sid)&&effective_supported(snapshot)&&
+        snapshot.entries.iter().all(|a|concrete_scope_sid(&a.sid))
+}
+// Construct a temporary owner/group/DACL descriptor solely for AccessCheck.
+// Every SID and ACE is standard; round-trip exact ACL bytes/order before use.
+// This does not set an object's security descriptor or enable privileges.
+fn propagation_access_descriptor(snapshot:&Snapshot,bytes:&[u8])->Result<Local,String>{
+    use windows_sys::Win32::Security::{GetSecurityDescriptorDacl,GetSecurityDescriptorOwner,GetSecurityDescriptorGroup,
+        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW};
+    let owner=snapshot.owner_sid.as_ref().filter(|s|sid_bytes(s).is_some()).ok_or("Owner SID unavailable.")?;
+    let group=snapshot.group_sid.as_ref().filter(|s|sid_bytes(s).is_some()).ok_or("Primary group SID unavailable.")?;
+    let mut sddl=format!("O:{owner}G:{group}D:");
+    if snapshot.control&DACL_PROTECTED!=0{sddl.push('P');}
+    let list=entries(bytes).ok_or("Invalid reviewed ACL.")?;
+    for ace in list{
+        if !matches!(ace.kind,0|1)||ace.flags&!0x1f!=0||ace.mask&!0x001f01ff!=0||!concrete_scope_sid(&ace.sid){
+            return Err("Unsupported access rule in Deny preflight.".into())
+        }
+        let mut flags=String::new();
+        for (bit,flag) in [(1,"OI"),(2,"CI"),(4,"NP"),(8,"IO"),(16,"ID")]{if ace.flags&bit!=0{flags.push_str(flag)}}
+        sddl.push_str(&format!("({};{};0x{:08X};;;{})",if ace.kind==0{"A"}else{"D"},flags,ace.mask,ace.sid));
+    }
+    let wide=winrust_common::wide(&sddl);let mut sd=std::ptr::null_mut();
+    if unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(),SDDL_REVISION_1,&mut sd,std::ptr::null_mut())}==0||sd.is_null(){
+        return Err("Windows could not build the read-only access-check descriptor.".into())
+    }
+    let local=Local(sd.cast());
+    let mut observed_owner=std::ptr::null_mut();let mut observed_group=std::ptr::null_mut();let mut observed_acl=std::ptr::null_mut();
+    let(mut present,mut defaulted)=(0,0);
+    unsafe{
+        if GetSecurityDescriptorOwner(sd,&mut observed_owner,&mut defaulted)==0||
+            GetSecurityDescriptorGroup(sd,&mut observed_group,&mut defaulted)==0||
+            GetSecurityDescriptorDacl(sd,&mut present,&mut observed_acl,&mut defaulted)==0||
+            present==0||observed_acl.is_null()||IsValidAcl(observed_acl)==0||
+            descriptor_sid(observed_owner).as_deref()!=Some(owner.as_str())||descriptor_sid(observed_group).as_deref()!=Some(group.as_str()){
+            return Err("Read-only access-check descriptor has different owner, group or DACL.".into())
+        }
+        let observed=std::slice::from_raw_parts(observed_acl.cast::<u8>(),(*observed_acl).AclSize as usize).to_vec();
+        if !same_acl(&Some(observed),&Some(bytes.to_vec())){return Err("Access-check descriptor did not preserve the reviewed ACL.".into())}
+    }
+    Ok(local)
+}
+struct RecursiveDenyGuard{account:Account,named:NamedAccessContext,operator:String}
+impl RecursiveDenyGuard{
+    fn new(rule:&Ace,root:&Snapshot)->Result<Self,String>{
+        if rule.kind!=1||!rule.editable_folder_deny(){return Err("Unsupported Deny rule.".into())}
+        let (_token,operator)=current_access_token()?;
+        if !recursive_deny_eligible(root,&rule.sid,&operator){return Err("Recursive Deny blocked for the operator, owner, primary group or unsupported ACL.".into())}
+        let account=recursive_deny_account(&rule.sid)?;
+        let named=NamedAccessContext::from_account(&account)?;
+        deny_group_check(&named)?;
+        Ok(Self{account,named,operator})
+    }
+    fn check_item(&self,snapshot:&Snapshot,planned:Option<&[u8]>,rule:&Ace,flags:u8)->Result<(),String>{
+        if !recursive_deny_eligible(snapshot,&rule.sid,&self.operator){
+            return Err("Selected user is an ineligible owner/group/operator or ACL is unsupported.".into())
+        }
+        let Some(planned)=planned else{return Ok(())};
+        let (token,operator)=current_access_token()?;
+        if operator!=self.operator{return Err("WinRust process account changed during Deny review.".into())}
+        let old=propagation_access_descriptor(snapshot,snapshot.acl.as_deref().ok_or("No DACL.")?)?;
+        let new=propagation_access_descriptor(snapshot,planned)?;
+        // No actual impersonation: current-token evaluation must retain all
+        // tested rights, including ordinary READ_CONTROL and WRITE_DAC.
+        for (mask,label) in effective_rights(snapshot.identity.attributes&0x10!=0){
+            let before=check_access_bit(&old,&token,mask)?;
+            let after=check_access_bit(&new,&token,mask)?;
+            if before!=after||matches!(mask,READ_CONTROL|WRITE_DAC)&&after!=(true,false){
+                return Err(format!("Recursive Deny could change operator access ({label})."))
+            }
+        }
+        // Inherit-only entries must not be treated as effective denials on
+        // containers. For effective entries require the selected bits to be
+        // denied in the S4U estimate; this is not a real logon-token guarantee.
+        if flags&8==0{
+            for (mask,_) in effective_rights(snapshot.identity.attributes&0x10!=0){
+                if rule.mask&mask!=0&&self.named.check(&new,mask)?.0{
+                    return Err("A preceding rule still grants a selected denied right in the S4U estimate.".into())
+                }
+            }
+        }
+        Ok(())
+    }
+    fn check_plan(&self,report:&PropagationReport,plans:&[Option<Vec<u8>>],cancel:&std::sync::atomic::AtomicBool)->Result<(),String>{
+        for (row,plan) in report.rows.iter().zip(plans){
+            propagation_cancelled(cancel)?;
+            if row.status==PropagationStatus::OutOfScope{continue}
+            let review=row.review.as_ref().ok_or("Missing reviewed child.")?;
+            let flags=row.flags.ok_or("Missing inherited flags.")?;
+            self.check_item(&review.expected,plan.as_deref(),&report.rule,flags)
+                .map_err(|e|format!("Deny blocked at {}: {e}",row.path))?;
+        }
+        Ok(())
+    }
+}
+
 // Derive the complete expected inherited suffix from the reviewed immediate
 // parent. Preserve all of the child's current direct and unrelated inherited
 // ACE bytes. A candidate is writable only if exactly the selected standard
-// Allow is missing in this exact order. Do not infer or repair other origins.
+// rule is missing in this exact order. Do not infer or repair other origins.
 fn propagation_child_plan(child:&[u8],parent:&[u8],rule:&Ace,flags:u8,folder:bool,status:PropagationStatus)->Option<Vec<u8>>{
-    if rule.kind!=0||!deny_acl_supported(child,folder)||!deny_acl_supported(parent,true){return None}
+    if !matches!(rule.kind,0|1)||!deny_acl_supported(child,folder)||!deny_acl_supported(parent,true){return None}
     let direct_end=insertion_offset(child,folder)?;
     let actual=child.get(direct_end..used_end(child)?)?;
     let mut inherited=Vec::new();
@@ -1513,7 +1689,9 @@ fn propagation_child_plan(child:&[u8],parent:&[u8],rule:&Ace,flags:u8,folder:boo
     }
 }
 fn propagation_plan(report:&PropagationReport)->Result<Vec<Option<Vec<u8>>>,String>{
-    if report.rule.kind!=0{return Err("Recursive Deny is preview-only.".into())}
+    if report.rule.kind==1&&report.deny_account.as_ref().is_none_or(|a|a.sid!=report.rule.sid||!deny_account_candidate(a)){
+        return Err(report.deny_error.clone().unwrap_or_else(||"Recursive Deny user verification unavailable.".into()))
+    }
     if report.partial{return Err("Apply blocked: preview coverage is incomplete.".into())}
     let mut parents=std::collections::BTreeMap::new();
     parents.insert(report.root.clone(),report.expected.acl.clone().ok_or("Root DACL unavailable.")?);
@@ -1532,16 +1710,16 @@ fn propagation_plan(report:&PropagationReport)->Result<Vec<Option<Vec<u8>>>,Stri
         if row.status==PropagationStatus::Candidate{plans.push(Some(planned));count+=1;}
         else{plans.push(None);}
     }
-    if count==0{return Err("No missing eligible Allow rules to apply.".into())}
+    if count==0{return Err("No missing eligible rules to apply.".into())}
     Ok(plans)
 }
 struct PropagationHandle{review:PropagationReview,file:File,_live:File,planned:Option<Vec<u8>>,current:Snapshot}
 pub(super) struct PropagationOutcome{
-    pub(super) total:usize,pub(super) verified:Vec<String>,pub(super) failure:Option<String>,pub(super) uncertain:Option<String>,
+    pub(super) total:usize,pub(super) verified:Vec<String>,pub(super) failure:Option<String>,pub(super) uncertain:Option<String>,pub(super) deny:bool,
 }
 impl PropagationOutcome{
     pub(super) fn copy_text(&self)->String{
-        let mut text=format!("Recursive Allow apply\r\nVerified writes: {} / {}\r\n",self.verified.len(),self.total);
+        let mut text=format!("Recursive {} apply\r\nVerified writes: {} / {}\r\n",if self.deny{"Deny"}else{"Allow"},self.verified.len(),self.total);
         if let Some(error)=&self.failure{text.push_str(&format!("Stopped: {error}\r\n"));}
         if let Some(path)=&self.uncertain{text.push_str(&format!("Write/result uncertain: {path}\r\n"));}
         for path in &self.verified{text.push_str(&format!("Verified at write: {path}\r\n"));}
@@ -1598,10 +1776,17 @@ pub(super) fn apply_propagation(report:&PropagationReport,cancel:&std::sync::ato
     propagation_cancelled(cancel)?;
     if report.apply_count()==0{return Err(report.apply_note().into())}
     let fresh=preview_propagation(&report.root,&report.expected,&report.rule,cancel)?;
-    if !propagation_same_rows(report,&fresh)||fresh.apply_count()!=report.apply_count(){
+    if !propagation_same_rows(report,&fresh)||fresh.apply_count()!=report.apply_count()||fresh.deny_account!=report.deny_account{
         return Err("Tree or ACL changed after preview. No writes attempted; preview again.".into())
     }
     let plans=fresh.plan.as_ref().map_err(|e|e.clone())?;
+    let deny_guard=if fresh.rule.kind==1{
+        let guard=RecursiveDenyGuard::new(&fresh.rule,&fresh.expected)?;
+        if fresh.deny_account.as_ref()!=Some(&guard.account){return Err("Deny user identity changed after preview.".into())}
+        guard.check_plan(&fresh,plans,cancel)?;
+        Some(guard)
+    }else{None};
+    propagation_cancelled(cancel)?;
     let (root,root_live,_root_locks)=super::versions::target(&fresh.root)?;
     let root_file=open(&root.path,false)?;
     if root.path!=fresh.root||identity(&root_live)?!=fresh.expected.identity||!fresh.expected.same(&snapshot(&root_file)?){
@@ -1629,7 +1814,7 @@ pub(super) fn apply_propagation(report:&PropagationReport,cancel:&std::sync::ato
     for h in &handles{propagation_cancelled(cancel)?;propagation_check_handle(h)?;}
     if !fresh.expected.same(&snapshot(&root_file)?){return Err("Root ACL changed during preflight.".into())}
     propagation_cancelled(cancel)?;
-    let mut outcome=PropagationOutcome{total:fresh.apply_count(),verified:Vec::new(),failure:None,uncertain:None};
+    let mut outcome=PropagationOutcome{total:fresh.apply_count(),verified:Vec::new(),failure:None,uncertain:None,deny:fresh.rule.kind==1};
     for i in 0..handles.len(){
         if handles[i].planned.is_none(){continue}
         let mut attempted=false;
@@ -1644,6 +1829,11 @@ pub(super) fn apply_propagation(report:&PropagationReport,cancel:&std::sync::ato
                 parent=path.parent();
             }
             propagation_check_handle(&handles[i])?;
+            if let Some(guard)=&deny_guard{
+                guard.check_item(&handles[i].current,handles[i].planned.as_deref(),&fresh.rule,fresh.rows[i].flags.ok_or("Missing reviewed Deny flags.")?)?;
+                propagation_check_handle(&handles[i])?;
+            }
+            propagation_cancelled(cancel)?;
             propagation_write(&mut handles[i],&mut attempted)
         })();
         if let Err(error)=result{
@@ -1711,8 +1901,22 @@ mod tests {
         assert!(propagation_child_plan(&wrong_order,&parent,&rule,0x10,false,PropagationStatus::Matching).is_none());
         let mut deny=rule.clone();deny.kind=1;
         assert!(propagation_child_plan(&child,&parent,&deny,0x10,false,PropagationStatus::Candidate).is_none());
+        let deny_parent=make(&[(1,3,128,21),(0,0x13,129,20)]);
+        let deny_expected=make(&[(0,0,1,23),(1,0x10,128,21),(0,0x10,129,20)]);
+        assert_eq!(propagation_child_plan(&child,&deny_parent,&deny,0x10,false,PropagationStatus::Candidate),Some(deny_expected.clone()));
+        assert_eq!(propagation_child_plan(&deny_expected,&deny_parent,&deny,0x10,false,PropagationStatus::Matching),Some(deny_expected));
+        assert!(propagation_child_plan(&wrong,&deny_parent,&deny,0x10,false,PropagationStatus::Candidate).is_none());
     }
 
+
+    #[test] fn recursive_deny_rejects_protected_identities_and_group_codes(){
+        for sid in ["S-1-5-32-544","S-1-5-114","S-1-5-32-551","S-1-5-21-1-2-3-512","S-1-5-21-1-2-3-519"]{
+            assert!(protected_deny_group(sid));
+        }
+        for sid in ["S-1-5-32-545","S-1-5-21-1-2-3-513","S-1-5-21-1-2-3-1100"]{assert!(!protected_deny_group(sid));}
+        assert!(recursive_deny_account("S-1-5-32-544").is_err());
+        assert!(recursive_deny_account("S-1-5-18").is_err());
+    }
     #[test] fn real_ntfs_recursive_allow_apply_guards_and_reports_partial_writes(){
         use windows_sys::Win32::Security::{GetSecurityDescriptorDacl,Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW};
         let root=std::env::temp_dir().join(format!("wr-props-propagation-apply-{}",std::process::id()));
@@ -1743,6 +1947,20 @@ mod tests {
         add.save().unwrap();drop(add);
         let expected=inspect(&folder).unwrap();
         let rule=expected.entries.iter().find(|a|a.sid==sid).unwrap().clone();
+        // The temporary descriptor round-trips the actual ACL and returns
+        // the same current-token access decisions without changing the file.
+        let (observed,actual_sd)=read_security(&open(&folder,false).unwrap()).unwrap();
+        let constructed=propagation_access_descriptor(&observed,observed.acl.as_deref().unwrap()).unwrap();
+        let (token,operator)=current_access_token().unwrap();
+        for (mask,_) in effective_rights(true){
+            assert_eq!(check_access_bit(&actual_sd,&token,mask).unwrap(),check_access_bit(&constructed,&token,mask).unwrap());
+        }
+        assert!(!recursive_deny_eligible(&observed,&operator,&operator));
+        let mut protected=observed.clone();protected.owner_sid=Some(sid.into());
+        assert!(!recursive_deny_eligible(&protected,sid,&operator));
+        protected.owner_sid=observed.owner_sid.clone();protected.group_sid=Some(sid.into());
+        assert!(!recursive_deny_eligible(&protected,sid,&operator));
+        assert!(recursive_deny_eligible(&observed,sid,&operator));
         let fresh_file=folder.join("already-inherited.txt");std::fs::write(&fresh_file,b"future").unwrap();
         let input_paths=[&sub,&child,&nested,&fresh_file];
         let before:Vec<_>=input_paths.iter().map(|p|inspect(p).unwrap()).collect();
@@ -2457,6 +2675,15 @@ mod tests {
         let first_file_acl=inspect(&first_file).unwrap();let first_sub_acl=inspect(&first_sub).unwrap();
         assert!(first_file_acl.entries.iter().any(|a|a.sid==account.sid&&a.kind==1&&a.flags==0x10&&a.mask==2));
         assert!(first_sub_acl.entries.iter().any(|a|a.sid==account.sid&&a.kind==1&&a.flags==0x13&&a.mask==2));
+        // A syntactically valid fixture SID is not sufficient for recursive
+        // Deny. No alternate Windows account is created by this CI fixture.
+        let cancel=std::sync::atomic::AtomicBool::new(false);
+        let preview=preview_propagation(&folder,&added,&added.entries[index],&cancel).unwrap();
+        assert!(!preview.partial);assert_eq!(preview.rows.len(),5);
+        assert_eq!(preview.apply_count(),0);assert!(preview.deny_account.is_none());
+        assert!(apply_propagation(&preview,&cancel,|_|panic!("Unresolved SID must not write")).is_err());
+        check_unchanged();assert!(added.same(&inspect(&folder).unwrap()));
+        assert!(first_file_acl.same(&inspect(&first_file).unwrap()));assert!(first_sub_acl.same(&inspect(&first_sub).unwrap()));
         let mut row=DenyEdit::begin_existing(&folder,&added,index).unwrap();
         assert!(!row.can_choose_scope());row.choose_scope(0x09);row.toggle(1);
         assert_eq!(row.selected_scope(),3);assert_eq!(row.wanted,2);assert!(!row.can_review());drop(row);
