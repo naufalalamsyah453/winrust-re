@@ -153,8 +153,15 @@ the P0 gates and safety/acceptance matrix below.
   `2b7adf1`: build success, publish skipped); the Scheduler label-order and
   skip-next logic pass a standalone Linux test. Skip next also passed Windows
   CI (run 50484809157, `22b5dc6`: build success, publish skipped); real popup
-  rendering and click behaviour are still pending. Directory
-  copies, cuts, deletes, and other destructive/virtual jobs remain immediate-only.
+  rendering and click behaviour are still pending. Folder
+  COPY requests on fixed local drives may now wait too (increment `queue-folders`,
+  19 Dec 2026): a waiting folder keeps its identity (volume and file index, no
+  reparse point), is refused if replaced or removed, and is never queued into
+  itself or a subfolder; its contents are read when the copy runs, as with an
+  immediate paste, and conflict prompts behave the same. Unit test added
+  (`queued_folder_copy_guards_identity_not_contents`); Windows CI result pending
+  until its run finishes. Cuts, deletes, and other destructive/virtual jobs
+  remain immediate-only.
 - [ ] Properties: compact UI, permissions and metadata editing, previous
   versions and sharing with capability/permission checks. General now edits
   Hidden, file Read-only, Archive and System without changing the other flags.

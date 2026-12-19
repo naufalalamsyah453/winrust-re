@@ -572,7 +572,7 @@ fn fixed_path(p:&Path)->bool{
     let root=crate::w(&format!("{}:\\",(b'A'+i as u8) as char));
     unsafe{windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr())==3}
 }
-/// Keep queued copy deliberately limited to ordinary files on reliable local
+/// Keep queued copy deliberately limited to ordinary files and folders on reliable local
 /// drives, and capture the destination directory rather than just a path.
 #[derive(Clone,PartialEq,Eq,Debug)]
 struct QueueDir{canonical:PathBuf,volume:u32,index:u64}
@@ -590,20 +590,32 @@ fn queue_dir(path:&Path)->Option<QueueDir>{
     if index==0{return None}
     Some(QueueDir{canonical,volume:info.dwVolumeSerialNumber,index})
 }
-struct QueueGuard{sources:Vec<(PathBuf,ReplaceStamp)>,target:QueueDir}
+/// What a waiting source must still be when its turn comes: an ordinary file keeps its full stamp; a folder keeps its identity
+/// (volume and file index, no reparse point). A folder's contents are read when the copy runs, as an immediate paste would.
+#[derive(Clone,PartialEq,Eq,Debug)]
+enum QueueSource{File(ReplaceStamp),Dir(QueueDir)}
+fn queue_source(path:&Path)->Option<QueueSource>{
+    let is_dir=fs::symlink_metadata(path).ok()?.is_dir();
+    if is_dir{queue_dir(path).map(QueueSource::Dir)}else{replace_stamp(path).map(QueueSource::File)}
+}
+struct QueueGuard{sources:Vec<(PathBuf,QueueSource)>,target:QueueDir}
 impl QueueGuard{
     fn capture(sources:&[PathBuf],to:&Path)->Option<Self>{
         if sources.is_empty()||sources.len()>64{return None}
         let target=queue_dir(to)?;
         let mut stamps=Vec::with_capacity(sources.len());
         for source in sources{
-            if !fixed_path(source)||!fixed_path(&fs::canonicalize(source).ok()?){return None}
-            stamps.push((source.clone(),replace_stamp(source)?));
+            let canonical=fs::canonicalize(source).ok()?;
+            if !fixed_path(source)||!fixed_path(&canonical){return None}
+            let stamp=queue_source(source)?;
+            // A folder is never queued into itself or one of its own subfolders.
+            if matches!(stamp,QueueSource::Dir(_))&&target.canonical.starts_with(&canonical){return None}
+            stamps.push((source.clone(),stamp));
         }
         Some(Self{sources:stamps,target})
     }
     fn unchanged(&self,to:&Path)->bool{
-        queue_dir(to).as_ref()==Some(&self.target)&&self.sources.iter().all(|(path,stamp)|replace_stamp(path).as_ref()==Some(stamp))
+        queue_dir(to).as_ref()==Some(&self.target)&&self.sources.iter().all(|(path,stamp)|queue_source(path).as_ref()==Some(stamp))
     }
 }
 
@@ -3493,6 +3505,26 @@ mod queue_tests{
         fs::rename(&dest,root.join("previous")).unwrap();fs::create_dir(&dest).unwrap();
         assert!(!guard.unchanged(&dest));
         assert!(QueueGuard::capture(std::slice::from_ref(&dest),&dest).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn queued_folder_copy_guards_identity_not_contents(){
+        let root=std::env::temp_dir().join(format!("wr-queue-folder-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let dest=root.join("dest");fs::create_dir_all(&dest).unwrap();
+        let folder=root.join("folder");fs::create_dir_all(folder.join("inner")).unwrap();
+        fs::write(folder.join("a.txt"),b"one").unwrap();
+        let guard=QueueGuard::capture(std::slice::from_ref(&folder),&dest).expect("ordinary local folder can wait");
+        assert!(guard.unchanged(&dest));
+        fs::write(folder.join("b.txt"),b"added while waiting").unwrap();
+        assert!(guard.unchanged(&dest),"contents are read when the copy runs");
+        fs::remove_dir_all(&folder).unwrap();fs::create_dir_all(&folder).unwrap();
+        assert!(!guard.unchanged(&dest),"a replaced folder is a different folder");
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(!guard.unchanged(&dest),"a missing folder is refused");
+        fs::create_dir_all(folder.join("inner")).unwrap();
+        assert!(QueueGuard::capture(std::slice::from_ref(&folder),&folder.join("inner")).is_none(),"never into itself");
+        assert!(QueueGuard::capture(std::slice::from_ref(&folder),&folder).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }
