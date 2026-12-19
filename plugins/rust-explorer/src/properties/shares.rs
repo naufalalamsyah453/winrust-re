@@ -7,7 +7,7 @@ use windows_sys::Win32::{
     NetworkManagement::NetManagement::{NetApiBufferFree, NetApiBufferSize},
     Security::{GetAce, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl, IsValidSecurityDescriptor, ACE_HEADER, ACL, TOKEN_QUERY, TOKEN_USER, TokenUser,
         Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1}},
-    Storage::FileSystem::{NetShareAdd, NetShareDel, NetShareEnum, NetShareGetInfo, SHARE_INFO_502, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    Storage::FileSystem::{NetShareAdd, NetShareDel, NetShareEnum, NetShareGetInfo, NetShareSetInfo, SHARE_INFO_502, SHARE_INFO_1004, SHARE_INFO_1501, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
         GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW},
     System::Threading::{GetCurrentProcess, OpenProcessToken},
@@ -268,6 +268,13 @@ impl Share {
         let (access,grantee)=self.acl.single_rule()?;
         (self.comment==access.remark(grantee,operator)).then_some(access)
     }    pub(super) fn removable(&self,target:&Target,sid:&str)->bool{self.managed_access(target,sid).is_some()&&self.connections==0}
+    /// Current access when this is an idle WinRust-managed share this operator may re-permission.
+    pub(super) fn editable(&self,target:&Target,sid:&str)->Option<Access>{
+        if self.connections!=0{return None}
+        self.managed_access(target,sid)
+    }
+    /// The single reviewed Allow principal, for review screens.
+    pub(super) fn grantee_sid(&self)->Option<&str>{self.acl.single_rule().map(|(_,s)|s)}
     pub(super) fn rules(&self)->&[Rule]{if let ShareAcl::Rules(r)=&self.acl{r}else{&[]}}
     pub(super) fn acl_note(&self)->String{self.acl.note()}
     pub(super) fn pages(&self)->usize{self.rules().len().div_ceil(2).max(1)}
@@ -434,6 +441,52 @@ pub(super) fn remove(path:&Path,expected:&Inspection,share:&Share)->Result<Strin
     }
 }
 
+fn set_remark(name:&str,remark:&str)->Result<(),String>{
+    let mut name=winrust_common::wide(name);
+    let mut remark=winrust_common::wide(remark);
+    let info=SHARE_INFO_1004{shi1004_remark:remark.as_mut_ptr(),shi1004_reserved:0};
+    let mut parm=0;
+    let code=unsafe{NetShareSetInfo(std::ptr::null_mut(),name.as_mut_ptr(),1004,(&info as *const SHARE_INFO_1004).cast(),&mut parm)};
+    if code!=0{return Err(format!("{} Parameter: {parm}.",err("Could not update the share marker",code)))}
+    Ok(())
+}
+fn set_security(name:&str,sd:*mut std::ffi::c_void)->Result<(),String>{
+    let mut name=winrust_common::wide(name);
+    let info=SHARE_INFO_1501{shi1501_reserved:0,shi1501_security_descriptor:sd};
+    let mut parm=0;
+    let code=unsafe{NetShareSetInfo(std::ptr::null_mut(),name.as_mut_ptr(),1501,(&info as *const SHARE_INFO_1501).cast(),&mut parm)};
+    if code!=0{return Err(format!("{} Parameter: {parm}.",err("Could not update share permissions",code)))}
+    Ok(())
+}
+/// Explicit Read <-> Change edit of one idle, verified WinRust-managed share. The grantee is
+/// kept; the share DACL is replaced by exactly one Allow ACE; NTFS, firewall and service state
+/// are untouched. Windows has no atomic compare/set, so the check is best-effort and the result
+/// is verified afterwards. The SMB layer takes the marker and the DACL as two separate calls: a
+/// narrowing change writes the DACL first, a widening change writes it last, so access is never
+/// widened before the marker is updated. A failure between the calls is reported, not rolled back.
+pub(super) fn change_access(path:&Path,expected:&Inspection,share:&Share,new:Access)->Result<String,String>{
+    let (_file,target)=verify_target(path,expected)?;
+    let old=share.editable(&target,&expected.sid).ok_or("This share is not eligible for a WinRust permission change.")?;
+    if old==new{return Err("The share already has that permission.".into());}
+    let grantee=share.grantee_sid().ok_or("The share has no single reviewed account.")?.to_owned();
+    if grantee!=expected.sid&&!grantee_sid_allowed(&grantee){return Err("The share's account is not an accepted user account.".into());}
+    let live=get(&share.name)?.ok_or("The share no longer exists. Refresh.")?;
+    if &live!=share||live.editable(&target,&expected.sid)!=Some(old){
+        return Err("Share identity, permissions, marker or connection count changed. Refresh and review.".into());
+    }
+    let _share_folder=share_target(&live.path,&target)?;
+    let sd=descriptor(&grantee,new)?;
+    if ShareAcl::read(sd.0).single_access(&grantee)!=Some(new){return Err("Cannot verify the reviewed share descriptor.".into());}
+    let remark=new.remark(&grantee,&expected.sid);
+    if new==Access::Read{set_security(&share.name,sd.0)?;set_remark(&share.name,&remark)?;}
+    else{set_remark(&share.name,&remark)?;set_security(&share.name,sd.0)?;}
+    match get(&share.name){
+        Ok(Some(s)) if s.name.eq_ignore_ascii_case(&share.name)&&s.managed_access(&target,&expected.sid)==Some(new)&&s.acl.single_access(&grantee)==Some(new)=>
+            Ok(format!("Share permission is now {}: {}",new.label(),unc(&share.name))),
+        _=>Err("Windows accepted the change, but the final state could not be verified. Refresh and review the share before using it; nothing was rolled back.".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -519,6 +572,27 @@ mod tests{
             assert_eq!(access.remark(operator,operator),access.marker());
             assert!(access.remark(other,operator).len()<256);
         }
+    }
+    #[test]fn only_idle_managed_shares_are_editable_and_the_marker_follows_access(){
+        let (operator,other)=("S-1-5-21-1-2-3-1001","S-1-5-21-1-2-3-1002");
+        let target=target();
+        let mut s=share();
+        assert_eq!(s.editable(&target,operator),Some(Access::Read));
+        assert_eq!(s.grantee_sid(),Some(operator));
+        s.connections=1;assert_eq!(s.editable(&target,operator),None);
+        // Read and Change markers differ, so a mixed DACL/marker state is not managed.
+        let mut mixed=share();mixed.comment=Access::Change.marker().into();
+        assert_eq!(mixed.editable(&target,operator),None);
+        // After a completed Read -> Change edit for a named user the share is managed again.
+        let mut named=share();
+        named.acl=ShareAcl::read(descriptor(other,Access::Change).unwrap().0);
+        named.comment=Access::Change.remark(other,operator);
+        assert_eq!(named.editable(&target,operator),Some(Access::Change));
+        assert_eq!(named.grantee_sid(),Some(other));
+        // Foreign, advanced or multi-entry ACLs are never editable.
+        let mut foreign=share();foreign.acl=ShareAcl::Unavailable;
+        assert_eq!(foreign.editable(&target,operator),None);assert_eq!(foreign.grantee_sid(),None);
+        assert_eq!(share().editable(&target,"S-1-5-21-1-2-3-1003"),None);
     }
     #[test]fn descriptors_have_exactly_one_reviewed_ace_without_broad_grant(){
         let sid="S-1-5-21-1-2-3-1001";

@@ -17,9 +17,9 @@ verified Windows CI [50478529201](https://github.com/naufalalamsyah453/winrust-r
 build, workspace tests, rust-search tests and restore/app-renderer tests passed;
 publish skipped. A later documentation-only commit may be the branch tip.
 Draft PR #1 is open; no release gate is signed off by this CI run alone.
-Named-user Sharing selection is now implemented on the branch (CI pending, see
-Sharing below). Next implementation: guarded managed share Read/Change
-permission edits. Continue in dev-full-roadmap; preserve
+Named-user Sharing selection passed Windows CI (50480744404, commit 5fb9992).
+Guarded managed-share Read/Change edits are implemented (CI pending). Next:
+check that CI, then remaining P0 work. Run one CI at a time. Continue in dev-full-roadmap; preserve
 the P0 gates and safety/acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -649,8 +649,8 @@ the P0 gates and safety/acceptance matrix below.
   absent and NULL DACL and multiple-entry inspection. Windows CI passed
   (50478529201), including full build and test steps; publish skipped.
   Live SMB service, actual authenticated access/denial and competing-client
-  acceptance remain required. Named-account increment (19 Dec 2026, awaiting
-  Windows CI; not acceptance): Create share has Choose account. An exact
+  acceptance remain required. Named-account increment (19 Dec 2026, Windows CI
+  50480744404 passed; not acceptance): Create share has Choose account. An exact
   Windows user name (no raw SID, group or wildcard) is resolved on a background
   worker with LookupAccountNameW plus reverse SID verification; the canonical
   name, type and full SID are reviewed, and the name is resolved again on the
@@ -666,7 +666,19 @@ the P0 gates and safety/acceptance matrix below.
   marker, so the managed-share guard is not widened. Unit tests cover the
   accepted/refused SID classes, creator binding and non-transferability; real
   named-user authenticated access/denial and domain/Entra accounts are still
-  untested. Next: guarded permission changes and client acceptance. See [SHARE_INFO_502](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/ns-lmshare-share_info_502).
+  untested. Permission-change increment (19 Dec 2026, Windows CI pending): the
+  share details page offers To Change / To Read only for an idle share whose
+  marker, exact path, single Allow ACE (Read or Change, flags 0) and creator
+  match this operator. Review shows old/new level and the grantee SID; apply
+  rechecks the folder identity, operator SID, live share equality and zero
+  connections, then uses NetShareSetInfo level 1004 (marker) and 1501 (DACL).
+  These are two non-atomic calls: narrowing writes the DACL first, widening
+  writes it last, so access is never widened before the marker changes. The
+  result is re-read and verified; a partial or unverifiable state is reported
+  and not rolled back (the share then shows as inspect-only). No Full Control,
+  NTFS/firewall/service change or elevation. Tests cover idle/managed
+  eligibility, marker/DACL mismatch and creator binding; real authenticated
+  client access after a change and concurrent connections remain untested. See [SHARE_INFO_502](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/ns-lmshare-share_info_502).
   Previous Versions now queries existing
   client-accessible local VSS snapshots through WMI Win32_ShadowCopy in
   a bounded background enumeration (no backup creation/mount/deletion or
@@ -736,8 +748,8 @@ the P0 gates and safety/acceptance matrix below.
   folders, other datasets and unsupported layouts are not inferred.
   Guarded File History file copy passed Windows CI (run 50434392530).
   Bounded VSS folder copy also passed Windows CI (run 50435802976); real VSS acceptance remains pending.
-  Next: managed Sharing permission changes (named-account selection is on the
-  branch, awaiting CI/acceptance), real VSS folder
+  Next: real authenticated Sharing acceptance (named account and Read/Change
+  edits are on the branch), real VSS folder
   and configured File History acceptance, catalog-aware File History folder
   recovery, remaining supported ACL/Deny rights/account classes and advanced
   ACE types, real file/folder inheritance, ownership, current/named-user

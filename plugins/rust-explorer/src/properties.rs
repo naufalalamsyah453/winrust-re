@@ -92,6 +92,7 @@ const SHARE_ACCOUNT:Id=232;
 const SHARE_FIND:Id=233;
 const SHARE_CURRENT:Id=234;
 const SHARE_USE:Id=235;
+const SHARE_DETAILS_EDIT:Id=236;
 const SHARE_LOOKUP_MESSAGE:u32=0x8000+61;
 const ACL_PROPAGATION_APPLY_MESSAGE:u32=0x8000+60;
 const ACL_PROPAGATION_MESSAGE:u32=0x8000+59;
@@ -241,7 +242,8 @@ fn write_timestamp(path:&Path,expected:TimeStamp,kind:TimeField,ft:FILETIME)->Re
 
 enum ShareState{Idle,Loading,Ready(shares::Inspection),Error(String)}
 // Pick/Looking/Review carry the draft share name and access while a named grantee is chosen.
-enum ShareEdit{Create(TextField,shares::Access),CreateConfirm(String,shares::Access),Details(shares::Share,usize),Remove(shares::Share),Pick(TextField,String,shares::Access),Looking(String,String,shares::Access),Review(acl::Account,String,shares::Access)}
+enum ShareEdit{Create(TextField,shares::Access),CreateConfirm(String,shares::Access),Details(shares::Share,usize),Remove(shares::Share),Pick(TextField,String,shares::Access),Looking(String,String,shares::Access),Review(acl::Account,String,shares::Access),Edit(shares::Share,shares::Access)}
+enum ShareAction{Create(String,shares::Access),Remove(shares::Share),Edit(shares::Share,shares::Access)}
 enum AclState{Sid(TextField),Looking(String),Account(acl::Account),Review(acl::Edit),AllowScope(acl::Edit),AllowConfirm(acl::Edit),DenyReview(acl::DenyEdit),DenyScope(acl::DenyEdit),DenyConfirm(acl::DenyEdit),Owner(acl::OwnerEdit),Inheritance(acl::InheritanceEdit),EnableInheritance(acl::EnableInheritanceEdit),EffectiveChoice,EffectiveLoading,EffectiveError(String),Effective{report:acl::AccessReport,page:usize},PropagationLoading,PropagationError(String),Propagation{report:acl::PropagationReport,page:usize},PropagationConfirm{report:acl::PropagationReport,page:usize},PropagationApplying{total:usize,deny:bool},PropagationResult(Result<acl::PropagationOutcome,String>)}
 type AccountLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::Account,String>>>>;
 type EffectiveLookup=std::sync::Arc<std::sync::Mutex<Option<Result<acl::AccessReport,String>>>>;
@@ -410,22 +412,30 @@ impl Props{
         if self.dirty()||self.share_working||!share.removable(&info.target,&info.sid){return}
         self.share_edit=Some(ShareEdit::Remove(share.clone()));cx.invalidate();
     }
+    fn review_share_edit(&mut self,cx:&mut Cx){
+        let Some(ShareEdit::Details(share,_))=&self.share_edit else{return};
+        let ShareState::Ready(info)=&self.sharing else{return};
+        if self.dirty()||self.share_working{return}
+        let Some(old)=share.editable(&info.target,&info.sid)else{return};
+        let new=if old==shares::Access::Read{shares::Access::Change}else{shares::Access::Read};
+        self.share_edit=Some(ShareEdit::Edit(share.clone(),new));cx.invalidate();
+    }
     fn confirm_share(&mut self,cx:&mut Cx){
         if self.share_working||self.dirty(){return}
         if let Some(ShareEdit::Create(field,access))=&self.share_edit{
             if !shares::valid_name(&field.text){cx.toast("Use 1–64 letters, digits, underscore or hyphen.",None);return}
             self.share_edit=Some(ShareEdit::CreateConfirm(field.text.clone(),*access));cx.invalidate();return
         }
-        if !matches!(&self.share_edit,Some(ShareEdit::CreateConfirm(..)|ShareEdit::Remove(_))){return}
+        if !matches!(&self.share_edit,Some(ShareEdit::CreateConfirm(..)|ShareEdit::Remove(_)|ShareEdit::Edit(..))){return}
         let ShareState::Ready(info)=&self.sharing else{return};
         let info=info.clone();let Some(edit)=self.share_edit.take()else{return};
         // Move only plain data to the worker; no UI or handle borrowed across threads.
-        let action=match edit{ShareEdit::CreateConfirm(name,access)=>Ok((name,access)),ShareEdit::Remove(share)=>Err(share),_=>return};
+        let action=match edit{ShareEdit::CreateConfirm(name,access)=>ShareAction::Create(name,access),ShareEdit::Remove(share)=>ShareAction::Remove(share),ShareEdit::Edit(share,access)=>ShareAction::Edit(share,access),_=>return};
         let grantee=self.share_grantee.clone();
         self.share_working=true;self.share_generation=self.share_generation.wrapping_add(1);
         let generation=self.share_generation;let hwnd=self.hwnd;let path=self.path.clone();
         std::thread::spawn(move||{
-            let result=match action{Ok((name,access))=>shares::create(&path,&info,&name,access,grantee.as_ref()),Err(share)=>shares::remove(&path,&info,&share)};
+            let result=match action{ShareAction::Create(name,access)=>shares::create(&path,&info,&name,access,grantee.as_ref()),ShareAction::Remove(share)=>shares::remove(&path,&info,&share),ShareAction::Edit(share,access)=>shares::change_access(&path,&info,&share,access)};
             let latest=shares::inspect(&path);
             crate::fm::live::post_boxed(hwnd,SHARE_MESSAGE,(generation,ShareMessage::Done(result,latest)));
         });cx.invalidate();
@@ -927,7 +937,7 @@ impl App for Props{
         }
         if let Some(edit)=&mut self.share_edit{
             let ShareState::Ready(info)=&self.sharing else{return};
-            let heading=match edit{ShareEdit::Create(..)=>"Create SMB share",ShareEdit::CreateConfirm(..)=>"Review network access",ShareEdit::Details(..)=>"Share permissions",ShareEdit::Remove(_)=>"Remove SMB share",ShareEdit::Pick(..)|ShareEdit::Looking(..)=>"Choose who gets access",ShareEdit::Review(..)=>"Review account"};
+            let heading=match edit{ShareEdit::Create(..)=>"Create SMB share",ShareEdit::CreateConfirm(..)=>"Review network access",ShareEdit::Details(..)=>"Share permissions",ShareEdit::Remove(_)=>"Remove SMB share",ShareEdit::Pick(..)|ShareEdit::Looking(..)=>"Choose who gets access",ShareEdit::Review(..)=>"Review account",ShareEdit::Edit(..)=>"Change share permission"};
             let details=matches!(edit,ShareEdit::Details(..));
             c.text_fit(heading,Rect::new(16.0,12.0,if details{w-142.0}else{w-32.0},36.0),Font::new(20.0,600),look::T1,Align::Start);
             if details{button(c,f,SHARE_DETAILS_COPY,Rect::new(w-112.0,16.0,96.0,28.0),"Copy details",Kind::Quiet);}
@@ -984,6 +994,7 @@ impl App for Props{
                         c.text_fit(&format!("{} / {}",*page+1,share.pages()),Rect::new(56.0,h-46.0,64.0,30.0),look::BODY,look::T2,Align::Center);
                         if *page+1<share.pages(){button(c,f,SHARE_DETAILS_NEXT,Rect::new(122.0,h-46.0,38.0,30.0),"›",Kind::Quiet);}
                     }
+                    if let Some(old)=share.editable(&info.target,&info.sid){button(c,f,SHARE_DETAILS_EDIT,Rect::new(w-329.0,h-46.0,96.0,30.0),if old==shares::Access::Read{"To Change"}else{"To Read"},Kind::Quiet);}
                     if share.removable(&info.target,&info.sid){button(c,f,SHARE_DETAILS_REMOVE,Rect::new(w-225.0,h-46.0,112.0,30.0),"Remove share…",Kind::Quiet);}
                     button(c,f,SHARE_DETAILS_CLOSE,Rect::new(w-104.0,h-46.0,88.0,30.0),"Close",Kind::Accent);
                     return
@@ -1010,6 +1021,19 @@ impl App for Props{
                     }
                     c.text_fit("Check the full SID. The name is resolved again before the share is created.",Rect::new(16.0,240.0,w-32.0,24.0),Font::new(12.0,400),look::T2,Align::Start);
                     button(c,f,SHARE_USE,Rect::new(w-134.0,h-46.0,118.0,30.0),"Use account",Kind::Accent);
+                }
+                ShareEdit::Edit(share,new)=>{
+                    let old=share.managed_access(&info.target,&info.sid).unwrap_or(*new);
+                    c.text_fit(&shares::unc(&share.name),Rect::new(16.0,116.0,w-32.0,30.0),Font::new(17.0,600),look::T1,Align::Start);
+                    c.text_fit(&format!("From: {} · {}",old.label(),old.description()),Rect::new(16.0,151.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+                    c.text_fit(&format!("To: {} · {}",new.label(),new.description()),Rect::new(16.0,177.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+                    c.text_fit("Only this reviewed account:",Rect::new(16.0,207.0,w-32.0,22.0),look::BODY,look::T2,Align::Start);
+                    for (i,line) in share.grantee_sid().unwrap_or("Unavailable").as_bytes().chunks(48).take(3).enumerate(){
+                        c.text_fit(std::str::from_utf8(line).unwrap_or("Unavailable"),Rect::new(16.0,230.0+i as f32*17.0,w-32.0,17.0),Font::new(12.0,400),look::T1,Align::Start);
+                    }
+                    c.text_fit(if *new==shares::Access::Change{"Change may allow file deletion over the network."}else{"Read does not grant write or delete access."},Rect::new(16.0,286.0,w-32.0,24.0),look::BODY,look::T1,Align::Start);
+                    c.text_fit("Idle shares only; connections are rechecked. NTFS is unchanged.",Rect::new(16.0,312.0,w-32.0,22.0),Font::new(12.0,400),look::T2,Align::Start);
+                    button(c,f,SHARE_CONFIRM,Rect::new(w-134.0,h-46.0,118.0,30.0),"Apply change",Kind::Accent);
                 }
                 ShareEdit::Remove(share)=>{
                     c.text_fit(&shares::unc(&share.name),Rect::new(16.0,130.0,w-32.0,34.0),Font::new(17.0,600),look::T1,Align::Start);
@@ -1605,6 +1629,7 @@ impl App for Props{
                 SHARE_DETAILS_PREV=>{if let Some(ShareEdit::Details(_,page))=&mut self.share_edit{*page=page.saturating_sub(1);cx.invalidate();}}
                 SHARE_DETAILS_NEXT=>{if let Some(ShareEdit::Details(share,page))=&mut self.share_edit{*page=(*page+1).min(share.pages()-1);cx.invalidate();}}
                 SHARE_DETAILS_REMOVE=>self.review_share_remove(cx),
+                SHARE_DETAILS_EDIT=>self.review_share_edit(cx),
                 SHARE_PICK=>self.pick_share_account(cx),
                 SHARE_FIND=>self.find_share_account(cx),
                 SHARE_CURRENT=>self.use_current_share_account(cx),
