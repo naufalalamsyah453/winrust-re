@@ -1,13 +1,16 @@
 # WinRust full replacement development — release hold
 
 Base: v0.8.34 / c9f7a8cb2f781a93512c105390d50af6fe7abf7c.
-Development branch: `dev-full-roadmap`. Next stable release target: **v0.8.35 —
-P0 Foundation Update**. P0 completion and all v0.8.35 release acceptance gates
-are required before merging to main or publishing. P1–P3 are planned follow-up
-milestones and do not block v0.8.35. The signed updater version remains numeric;
-a descriptive release title is separate from the version. A draft PR may run
-Windows tests; the release job is restricted to main. Do not bump the actual
-release version or replace the signed latest release before the gates pass.
+Development branch: `dev-full-roadmap`. **v0.8.35 — P0 Foundation Update** was
+published on the repository owner's decision (19 Dec 2026) before P0 manual
+acceptance was complete; that is a release decision, not an acceptance sign-off,
+and every P0 checkbox below stays open. The unfinished and unaccepted P0 items
+are carried into **v0.8.36** (list in README, "v0.8.35 release decision and
+carry-over to v0.8.36"). Do not merge to main or replace the signed latest
+release again before the v0.8.36 gates pass. P1–P3 are planned follow-up
+milestones. The signed updater version remains numeric; a descriptive release
+title is separate from the version. A draft PR may run Windows tests; the
+release job is restricted to main.
 
 ## Handover checkpoint (19 Dec 2026)
 
@@ -842,7 +845,7 @@ the P0 gates and safety/acceptance matrix below.
   configuration or services. Do not mark a replacement as complete until its
   features and safe privilege behavior are verified.
 
-## P1 — settings and desktop shell (after v0.8.35)
+## P1 — settings and desktop shell (after v0.8.36)
 - [ ] Third-party Windows notifications (supported identity/permission path).
 - [ ] Emoji/GIF input picker, hotkey.
 - [ ] Snap Assist and tiling settings, custom shortcuts.
@@ -857,18 +860,18 @@ the P0 gates and safety/acceptance matrix below.
   regression check, not a migration feature.
 - [ ] Search on non-NTFS volumes.
 
-## P2 — administration (after v0.8.35)
+## P2 — administration (after v0.8.36)
 - [ ] Services, Task Scheduler, Resource/Performance Monitor.
 - [ ] Computer Management, Firewall management, Credential Manager.
 - [ ] Integrate tools into Settings and safe installer/uninstaller, keep
   system services, security and OS policies intact.
 
-## P3 — ecosystem (after v0.8.35)
+## P3 — ecosystem (after v0.8.36)
 - [ ] Script/plugin API with capability isolation; shared theme engine.
 - [ ] Optional media backend, expanded archive handling.
 - [ ] Font viewer/settings, lightweight image editor.
 
-## Gates before v0.8.35 release
+## Gates before v0.8.36 release (carried over from v0.8.35)
 - [ ] Complete all P0 implementation groups, the cross-cutting usability gate and manual acceptance matrix; P1–P3 remain follow-up work.
 - [ ] Windows CI builds and tests all crates, no publishing during development.
 - [ ] Manual clean Windows 11 VM install/upgrade/uninstall/rollback and reboot.
