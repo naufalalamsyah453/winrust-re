@@ -725,15 +725,93 @@ fn commit_cut_at_sequence(expected:u32,observed:u32,file:&fs::File,target:&Path,
     if !p.begin_finalize(){return Err("Queued move cancelled. Nothing moved.".into())}
     recovery::rename_locked(file,target).map_err(|e|format!("Queued move refused: {e}. Nothing moved."))
 }
-fn commit_clipboard_cut(expected:u32,file:&fs::File,target:&Path,p:&Progress)->Result<(),String>{
+fn with_cut_clipboard(commit:impl FnOnce(u32)->Result<(),String>)->Result<(),String>{
     use windows::Win32::System::DataExchange::{OpenClipboard,CloseClipboard};
-    // Fail rather than wait for a busy clipboard. Hold it only for the final
-    // atomic rename, so a newer copy/cut cannot race the generation check.
+    // Fail rather than wait for a busy clipboard. Hold it over only the
+    // bounded final rename phase so a new cut cannot race its generation.
     unsafe{OpenClipboard(None)}.map_err(|e|format!("Queued move skipped: clipboard unavailable ({e}). Nothing moved."))?;
     struct ClipboardLock;
     impl Drop for ClipboardLock{fn drop(&mut self){unsafe{let _=CloseClipboard();}}}
     let _lock=ClipboardLock;
-    commit_cut_at_sequence(expected,crate::sh::clipboard_sequence(),file,target,p)
+    commit(crate::sh::clipboard_sequence())
+}
+fn commit_clipboard_cut(expected:u32,file:&fs::File,target:&Path,p:&Progress)->Result<(),String>{
+    with_cut_clipboard(|observed|commit_cut_at_sequence(expected,observed,file,target,p))
+}
+
+// Small, single-folder batches only. All sources are verified and held
+// exclusively before the first rename. A batch is not a transaction: stop
+// at the first failed/uncertain rename, never roll back by pathname.
+const QUEUED_CUT_BATCH_LIMIT:usize=16;
+struct QueuedCutBatch{items:Vec<QueuedCut>}
+impl QueuedCutBatch{
+    fn capture(from:&[PathBuf],to:&Path,sequence:u32)->Option<Self>{
+        if !(2..=QUEUED_CUT_BATCH_LIMIT).contains(&from.len())||sequence==0{return None}
+        let parent=from.first()?.parent()?;
+        if from.iter().any(|src|src.parent()!=Some(parent))||nonconflicting(from,to).len()!=from.len(){return None}
+        let items:Vec<QueuedCut>=from.iter().map(|src|QueuedCut::capture(std::slice::from_ref(src),to,sequence)).collect::<Option<Vec<_>>>()?;
+        let first=items.first()?;
+        let mut identities=HashSet::new();
+        if items.iter().any(|item|item.source_parent!=first.source_parent||item.target_parent!=first.target_parent
+            ||!identities.insert((item.stamp.volume,item.stamp.index))){return None}
+        Some(Self{items})
+    }
+    fn execute(&self,p:&Progress,commit:impl FnOnce(&Self,Vec<fs::File>,&Progress)->Result<(),String>)->Result<(),String>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{Foundation::GENERIC_READ,Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT}};
+        let first=&self.items[0];
+        p.total_files.store(self.items.len() as u64,Relaxed);
+        *p.route.lock().unwrap()=format!("{} → {}",first.source.parent().unwrap_or(&first.source).display(),first.destination.parent().unwrap_or(&first.destination).display());
+        if p.cancelled(){return Err("Queued move cancelled. Nothing moved.".into())}
+        let (_source_locks,source_parent)=recovery::lock_external_parent(&first.source)?;
+        let (_target_locks,target_parent)=recovery::lock_external_parent(&first.destination)?;
+        if source_parent!=first.source_parent||target_parent!=first.target_parent{
+            return Err("Queued move skipped: source or destination folder changed. Nothing moved.".into())
+        }
+        let mut files=Vec::with_capacity(self.items.len());
+        for item in &self.items{
+            if p.cancelled(){return Err("Queued move cancelled. Nothing moved.".into())}
+            *p.current.lock().unwrap()=format!("Checking {}",item.source.display());
+            if !destination_free(&item.destination){
+                return Err(format!("Queued move skipped: target already exists: {}. Nothing moved.",item.destination.display()))
+            }
+            let file=fs::OpenOptions::new().read(true).access_mode(GENERIC_READ|DELETE).share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&item.source)
+                .map_err(|e|format!("Cannot lock {}: {e}. Nothing moved.",item.source.display()))?;
+            if !cut_ntfs(&file)||replace_stamp_handle(&file).as_ref()!=Some(&item.stamp){
+                return Err(format!("Queued move skipped: {} changed or is not NTFS. Nothing moved.",item.source.display()))
+            }
+            files.push(file);
+        }
+        // Both parent chains stay locked for the whole commit. Every source
+        // handle is held until its rename, or until the batch stops.
+        commit(self,files,p)
+    }
+    fn commit_at_sequence(&self,observed:u32,files:Vec<fs::File>,p:&Progress,
+        mut rename:impl FnMut(&fs::File,&Path)->std::io::Result<()>)->Result<(),String>{
+        let expected=self.items[0].sequence;
+        if expected==0||expected!=observed{return Err("Queued move skipped: the clipboard changed. Nothing moved.".into())}
+        if files.len()!=self.items.len()||self.items.iter().any(|item|!destination_free(&item.destination)){
+            return Err("Queued move skipped: a target appeared during preflight. Nothing moved.".into())
+        }
+        if !p.begin_finalize(){return Err("Queued move cancelled. Nothing moved.".into())}
+        let total=self.items.len();
+        for (i,(item,file)) in self.items.iter().zip(files).enumerate(){
+            *p.current.lock().unwrap()=item.source.display().to_string();
+            // FILE_RENAME_INFO never replaces an existing destination.
+            // A late collision stops this batch, including all later files.
+            if let Err(e)=rename(&file,&item.destination){
+                return Err(format!("{i}/{total} moves verified. Stopped at {}: {e}.\nLater files were not attempted. Inspect both folders and reselect the remaining files; cut clipboard retained.",item.source.display()))
+            }
+            drop(file);
+            if !replace_stamp(&item.destination).is_some_and(|s|s.volume==item.stamp.volume&&s.index==item.stamp.index&&s.size==item.stamp.size&&s.write==item.stamp.write)
+                ||!destination_free(&item.source){
+                return Err(format!("{i}/{total} moves verified. Could not confirm the result for {}.\nLater files were not attempted. Inspect both folders and reselect the remaining files; cut clipboard retained.",item.source.display()))
+            }
+            p.files.fetch_add(1,Relaxed);
+        }
+        Ok(())
+    }
 }
 
 /// A queued recycle is a deferred *review*, never an unattended deletion.
@@ -1760,12 +1838,23 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
     // A deferred cut is a distinct narrow handle-based operation. It never
     // drops into the ordinary move/conflict pipeline after waiting.
     if moving&&waiting {
-        let Some(guard)=cut_seq.filter(|&seq|seq==crate::sh::clipboard_sequence()).and_then(|seq|QueuedCut::capture(&from,&to,seq))else{return false};
-        let route=Some((QueueKind::Cut,guard.source.display().to_string(),to.display().to_string()));
-        return schedule(h,what,cut,route,move|p|guard.execute(p,commit_clipboard_cut))
+        let Some(seq)=cut_seq.filter(|&seq|seq==crate::sh::clipboard_sequence())else{return false};
+        if from.len()==1{
+            let Some(guard)=QueuedCut::capture(&from,&to,seq)else{return false};
+            let route=Some((QueueKind::Cut,guard.source.display().to_string(),to.display().to_string()));
+            return schedule(h,what,cut,route,move|p|guard.execute(p,commit_clipboard_cut))
+        }
+        let Some(guard)=QueuedCutBatch::capture(&from,&to,seq)else{return false};
+        let route=Some((QueueKind::Cut,format!("{} (+{} more)",from[0].display(),from.len()-1),to.display().to_string()));
+        return schedule(h,what,cut,route,move|p|guard.execute(p,|batch,files,p|{
+            if unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(h as _)}==0{
+                return Err("Queued move cancelled: originating window closed. Nothing moved.".into())
+            }
+            with_cut_clipboard(|observed|batch.commit_at_sequence(observed,files,p,recovery::rename_locked))
+        }))
     }
     // Only guarded, already-resolved local file/folder copies may otherwise
-    // wait. Other cuts, deletes and virtual items remain immediate-only.
+    // wait. Unsupported cuts, permanent deletes and virtual items remain immediate-only.
     let guard=if !moving&&waiting{QueueGuard::capture(&from,&to)}else{None};
     let queue_route=guard.as_ref().map(|_|{
         let mut source=from[0].display().to_string();
@@ -3820,6 +3909,86 @@ mod queue_tests{
         assert_eq!(replace_stamp(&dest).unwrap().index,stamp.index);
         assert_eq!(p.files.load(Relaxed),1);
         assert!(QueuedCut::capture(std::slice::from_ref(&from),&to,51).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn queued_cut_batch_preflights_every_file_and_stops_on_late_collision(){
+        let root=std::env::temp_dir().join(format!("wr-queue-cut-batch-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let from=root.join("from");let to=root.join("to");
+        fs::create_dir_all(&from).unwrap();fs::create_dir_all(&to).unwrap();
+        let sources:Vec<_>=["a.txt","b.txt","c.txt"].iter().map(|n|from.join(n)).collect();
+        let targets:Vec<_>=["a.txt","b.txt","c.txt"].iter().map(|n|to.join(n)).collect();
+        for (i,source) in sources.iter().enumerate(){fs::write(source,format!("original {i}")).unwrap();}
+        let capture=||QueuedCutBatch::capture(&sources,&to,71).expect("ordinary local files");
+        let untouched=||{assert!(sources.iter().all(|s|s.exists()));assert!(targets.iter().all(|t|!t.exists()));};
+        let guard=capture();
+        let p=Progress::new("Moving".into());
+        assert!(guard.execute(&p,|batch,files,p|batch.commit_at_sequence(72,files,p,recovery::rename_locked)).is_err());
+        untouched();assert_eq!(p.files.load(Relaxed),0);
+        let p=Progress::new("Moving".into());p.request_cancel();
+        assert!(guard.execute(&p,|_,_,_|panic!("cancelled batch")).is_err());untouched();
+        fs::write(&sources[1],b"modified during wait").unwrap();
+        assert!(guard.execute(&Progress::new("Moving".into()),|_,_,_|panic!("stale second file")).is_err());untouched();
+        let guard=capture();
+        fs::write(&targets[2],b"existing destination").unwrap();
+        assert!(guard.execute(&Progress::new("Moving".into()),|_,_,_|panic!("third target collision")).is_err());
+        assert_eq!(fs::read(&targets[2]).unwrap(),b"existing destination");assert!(sources.iter().all(|s|s.exists()));
+        fs::remove_file(&targets[2]).unwrap();
+        let guard=capture();
+        let p=Progress::new("Moving".into());
+        assert!(guard.execute(&p,|batch,files,p|{
+            fs::write(&targets[2],b"appeared after locking").unwrap();
+            batch.commit_at_sequence(71,files,p,|_,_|panic!("collision during preflight"))
+        }).is_err());
+        assert!(sources.iter().all(|s|s.exists()));fs::remove_file(&targets[2]).unwrap();
+        let guard=capture();let stamp=guard.items[0].stamp.clone();
+        let p=Progress::new("Moving".into());
+        let result=guard.execute(&p,|batch,files,p|{
+            batch.commit_at_sequence(71,files,p,|file,target|{
+                if target==targets[1].as_path(){fs::write(target,b"late collision").unwrap();}
+                recovery::rename_locked(file,target)
+            })
+        });
+        assert!(result.unwrap_err().contains("1/3 moves verified"));
+        assert_eq!(p.files.load(Relaxed),1);
+        assert!(!sources[0].exists());assert_eq!(replace_stamp(&targets[0]).unwrap().index,stamp.index);
+        assert_eq!(fs::read(&targets[0]).unwrap(),b"original 0");
+        assert_eq!(fs::read(&targets[1]).unwrap(),b"late collision");
+        assert_eq!(fs::read(&sources[1]).unwrap(),b"modified during wait");
+        assert!(sources[2].exists()&&!targets[2].exists());
+        fs::remove_file(&targets[1]).unwrap();
+        let remaining=QueuedCutBatch::capture(&sources[1..],&to,73).expect("reselect remaining");
+        let stamps:Vec<_>=remaining.items.iter().map(|item|item.stamp.index).collect();
+        let p=Progress::new("Moving".into());
+        remaining.execute(&p,|batch,files,p|batch.commit_at_sequence(73,files,p,recovery::rename_locked)).unwrap();
+        assert_eq!(p.files.load(Relaxed),2);
+        assert!(sources.iter().all(|s|!s.exists()));
+        assert_eq!(replace_stamp(&targets[1]).unwrap().index,stamps[0]);
+        assert_eq!(replace_stamp(&targets[2]).unwrap().index,stamps[1]);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn queued_cut_batch_rejects_duplicates_mixed_sources_and_replaced_parent(){
+        let root=std::env::temp_dir().join(format!("wr-queue-cut-batch-parent-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let from=root.join("from");let to=root.join("to");
+        fs::create_dir_all(&from).unwrap();fs::create_dir_all(&to).unwrap();
+        let a=from.join("a.txt");let b=from.join("b.txt");let other=root.join("other.txt");
+        for f in [&a,&b,&other]{fs::write(f,b"data").unwrap();}
+        assert!(QueuedCutBatch::capture(&[a.clone(),a.clone()],&to,1).is_none());
+        assert!(QueuedCutBatch::capture(&[a.clone(),other],&to,1).is_none());
+        assert!(QueuedCutBatch::capture(&[a.clone(),from.clone()],&to,1).is_none());
+        assert!(QueuedCutBatch::capture(&vec![a.clone();QUEUED_CUT_BATCH_LIMIT+1],&to,1).is_none());
+        let guard=QueuedCutBatch::capture(&[a.clone(),b.clone()],&to,1).unwrap();
+        fs::rename(&to,root.join("old-to")).unwrap();fs::create_dir(&to).unwrap();
+        assert!(guard.execute(&Progress::new("Moving".into()),|_,_,_|panic!("stale destination folder")).is_err());
+        assert!(a.exists()&&b.exists()&&fs::read_dir(&to).unwrap().next().is_none());
+        let guard=QueuedCutBatch::capture(&[a.clone(),b.clone()],&to,1).unwrap();
+        fs::rename(&from,root.join("old-from")).unwrap();fs::create_dir(&from).unwrap();
+        for source in [&a,&b]{fs::rename(root.join("old-from").join(source.file_name().unwrap()),source).unwrap();}
+        assert!(guard.execute(&Progress::new("Moving".into()),|_,_,_|panic!("stale source folder")).is_err());
+        assert!(a.exists()&&b.exists()&&fs::read_dir(&to).unwrap().next().is_none());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
