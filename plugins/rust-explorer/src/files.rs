@@ -128,8 +128,8 @@ pub(crate) fn paste(h: HWND, dir: &PathBuf) {
         transfer_popup::job_error("The destination folder is no longer available.".into());
         return;
     }
-    // The scheduler may accept a guarded local file copy while another job
-    // runs. Cut and virtual clipboard jobs still return busy rather than wait.
+    // The scheduler may accept a guarded local copy or one ordinary
+    // same-volume clipboard move. Other cuts and virtual jobs cannot wait.
     let seq=sh::clipboard_sequence();
     let started=match sh::clip_get() {
         Some((paths,cut)) => {
@@ -139,7 +139,7 @@ pub(crate) fn paste(h: HWND, dir: &PathBuf) {
         None if sh::can_paste() => jobs::transfer_virtual(h as isize,dir.clone(),seq),
         None => return,
     };
-    if !started { transfer_popup::job_error("Another file operation is running. Only eligible local file or folder copies can wait; the queue may be full.".into()); }
+    if !started { transfer_popup::job_error("Another file operation is running. Only eligible local copies or single-file same-volume NTFS cuts can wait; the queue may be full.".into()); }
 }
 
 /// Whether a finished move empties the clipboard: it did not fail, and the clipboard still holds the cut that was moved (a new Ctrl+C

@@ -154,7 +154,7 @@ fn scan(dir:&Path)->Result<Catalog,String>{
 fn outside_path(path:&Path)->bool{
     safe_path(path)&&path.file_name().is_some()&&!path.ancestors().any(|p|root_kind(p).is_some())
 }
-fn lock_external_parent(path:&Path)->Result<(Vec<File>,QueueDir),String>{
+pub(super) fn lock_external_parent(path:&Path)->Result<(Vec<File>,QueueDir),String>{
     if !outside_path(path){return Err(err("Enter an ordinary full file path outside recovery folders."))}
     let parent=path.parent().ok_or_else(||err("Missing parent folder."))?;
     let locks=lock_dirs(parent)?;
@@ -221,12 +221,22 @@ fn recover(entry:&Entry,target:&Path)->Result<(),String>{
 /// identity and named streams rather than copying only primary-stream bytes.
 /// FILE_RENAME_INFO with ReplaceIfExists=false makes collision refusal atomic.
 fn restore_original(entry:&Entry,target:&Path)->Result<(),String>{
-    use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO,FileRenameInfo,SetFileInformationByHandle};
     let _source_dirs=lock_entry_dirs(entry)?;
     let (_target_dirs,target_id)=lock_external_parent(target)?;
     if target_id.volume!=entry.stamp.volume{return Err(err("Restore original requires the same volume. Use Recover copy for another disk."))}
     if !super::destination_free(target){return Err(err("Target exists or cannot be checked. Choose a free name."))}
     let source=checked_backup(entry,true)?;
+    rename_locked(&source,target).map_err(|e|format!("Restore refused: {e}"))?;
+    drop(source);
+    if replace_stamp(target).is_some_and(|s|s.volume==entry.stamp.volume&&s.index==entry.stamp.index&&s.size==entry.stamp.size&&s.write==entry.stamp.write){
+        Ok(())
+    }else{Err(err("Rename reported success but the target changed or could not be confirmed. Inspect both locations; no rollback was attempted."))}
+}
+
+/// Rename the verified, already-open file without replacing any name.
+/// The caller holds both directory chains and the exclusive file handle.
+pub(super) fn rename_locked(source:&File,target:&Path)->io::Result<()>{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO,FileRenameInfo,SetFileInformationByHandle};
     let wide=crate::longpath::wide(target);
     let offset=std::mem::offset_of!(FILE_RENAME_INFO,FileName);
     let size=std::mem::size_of::<FILE_RENAME_INFO>()+wide.len()*2;
@@ -238,13 +248,10 @@ fn restore_original(entry:&Entry,target:&Path)->Result<(),String>{
         std::ptr::addr_of_mut!((*info).FileNameLength).write(((wide.len()-1)*2) as u32);
         std::ptr::copy_nonoverlapping(wide.as_ptr(),data.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),wide.len());
         if SetFileInformationByHandle(source.as_raw_handle(),FileRenameInfo,data.as_ptr().cast(),size as u32)==0{
-            return Err(format!("Restore refused: {}",io::Error::last_os_error()))
+            return Err(io::Error::last_os_error())
         }
     }
-    drop(source);
-    if replace_stamp(target).is_some_and(|s|s.volume==entry.stamp.volume&&s.index==entry.stamp.index&&s.size==entry.stamp.size&&s.write==entry.stamp.write){
-        Ok(())
-    }else{Err(err("Rename reported success but the target changed or could not be confirmed. Inspect both locations; no rollback was attempted."))}
+    Ok(())
 }
 
 /// Check the stream table on the actual open file. Fail closed on unsupported

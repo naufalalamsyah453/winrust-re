@@ -43,15 +43,15 @@ impl Transfer{
         let last=count.saturating_sub(1)/QUEUE_PAGE_SIZE;
         let page=self.queue_page.unwrap_or(0).min(last);
         self.queue_page=Some(page);
-        c.text_fit("Waiting copies",Rect::new(20.0,14.0,w-40.0,38.0),Font::new(24.0,600),look::T1,Align::Start);
+        c.text_fit("Waiting transfers",Rect::new(20.0,14.0,w-40.0,38.0),Font::new(24.0,600),look::T1,Align::Start);
         c.text_fit(&format!("{count} waiting · the active transfer continues"),Rect::new(20.0,53.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         if count==0{
-            c.text_fit("No copies waiting.",Rect::new(20.0,112.0,w-40.0,40.0),look::BODY,look::T2,Align::Center);
+            c.text_fit("No transfers waiting.",Rect::new(20.0,112.0,w-40.0,40.0),look::BODY,look::T2,Align::Center);
         }
         for (i,entry) in entries.iter().skip(page*QUEUE_PAGE_SIZE).take(QUEUE_PAGE_SIZE).enumerate(){
             let y=86.0+i as f32*66.0;
             c.fill(Rect::new(20.0,y,w-40.0,60.0),8.0,look::CARD);
-            c.text_fit(&format!("{}. {}",page*QUEUE_PAGE_SIZE+i+1,entry.source),Rect::new(30.0,y+5.0,w-150.0,24.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(&format!("{}. {}: {}",page*QUEUE_PAGE_SIZE+i+1,entry.kind.label(),entry.source),Rect::new(30.0,y+5.0,w-150.0,24.0),look::BODY,look::T1,Align::Start);
             c.text_fit(&format!("To: {}",entry.destination),Rect::new(30.0,y+30.0,w-150.0,24.0),look::BODY,look::T2,Align::Start);
             button(c,f,entry.ticket,Rect::new(w-108.0,y+16.0,78.0,28.0),"Cancel",Kind::Quiet);
         }
@@ -111,7 +111,7 @@ impl App for Transfer{
         c.text_fit(&p.current.lock().unwrap(),Rect::new(20.0,266.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
         if let Some(next)=entries.first(){
             let more=if queued>1{format!(" (+{} more)",queued-1)}else{String::new()};
-            c.text_fit(&format!("Next: {}{more}",next.source),Rect::new(20.0,292.0,w-40.0-136.0,25.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(&format!("Next: {}: {}{more}",next.kind.label(),next.source),Rect::new(20.0,292.0,w-40.0-136.0,25.0),look::BODY,look::T2,Align::Start);
             button(c,f,next.ticket,Rect::new(w-156.0,290.0,136.0,28.0),"Skip next",Kind::Quiet);
         }
         button(c,f,HIDE,Rect::new(20.0,h-46.0,90.0,30.0),"Hide",Kind::Quiet);

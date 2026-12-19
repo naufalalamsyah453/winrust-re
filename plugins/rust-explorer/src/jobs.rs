@@ -72,10 +72,17 @@ impl Progress {
 
 static JOB: Mutex<Option<Arc<Progress>>> = Mutex::new(None);
 type Work=Box<dyn FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static>;
-struct JobSpec{owner:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,work:Work,queued:bool,ticket:i32,queue_route:Option<(String,String)>}
-/// The immutable identity and reviewed route of a waiting copy.
+struct JobSpec{owner:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,work:Work,queued:bool,ticket:i32,queue_route:Option<(QueueKind,String,String)>}
+/// Explicitly admitted operation classes. A clipboard move needs its own
+/// guarded worker; ordinary copy eligibility must never admit a cut.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum QueueKind{Copy,Cut}
+impl QueueKind{
+    pub(crate) fn label(self)->&'static str{match self{Self::Copy=>"Copy",Self::Cut=>"Move"}}
+}
+/// The immutable identity and reviewed route of a waiting transfer.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct QueueEntry{pub(crate) ticket:i32,pub(crate) source:String,pub(crate) destination:String}
+pub(crate) struct QueueEntry{pub(crate) ticket:i32,pub(crate) kind:QueueKind,pub(crate) source:String,pub(crate) destination:String}
 // Keep the ticket range distinct from the popup’s fixed control IDs.
 pub(crate) const QUEUE_TICKET_BASE:i32=1000;
 #[derive(Default)]
@@ -85,7 +92,8 @@ const QUEUE_LIMIT:usize=16;
 impl Scheduler{
     fn admit(&mut self,mut job:JobSpec,queueable:bool)->Admission{
         if !self.running{self.running=true;return Admission::Start(job)}
-        if !queueable||job.cut.is_some()||job.queue_route.is_none()||self.pending.len()>=QUEUE_LIMIT{return Admission::Rejected}
+        let eligible=matches!((job.queue_route.as_ref().map(|(kind,_,_)|*kind),job.cut.is_some()),(Some(QueueKind::Copy),false)|(Some(QueueKind::Cut),true));
+        if !queueable||!eligible||self.pending.len()>=QUEUE_LIMIT{return Admission::Rejected}
         // Never reuse an ID, even after a job starts or is cancelled. A delayed
         // click on an old row must not cancel a newly admitted job.
         let Some(ticket)=self.last_ticket.max(QUEUE_TICKET_BASE-1).checked_add(1) else{return Admission::Rejected};
@@ -100,17 +108,17 @@ impl Scheduler{
         self.pending.remove(index)
     }
     fn entries(&self)->Vec<QueueEntry>{self.pending.iter().filter_map(|j|{
-        let (source,destination)=j.queue_route.as_ref()?;
-        Some(QueueEntry{ticket:j.ticket,source:source.clone(),destination:destination.clone()})
+        let (kind,source,destination)=j.queue_route.as_ref()?;
+        Some(QueueEntry{ticket:j.ticket,kind:*kind,source:source.clone(),destination:destination.clone()})
     }).collect()}
 }
 static SCHEDULER:Mutex<Scheduler>=Mutex::new(Scheduler{running:false,pending:VecDeque::new(),last_ticket:0});
 pub(crate) fn queued_count()->usize{SCHEDULER.lock().unwrap().pending.len()}
-/// Removes only the exact waiting copy displayed in the popup.
+/// Removes only the exact waiting transfer displayed in the popup.
 pub(crate) fn skip_ticket(ticket:i32)->bool{
     let job=SCHEDULER.lock().unwrap().drop_ticket(ticket);
     match job{
-        Some(j)=>{crate::fm::live::post_boxed(j.owner,crate::fm::live::MSG_SAY,format!("Queued copy skipped: {}",j.queue_route.as_ref().map_or(j.what.as_str(),|(source,_)|source.as_str())));true}
+        Some(j)=>{crate::fm::live::post_boxed(j.owner,crate::fm::live::MSG_SAY,format!("Queued transfer skipped: {}",j.queue_route.as_ref().map_or(j.what.as_str(),|(_,source,_)|source.as_str())));true}
         None=>false,
     }
 }
@@ -121,7 +129,7 @@ pub(crate) fn clear_pending()->usize{
     let count=removed.len();
     let owners:std::collections::HashSet<_>=removed.iter().map(|j|j.owner).collect();
     for owner in owners{
-        crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,"Queued copy operations cancelled.".to_owned());
+        crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,"Queued transfers cancelled.".to_owned());
     }
     count
 }
@@ -176,13 +184,14 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Arc<Progress>) -> Result<(), St
 fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: impl FnOnce(&Arc<Progress>) -> Result<(), String> + Send + 'static) -> bool {
     schedule(h,what,cut,None,f)
 }
-fn schedule(h:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,queue_route:Option<(String,String)>,f:impl FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static)->bool{
+fn schedule(h:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,queue_route:Option<(QueueKind,String,String)>,f:impl FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static)->bool{
     let queueable=queue_route.is_some();
+    let label=queue_route.as_ref().map_or("Transfer",|(kind,_,_)|kind.label());
     let admission=SCHEDULER.lock().unwrap().admit(JobSpec{owner:h,what,cut,work:Box::new(f),queued:false,ticket:0,queue_route},queueable);
     match admission{
         Admission::Start(job)=>{launch_job(job);true}
         Admission::Queued(n)=>{
-            crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("Copy queued ({n} waiting)."));
+            crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("{label} queued ({n} waiting)."));
             true
         }
         Admission::Rejected=>false,
@@ -222,7 +231,7 @@ fn launch_job(job:JobSpec){
         // A queued request whose originating Explorer window disappeared
         // is not executed in the background.
         let r=if queued&&unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(h as _)}==0{
-            Err("Queued copy cancelled: originating window closed.".into())
+            Err("Queued transfer cancelled: originating window closed.".into())
         }else{f(&p)};
         *JOB.lock().unwrap() = None;
         p.done.store(true, Relaxed);
@@ -631,6 +640,100 @@ impl QueueGuard{
     fn unchanged(&self,to:&Path)->bool{
         queue_dir(to).as_ref()==Some(&self.target)&&self.sources.iter().all(|(path,stamp)|queue_source(path).as_ref()==Some(stamp))
     }
+}
+
+/// Narrow first deferred-CUT path: one ordinary file, same actual NTFS volume,
+/// no replacement, no path-based deletion, no shell/privilege fallback.
+struct QueuedCut {
+    source:PathBuf,destination:PathBuf,source_parent:QueueDir,target_parent:QueueDir,
+    stamp:ReplaceStamp,sequence:u32,
+}
+impl QueuedCut{
+    fn capture(from:&[PathBuf],to:&Path,sequence:u32)->Option<Self>{
+        let [source]=from else{return None};
+        if sequence==0{return None}
+        let destination=to.join(source.file_name()?);
+        // Never schedule moves into or out of the Recycle Bin or the system
+        // volume metadata directory, even if an external clipboard names them.
+        let excluded=|path:&Path|path.components().any(|c|
+            c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin")||c.as_os_str().eq_ignore_ascii_case("System Volume Information"));
+        if excluded(source)||excluded(&destination){return None}
+        // Reuse the recovery path guard: ordinary fixed drive, valid path
+        // spelling, no reparse parent, no alias into a retained backup.
+        let (_source_locks,source_parent)=recovery::lock_external_parent(source).ok()?;
+        let (_target_locks,target_parent)=recovery::lock_external_parent(&destination).ok()?;
+        if excluded(&source_parent.canonical)||excluded(&target_parent.canonical){return None}
+        // Refuse a short-name alias rather than moving under the alias's
+        // spelling. Capture the stamp on a real file on NTFS.
+        if !fs::canonicalize(source).ok()?.file_name()?.eq_ignore_ascii_case(source.file_name()?){return None}
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let file=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(source).ok()?;
+        if !cut_ntfs(&file){return None}
+        let stamp=replace_stamp_handle(&file)?;
+        if stamp.volume!=source_parent.volume||stamp.volume!=target_parent.volume||!destination_free(&destination){return None}
+        Some(Self{source:source.clone(),destination,source_parent,target_parent,stamp,sequence})
+    }
+    fn execute(&self,p:&Progress,commit:impl FnOnce(u32,&fs::File,&Path,&Progress)->Result<(),String>)->Result<(),String>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{Foundation::GENERIC_READ,Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT}};
+        p.total_files.store(1,Relaxed);
+        *p.current.lock().unwrap()=self.source.display().to_string();
+        *p.route.lock().unwrap()=format!("{} → {}",self.source.display(),self.destination.display());
+        if p.cancelled(){return Err("Queued move cancelled. Nothing moved.".into())}
+        // Lock both ordinary directory chains and compare their captured
+        // identities before opening the exact source for mutation.
+        let (_source_locks,source_parent)=recovery::lock_external_parent(&self.source)?;
+        let (_target_locks,target_parent)=recovery::lock_external_parent(&self.destination)?;
+        if source_parent!=self.source_parent||target_parent!=self.target_parent||!destination_free(&self.destination){
+            return Err("Queued move skipped: source or destination folder changed, or target already exists. Nothing moved.".into())
+        }
+        let file=fs::OpenOptions::new().read(true).access_mode(GENERIC_READ|DELETE).share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&self.source)
+            .map_err(|e|format!("Cannot lock queued move source: {e}. Nothing moved."))?;
+        if !cut_ntfs(&file)||replace_stamp_handle(&file).as_ref()!=Some(&self.stamp){
+            return Err("Queued move skipped: source changed or is not on NTFS. Nothing moved.".into())
+        }
+        // The commit holds the clipboard generation stable and the file
+        // handle exclusive. No fallback to unchecked pathname operations.
+        commit(self.sequence,&file,&self.destination,p)?;
+        drop(file);
+        if !replace_stamp(&self.destination).is_some_and(|s|s.volume==self.stamp.volume&&s.index==self.stamp.index&&s.size==self.stamp.size&&s.write==self.stamp.write)
+            ||!destination_free(&self.source){
+            return Err("Move reported success, but a location changed or could not be confirmed. Inspect both locations; the cut clipboard is retained.".into())
+        }
+        p.files.store(1,Relaxed);
+        Ok(())
+    }
+}
+
+/// Query the filesystem of the actual opened file, not merely its drive
+/// letter (a mounted volume or substituted path is not a trustworthy guess).
+fn cut_ntfs(file:&fs::File)->bool{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let mut name=[0u16;32];
+    let ok=unsafe{GetVolumeInformationByHandleW(file.as_raw_handle(),std::ptr::null_mut(),0,
+        std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut(),name.as_mut_ptr(),name.len() as u32)}!=0;
+    ok&&name[..5]==[b'N' as u16,b'T' as u16,b'F' as u16,b'S' as u16,0]
+}
+
+/// The clipboard has already been locked by the production caller. Tests
+/// inject observed generations without altering the runner's clipboard.
+fn commit_cut_at_sequence(expected:u32,observed:u32,file:&fs::File,target:&Path,p:&Progress)->Result<(),String>{
+    if expected==0||expected!=observed{return Err("Queued move skipped: the clipboard changed. Nothing moved.".into())}
+    if !p.begin_finalize(){return Err("Queued move cancelled. Nothing moved.".into())}
+    recovery::rename_locked(file,target).map_err(|e|format!("Queued move refused: {e}. Nothing moved."))
+}
+fn commit_clipboard_cut(expected:u32,file:&fs::File,target:&Path,p:&Progress)->Result<(),String>{
+    use windows::Win32::System::DataExchange::{OpenClipboard,CloseClipboard};
+    // Fail rather than wait for a busy clipboard. Hold it only for the final
+    // atomic rename, so a newer copy/cut cannot race the generation check.
+    unsafe{OpenClipboard(None)}.map_err(|e|format!("Queued move skipped: clipboard unavailable ({e}). Nothing moved."))?;
+    struct ClipboardLock;
+    impl Drop for ClipboardLock{fn drop(&mut self){unsafe{let _=CloseClipboard();}}}
+    let _lock=ClipboardLock;
+    commit_cut_at_sequence(expected,crate::sh::clipboard_sequence(),file,target,p)
 }
 
 const REPLACE_BATCH_LIMIT:usize=64;
@@ -1573,14 +1676,21 @@ pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq
     if from.is_empty() { return false; }
     let what = if moving { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制") }.to_string();
     let cut = cut_seq.filter(|_| moving).map(|seq| (from.clone(),seq));
-    // Only guarded, already-resolved local file/folder copies may wait.
-    // Virtual items, cuts and deletes remain immediate-only. Revalidate
-    // before a queued copy touches its destination.
-    let guard=if !moving&&busy(){QueueGuard::capture(&from,&to)}else{None};
+    let waiting=busy();
+    // A deferred cut is a distinct narrow handle-based operation. It never
+    // drops into the ordinary move/conflict pipeline after waiting.
+    if moving&&waiting {
+        let Some(guard)=cut_seq.filter(|&seq|seq==crate::sh::clipboard_sequence()).and_then(|seq|QueuedCut::capture(&from,&to,seq))else{return false};
+        let route=Some((QueueKind::Cut,guard.source.display().to_string(),to.display().to_string()));
+        return schedule(h,what,cut,route,move|p|guard.execute(p,commit_clipboard_cut))
+    }
+    // Only guarded, already-resolved local file/folder copies may otherwise
+    // wait. Other cuts, deletes and virtual items remain immediate-only.
+    let guard=if !moving&&waiting{QueueGuard::capture(&from,&to)}else{None};
     let queue_route=guard.as_ref().map(|_|{
         let mut source=from[0].display().to_string();
         if from.len()>1{source+=&format!(" (+{} more)",from.len()-1);}
-        (source,to.display().to_string())
+        (QueueKind::Copy,source,to.display().to_string())
     });
     schedule(h,what,cut,queue_route,move |p| {
         if let Some(guard)=guard{
@@ -3463,7 +3573,7 @@ mod shell_transfer_tests {
 #[cfg(test)]
 mod queue_tests{
     use super::*;
-    fn spec(label:&str)->JobSpec{JobSpec{owner:0,what:label.into(),cut:None,work:Box::new(|_|Ok(())),queued:false,ticket:0,queue_route:Some((label.into(),"destination".into()))}}
+    fn spec(label:&str)->JobSpec{JobSpec{owner:0,what:label.into(),cut:None,work:Box::new(|_|Ok(())),queued:false,ticket:0,queue_route:Some((QueueKind::Copy,label.into(),"destination".into()))}}
     #[test]
     fn scheduler_serializes_only_explicitly_safe_jobs(){
         let mut q=Scheduler::default();
@@ -3477,6 +3587,20 @@ mod queue_tests{
         let next=q.complete().unwrap();assert_eq!(next.what,"second");assert!(next.queued&&q.running);
         assert_eq!(q.complete().unwrap().what,"third");assert!(q.running);
         assert!(q.complete().is_none());assert!(!q.running);
+    }
+    #[test]
+    fn scheduler_admits_only_explicit_guarded_cut_route(){
+        let mut q=Scheduler::default();
+        assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
+        let mut mismatched=spec("invalid");
+        mismatched.queue_route=Some((QueueKind::Cut,"src".into(),"dst".into()));
+        assert!(matches!(q.admit(mismatched,true),Admission::Rejected));
+        let mut cut=spec("cut");
+        cut.queue_route=Some((QueueKind::Cut,"src".into(),"dst".into()));
+        cut.cut=Some((vec![PathBuf::from("src")],1));
+        assert!(matches!(q.admit(cut,true),Admission::Queued(1)));
+        assert_eq!(q.entries()[0].kind,QueueKind::Cut);
+        assert_eq!(q.complete().unwrap().what,"cut");
     }
     #[test]
     fn scheduler_lists_waiting_routes_in_run_order(){
@@ -3525,6 +3649,58 @@ mod queue_tests{
         assert!(matches!(q.admit(spec("excess"),true),Admission::Rejected));
         q.pending.clear();assert!(q.running);
         assert!(q.complete().is_none());assert!(!q.running);
+    }
+    #[test]
+    fn queued_cut_is_handle_rename_and_refuses_stale_clipboard_source_or_target(){
+        let root=std::env::temp_dir().join(format!("wr-queue-cut-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let from=root.join("from");let to=root.join("to");
+        fs::create_dir_all(&from).unwrap();fs::create_dir_all(&to).unwrap();
+        let source=from.join("a.txt");let dest=to.join("a.txt");
+        fs::write(&source,b"original").unwrap();
+        let capture=||QueuedCut::capture(std::slice::from_ref(&source),&to,51).expect("ordinary local file");
+        let run=|guard:&QueuedCut,observed:u32,p:&Progress|guard.execute(p,|expected,file,target,p|commit_cut_at_sequence(expected,observed,file,target,p));
+        let guard=capture();
+        assert!(run(&guard,52,&Progress::new("Moving".into())).is_err());
+        assert_eq!(fs::read(&source).unwrap(),b"original");assert!(!dest.exists());
+        let p=Progress::new("Moving".into());p.request_cancel();
+        assert!(run(&guard,51,&p).is_err());assert!(source.exists()&&!dest.exists());
+        fs::write(&source,b"changed file").unwrap();
+        assert!(run(&guard,51,&Progress::new("Moving".into())).is_err());
+        assert_eq!(fs::read(&source).unwrap(),b"changed file");assert!(!dest.exists());
+        let guard=capture();fs::write(&dest,b"existing").unwrap();
+        assert!(run(&guard,51,&Progress::new("Moving".into())).is_err());
+        assert_eq!(fs::read(&dest).unwrap(),b"existing");assert!(source.exists());
+        assert!(QueuedCut::capture(std::slice::from_ref(&source),&to,51).is_none());
+        fs::remove_file(&dest).unwrap();
+        let guard=capture();
+        let p=Progress::new("Moving".into());
+        assert!(guard.execute(&p,|expected,file,target,p|{
+            fs::write(target,b"late collision").unwrap();
+            commit_cut_at_sequence(expected,51,file,target,p)
+        }).is_err());
+        assert_eq!(fs::read(&dest).unwrap(),b"late collision");assert!(source.exists());
+        fs::remove_file(&dest).unwrap();
+        let guard=capture();
+        fs::rename(&to,root.join("old-to")).unwrap();fs::create_dir(&to).unwrap();
+        assert!(run(&guard,51,&Progress::new("Moving".into())).is_err());assert!(source.exists()&&!dest.exists());
+        let guard=capture();
+        let old_from=root.join("old-from");
+        fs::rename(&from,&old_from).unwrap();fs::create_dir(&from).unwrap();
+        // Keep exactly the same file identity under the replaced parent.
+        fs::rename(old_from.join("a.txt"),&source).unwrap();
+        assert!(run(&guard,51,&Progress::new("Moving".into())).is_err());assert!(source.exists()&&!dest.exists());
+        let guard=capture();
+        fs::rename(&source,from.join("old-a.txt")).unwrap();fs::write(&source,b"new identity").unwrap();
+        assert!(run(&guard,51,&Progress::new("Moving".into())).is_err());
+        assert_eq!(fs::read(&source).unwrap(),b"new identity");assert!(!dest.exists());
+        let guard=capture();let stamp=guard.stamp.clone();
+        let p=Progress::new("Moving".into());run(&guard,51,&p).expect("same volume verified rename");
+        assert!(!source.exists());assert_eq!(fs::read(&dest).unwrap(),b"new identity");
+        assert_eq!(replace_stamp(&dest).unwrap().index,stamp.index);
+        assert_eq!(p.files.load(Relaxed),1);
+        assert!(QueuedCut::capture(std::slice::from_ref(&from),&to,51).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn queued_copy_rejects_changed_file_or_directory(){
