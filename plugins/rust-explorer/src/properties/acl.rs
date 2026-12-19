@@ -1,4 +1,4 @@
-//! Bounded native discretionary ACL inspection and single-entry editing.
+//! Bounded native discretionary ACL inspection and single-entry add/edit/remove.
 //! Never takes ownership, changes inheritance policy, or edits a directory ACL.
 use super::{Rows, row, principal, wide_os};
 use std::{fs::{File, OpenOptions}, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}, path::Path};
@@ -29,7 +29,7 @@ pub(super) struct Ace { offset: usize, kind: u8, flags: u8, pub(super) mask: u32
 impl Ace {
     pub(super) fn editable(&self) -> bool {
         // Standard explicit allow only; no inheritance, conditional, generic, or object-specific ACEs.
-        self.kind == 0 && self.flags == 0 && self.mask & 0xf000_0000 == 0 && !self.sid.is_empty()
+        self.kind == 0 && self.flags == 0 && self.mask & 0xf000_0000 == 0 && !self.sid.is_empty() && self.sid.len()<=96
     }
     fn label(&self) -> String {
         match self.sid.as_str() {
@@ -94,6 +94,73 @@ fn same_acl(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
         _ => false,
     }
 }
+// Accept only unambiguous canonical numeric SID spelling (no aliases, account
+// discovery, or assumption this SID currently resolves to an account).
+fn sid_bytes(text: &str) -> Option<Vec<u8>> {
+    if text.len() > 96 { return None; }
+    let mut parts = text.strip_prefix("S-1-")?.split('-');
+    let authority: u64 = parts.next()?.parse().ok()?;
+    if authority > 0xffff_ffff_ffff { return None; }
+    let subs: Vec<u32> = parts.map(str::parse).collect::<Result<_,_>>().ok()?;
+    if subs.is_empty() || subs.len() > 15 { return None; }
+    let mut out = vec![1,subs.len() as u8];
+    out.extend_from_slice(&authority.to_be_bytes()[2..]);
+    for n in subs { out.extend_from_slice(&n.to_le_bytes()); }
+    (sid_text(&out).as_deref() == Some(text)).then_some(out)
+}
+
+// Only insert into a standard explicit Deny/Allow prefix followed by an
+// inherited suffix. Never reorder existing ACEs (including the inherited
+// suffix, whose ancestry/ordering cannot be inferred from these bytes).
+fn insertion_offset(bytes: &[u8]) -> Option<usize> {
+    let list = entries(bytes)?;
+    let mut allow = false;
+    let mut inherited = false;
+    let mut end = 8;
+    for ace in &list {
+        if !matches!(ace.kind,0|1) || !matches!(ace.flags,0|0x10) { return None; }
+        if ace.flags == 0x10 { inherited = true; continue; }
+        if inherited || (allow && ace.kind == 1) { return None; }
+        allow |= ace.kind == 0;
+        end = ace.offset + usize::from(u16_at(bytes,ace.offset+2)?);
+    }
+    Some(end)
+}
+fn rewrite_acl(bytes: &[u8], start: usize, end: usize, replacement: &[u8], count_delta: i32) -> Option<Vec<u8>> {
+    let used = used_end(bytes)?;
+    if start < 8 || start > end || end > used || replacement.len()%4 != 0 { return None; }
+    let mut copy = Vec::with_capacity(used+replacement.len());
+    copy.extend_from_slice(bytes.get(..start)?);
+    copy.extend_from_slice(replacement);
+    copy.extend_from_slice(bytes.get(end..used)?);
+    let size = u16::try_from(copy.len()).ok()?;
+    let count = u16::try_from(i32::from(u16_at(bytes,4)?)+count_delta).ok()?;
+    copy[2..4].copy_from_slice(&size.to_le_bytes());
+    copy[4..6].copy_from_slice(&count.to_le_bytes());
+    entries(&copy)?;
+    Some(copy)
+}
+fn added_acl(bytes: &[u8], sid: &str, wanted: u32) -> Option<Vec<u8>> {
+    if wanted == 0 || wanted & !EDIT_MASK != 0 { return None; }
+    let sid_data = sid_bytes(sid)?;
+    let at = insertion_offset(bytes)?;
+    if entries(bytes)?.iter().any(|a| a.kind==0 && a.flags==0 && a.sid==sid) { return None; }
+    let size = u16::try_from(8+sid_data.len()).ok()?;
+    let mut ace = vec![0,0]; // ACCESS_ALLOWED_ACE, explicit and non-inheritable
+    ace.extend_from_slice(&size.to_le_bytes());
+    ace.extend_from_slice(&wanted.to_le_bytes());
+    ace.extend_from_slice(&sid_data);
+    rewrite_acl(bytes,at,at,&ace,1)
+}
+fn removed_acl(bytes: &[u8], index: usize) -> Option<Vec<u8>> {
+    let list = entries(bytes)?;
+    let ace = list.get(index)?;
+    // Never remove the last Allow, inherited/opaque entries, or the two
+    // built-in critical principals in this bounded increment.
+    if !ace.editable() || matches!(ace.sid.as_str(),"S-1-5-18"|"S-1-5-32-544") ||
+        !list.iter().enumerate().any(|(i,a)|i!=index && a.kind==0 && a.mask!=0) { return None; }
+    rewrite_acl(bytes,ace.offset,ace.offset+usize::from(u16_at(bytes,ace.offset+2)?),&[], -1)
+}
 fn changed_acl(bytes: &[u8], index: usize, wanted: u32) -> Option<Vec<u8>> {
     let list = entries(bytes)?;
     let ace = list.get(index)?;
@@ -129,6 +196,9 @@ impl Snapshot {
         rows.extend(self.entries.iter().map(|a| row(&a.label(), a.description())));
         rows.push(row("Raw SDDL", self.sddl.clone()));
         rows
+    }
+    pub(super) fn can_add(&self) -> bool {
+        self.identity.attributes & 0x10 == 0 && self.acl.as_ref().and_then(|a| insertion_offset(a)).is_some()
     }
     pub(super) fn editable_row(&self, row_index: usize) -> Option<usize> {
         let index = row_index.checked_sub(3)?;
@@ -204,25 +274,56 @@ fn fixed_ntfs_file(file: &File, id: Identity) -> bool {
     ok != 0 && String::from_utf16_lossy(&fs).trim_end_matches('\0').eq_ignore_ascii_case("NTFS")
 }
 
-pub(super) struct Edit { file: File, expected: Snapshot, index: usize, pub(super) wanted: u32 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Operation { Modify(usize), Add, Remove(usize) }
+pub(super) struct Edit { file: File, expected: Snapshot, ace: Ace, operation: Operation, pub(super) wanted: u32 }
 impl Edit {
-    pub(super) fn begin(path: &Path, expected: &Snapshot, index: usize) -> Result<Self, String> {
-        let ace = expected.entries.get(index).filter(|a| a.editable()).ok_or("This entry is not editable.")?;
+    fn review(path: &Path, expected: &Snapshot) -> Result<(File,Snapshot),String> {
         let file = open(path, true)?;
         let current = snapshot(&file)?;
         if !expected.same(&current) { return Err("Identity or permissions changed. Refresh Properties.".into()); }
         if !fixed_ntfs_file(&file, current.identity) { return Err("Only ordinary files on local fixed NTFS volumes are editable.".into()); }
-        Ok(Self { file, expected: current, index, wanted: ace.mask })
+        Ok((file,current))
     }
-    pub(super) fn ace(&self) -> &Ace { &self.expected.entries[self.index] }
-    pub(super) fn toggle(&mut self, bit: u32) { if RIGHTS.iter().any(|(b,_)| *b == bit) { self.wanted ^= bit; } }
+    pub(super) fn begin(path: &Path, expected: &Snapshot, index: usize) -> Result<Self, String> {
+        let ace = expected.entries.get(index).filter(|a| a.editable()).ok_or("This entry is not editable.")?.clone();
+        let (file,current)=Self::review(path,expected)?;
+        let wanted=ace.mask;
+        Ok(Self { file, expected: current, ace, operation: Operation::Modify(index), wanted })
+    }
+    pub(super) fn begin_add(path: &Path, expected: &Snapshot, sid: &str) -> Result<Self,String> {
+        if sid_bytes(sid).is_none() { return Err("Enter a canonical numeric account SID (S-1-...).".into()); }
+        let (file,current)=Self::review(path,expected)?;
+        let bytes=current.acl.as_ref().ok_or("Null or absent DACL cannot be edited.")?;
+        if added_acl(bytes,sid,1).is_none() { return Err("Duplicate explicit Allow SID, unsupported ACE ordering or ACL limit.".into()); }
+        let ace=Ace{offset:0,kind:0,flags:0,mask:0,sid:sid.to_owned()};
+        Ok(Self{file,expected:current,ace,operation:Operation::Add,wanted:0})
+    }
+    pub(super) fn ace(&self) -> &Ace { &self.ace }
+    pub(super) fn adding(&self) -> bool { self.operation==Operation::Add }
+    pub(super) fn removing(&self) -> bool { matches!(self.operation,Operation::Remove(_)) }
+    pub(super) fn unchanged(&self) -> bool { matches!(self.operation,Operation::Modify(_))&&self.wanted==self.ace.mask }
+    pub(super) fn can_remove(&self) -> bool {
+        let Operation::Modify(index)=self.operation else{return false};
+        self.expected.acl.as_ref().and_then(|a|removed_acl(a,index)).is_some()
+    }
+    pub(super) fn review_remove(&mut self) {
+        if self.can_remove() { if let Operation::Modify(index)=self.operation { self.operation=Operation::Remove(index); } }
+    }
+    pub(super) fn toggle(&mut self, bit: u32) {
+        if !self.removing() && RIGHTS.iter().any(|(b,_)| *b == bit) { self.wanted ^= bit; }
+    }
     pub(super) fn save(&self) -> Result<(), String> {
-        if self.wanted == self.ace().mask { return Ok(()); }
+        if self.unchanged() { return Ok(()); }
         let now = snapshot(&self.file)?;
         if !self.expected.same(&now) { return Err("Permissions changed during review. Cancel and refresh.".into()); }
         let original = now.acl.as_ref().ok_or("No DACL to edit.")?;
-        let changed = changed_acl(original, self.index, self.wanted).ok_or("Invalid selection: keep at least one permission bit and preserve other rights.")?;
-        // Windows ACLs require DWORD alignment. Copy the full ACL, altering only the selected mask.
+        let changed = match self.operation {
+            Operation::Modify(index) => changed_acl(original,index,self.wanted),
+            Operation::Add => added_acl(original,&self.ace.sid,self.wanted),
+            Operation::Remove(index) => removed_acl(original,index),
+        }.ok_or("Invalid or unsupported ACL change. Select at least one right when adding/editing.")?;
+        // Windows ACLs require DWORD alignment. Copy the reviewed ACL.
         let mut aligned = vec![0u32; changed.len().div_ceil(4)];
         let dacl = aligned.as_mut_ptr().cast::<ACL>();
         unsafe {
@@ -239,10 +340,8 @@ impl Edit {
             || after.owner_group() != now.owner_group() || (after.control ^ now.control) & 0x1000 != 0 {
             return Err("Windows saved the ACL, but verification found a different result. Refresh and review; no automatic rollback.".into());
         }
-        // Compare all used ACE bytes, including unknown entries (padding may be normalized by the OS).
-        let actual = after.acl.as_ref().ok_or("Saved DACL is unavailable. Refresh before further edits.")?;
-        let n = used_end(&changed).ok_or("Cannot verify saved DACL.")?;
-        if used_end(actual) != Some(n) || actual.get(8..n) != changed.get(8..n) {
+        // Verify all used ACE bytes, including opaque entries and order.
+        if !same_acl(&after.acl,&Some(changed)) {
             return Err("Windows saved the ACL, but other entries differ. Refresh and review.".into());
         }
         Ok(())
@@ -290,6 +389,39 @@ mod tests {
         assert!(changed_acl(&empty,0,1).is_none());
     }
 
+    #[test] fn explicit_allow_insert_and_remove_canonical_order() {
+        // Explicit deny, explicit allow, inherited deny/allow; preserve every
+        // prior ACE byte and place the newly granted explicit ACE before inheritance.
+        let mut bytes=vec![2,0,0,0,4,0,0,0];
+        for (kind,flags,rid) in [(1u8,0u8,20u32),(0,0,21),(1,0x10,22),(0,0x10,23)] {
+            bytes.extend([kind,flags,20,0]);bytes.extend(1u32.to_le_bytes());
+            bytes.extend([1,1,0,0,0,0,0,5]);bytes.extend(rid.to_le_bytes());
+        }
+        let n=bytes.len()as u16;bytes[2..4].copy_from_slice(&n.to_le_bytes());
+        let new="S-1-5-21-100-200-300-400";
+        let sid=sid_bytes(new).unwrap();
+        assert_eq!(sid_text(&sid).as_deref(),Some(new));
+        for bad in ["S-1-5","s-1-5-21","S-1-5-021","S-1-5-+21","S-1-5-4294967296","S-1-281474976710656-21","BA"] {assert!(sid_bytes(bad).is_none(),"{bad}");}
+        let inserted=added_acl(&bytes,new,0x81).unwrap();
+        let list=entries(&inserted).unwrap();
+        assert_eq!(list.iter().map(|a|a.sid.as_str()).collect::<Vec<_>>(),["S-1-5-20","S-1-5-21",new,"S-1-5-22","S-1-5-23"]);
+        assert_eq!(list[2].mask,0x81);
+        assert_eq!(removed_acl(&inserted,2).unwrap(),bytes);
+        assert!(added_acl(&inserted,new,1).is_none());
+        assert!(added_acl(&bytes,new,0).is_none());
+        assert!(added_acl(&bytes,new,WRITE_DAC).is_none());
+        assert!(removed_acl(&bytes,0).is_none());
+        assert!(removed_acl(&bytes,3).is_none());
+        let mut disordered=bytes.clone();disordered[8]=0;disordered[28]=1;
+        assert!(added_acl(&disordered,new,1).is_none());
+        assert!(added_acl(&acl_bytes(),new,1).is_none());
+        let empty=[2,0,8,0,0,0,0,0];
+        let only=added_acl(&empty,new,1).unwrap();
+        assert!(removed_acl(&only,0).is_none());
+        let system=added_acl(&only,"S-1-5-18",1).unwrap();
+        assert!(removed_acl(&system,1).is_none());
+    }
+
     #[test] fn real_ntfs_edit_verifies_one_mask_and_refuses_stale_review() {
         use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW};
         let root = std::env::temp_dir().join(format!("wr-props-acl-{}",std::process::id()));
@@ -329,6 +461,22 @@ mod tests {
         assert_eq!(after.entries,expected);
         assert_eq!(after.owner_group(),before.owner_group());
         assert!(Edit::begin(&path,&before,i).is_err());
+        let another="S-1-5-21-314159-271828-161803-4243";
+        assert!(Edit::begin_add(&path,&after,sid).is_err());
+        let mut add=Edit::begin_add(&path,&after,another).unwrap();
+        add.toggle(1);add.toggle(128);
+        add.save().unwrap();drop(add);
+        let added=inspect(&path).unwrap();
+        let idx=added.entries.iter().position(|a|a.sid==another).unwrap();
+        assert_eq!(added.entries[idx].mask,129);
+        assert_eq!(added.owner_group(),after.owner_group());
+        assert!(Edit::begin_add(&path,&after,another).is_err());
+        let mut remove=Edit::begin(&path,&added,idx).unwrap();
+        assert!(remove.can_remove());remove.review_remove();assert!(remove.removing());
+        remove.save().unwrap();drop(remove);
+        let final_acl=inspect(&path).unwrap();
+        assert!(same_acl(&final_acl.acl,&after.acl));
+        assert_eq!(final_acl.owner_group(),after.owner_group());
         assert_eq!(std::fs::read(&path).unwrap(),b"test only");
         std::fs::remove_dir_all(root).unwrap();
     }
