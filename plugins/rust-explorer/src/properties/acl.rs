@@ -30,6 +30,19 @@ pub(super) const FOLDER_RIGHTS: [(u32,&str);8]=[
     (1,"List folder"),(2,"Create files"),(4,"Create folders"),(8,"Read extended attrs"),
     (16,"Write extended attrs"),(32,"Traverse folder"),(128,"Read attributes"),(256,"Write attributes"),
 ];
+// Explicit standard folder Allow scopes; no NO_PROPAGATE or inherited bit.
+pub(super) const ALLOW_SCOPES:[(u8,&str);7]=[
+    (0,"This folder only"),(3,"This folder, subfolders and files"),
+    (2,"This folder and subfolders"),(1,"This folder and files"),
+    (0x0b,"Subfolders and files only"),(0x0a,"Subfolders only"),(0x09,"Files only"),
+];
+fn allow_scope_label(flags:u8)->Option<&'static str>{
+    ALLOW_SCOPES.iter().find(|(f,_)|*f==flags).map(|(_,name)|*name)
+}
+fn concrete_scope_sid(sid:&str)->bool{
+    sid.len()<=96&&sid_bytes(sid).is_some()&&!sid.starts_with("S-1-3-")&&sid!="S-1-5-10"
+}
+fn critical_allow_sid(sid:&str)->bool{matches!(sid,"S-1-5-18"|"S-1-5-32-544")}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Identity { volume: u32, index: u64, created: u64, attributes: u32 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +51,10 @@ impl Ace {
     pub(super) fn editable(&self) -> bool {
         // Standard explicit allow only; no inheritance, conditional, generic, or object-specific ACEs.
         self.kind == 0 && self.flags == 0 && self.mask & 0xf000_0000 == 0 && !self.sid.is_empty() && self.sid.len()<=96
+    }
+    fn editable_folder_scope(&self)->bool{
+        self.kind==0&&allow_scope_label(self.flags).is_some()&&self.mask!=0&&self.mask&!EDIT_MASK==0&&
+            concrete_scope_sid(&self.sid)&&!critical_allow_sid(&self.sid)
     }
     fn editable_deny(&self)->bool{
         self.kind==1&&self.flags==0&&self.mask!=0&&self.mask&!EDIT_MASK==0&&sid_bytes(&self.sid).is_some()
@@ -71,7 +88,8 @@ impl Ace {
         let ty = match self.kind { 0 => "Allow".into(), 1 => "Deny".into(), n => format!("Advanced type {n}") };
         let origin = if self.flags & 0x10 != 0 { "Inherited" } else { "Direct" };
         let rights=if matches!(self.kind,0|1){rights_caption(self.mask,folder)}else{"Advanced rule".into()};
-        format!("{ty} · {origin} · {rights} · 0x{:08X} · flags 0x{:02X} · {}", self.mask, self.flags, self.sid)
+        let scope=if folder{allow_scope_label(self.flags).map(|v|format!("{v} · ")).unwrap_or_default()}else{String::new()};
+        format!("{ty} · {origin} · {scope}{rights} · 0x{:08X} · flags 0x{:02X} · {}", self.mask, self.flags, self.sid)
     }
 }
 
@@ -352,13 +370,17 @@ fn rewrite_acl(bytes: &[u8], start: usize, end: usize, replacement: &[u8], count
     Some(copy)
 }
 fn added_acl(bytes: &[u8], sid: &str, wanted: u32, folder:bool) -> Option<Vec<u8>> {
-    if wanted == 0 || wanted & !EDIT_MASK != 0 { return None; }
+    added_acl_scoped(bytes,sid,wanted,folder,0)
+}
+fn added_acl_scoped(bytes:&[u8],sid:&str,wanted:u32,folder:bool,flags:u8)->Option<Vec<u8>>{
+    if wanted==0||wanted&!EDIT_MASK!=0{return None}
+    if flags!=0&&(!folder||allow_scope_label(flags).is_none()||!concrete_scope_sid(sid)||critical_allow_sid(sid)){return None}
     let sid_data = sid_bytes(sid)?;
     if folder&&!folder_acl_supported(bytes){return None}
     let at = insertion_offset(bytes,folder)?;
-    if entries(bytes)?.iter().any(|a| a.kind==0 && a.flags==0 && a.sid==sid) { return None; }
+    if entries(bytes)?.iter().any(|a| a.kind==0 && a.flags==flags && a.sid==sid) { return None; }
     let size = u16::try_from(8+sid_data.len()).ok()?;
-    let mut ace = vec![0,0]; // ACCESS_ALLOWED_ACE, explicit and non-inheritable
+    let mut ace = vec![0,flags]; // ACCESS_ALLOWED_ACE, explicit with reviewed scope
     ace.extend_from_slice(&size.to_le_bytes());
     ace.extend_from_slice(&wanted.to_le_bytes());
     ace.extend_from_slice(&sid_data);
@@ -381,6 +403,27 @@ fn changed_acl(bytes: &[u8], index: usize, wanted: u32) -> Option<Vec<u8>> {
     let mut copy = bytes.to_vec();
     copy[ace.offset+4..ace.offset+8].copy_from_slice(&wanted.to_le_bytes());
     Some(copy)
+}
+
+// Only bounded explicit Allow rules may change scope; never alter inherited
+// or create duplicate entries, or change special principals or administrative rights.
+fn changed_folder_scope(bytes:&[u8],index:usize,wanted:u32,flags:u8)->Option<Vec<u8>>{
+    if !folder_acl_supported(bytes){return None}
+    let list=entries(bytes)?;let ace=list.get(index)?;
+    if ace.flags==0&&flags==0{return changed_acl(bytes,index,wanted)}
+    if !ace.editable_folder_scope()||allow_scope_label(flags).is_none()||wanted==0||wanted&!EDIT_MASK!=0{return None}
+    if list.iter().enumerate().any(|(i,a)|i!=index&&a.kind==0&&a.flags==flags&&a.sid==ace.sid){return None}
+    let mut out=bytes.to_vec();out[ace.offset+1]=flags;
+    out[ace.offset+4..ace.offset+8].copy_from_slice(&wanted.to_le_bytes());
+    folder_acl_supported(&out).then_some(out)
+}
+fn removed_folder_scope(bytes:&[u8],index:usize)->Option<Vec<u8>>{
+    if !folder_acl_supported(bytes){return None}
+    let list=entries(bytes)?;let ace=list.get(index)?;
+    if ace.flags==0{return removed_acl(bytes,index,true)}
+    if !ace.editable_folder_scope(){return None}
+    let out=rewrite_acl(bytes,ace.offset,ace.offset+usize::from(u16_at(bytes,ace.offset+2)?),&[],-1)?;
+    folder_acl_supported(&out).then_some(out)
 }
 
 #[derive(Clone, Debug)]
@@ -437,7 +480,8 @@ impl Snapshot {
         let index = row_index.checked_sub(3)?;
         if self.identity.attributes&0x10!=0&&!self.acl.as_ref().is_some_and(|a|folder_acl_supported(a)){return None}
         let ace=self.entries.get(index)?;
-        (ace.editable()||(self.can_add_deny()&&ace.editable_deny())).then_some(index)
+        (ace.editable()||(self.identity.attributes&0x10!=0&&ace.editable_folder_scope())||
+            (self.can_add_deny()&&ace.editable_deny())).then_some(index)
     }
 }
 
@@ -1073,7 +1117,7 @@ impl DenyEdit{
 enum Operation { Modify(usize), Add, Remove(usize) }
 pub(super) struct Edit {
     file:File, expected:Snapshot, ace:Ace, operation:Operation,pub(super) wanted:u32,
-    folder_path:Option<PathBuf>,_parent_locks:Vec<File>,
+    folder_path:Option<PathBuf>,scope:Option<u8>,_parent_locks:Vec<File>,
 }
 // SetSecurityInfo can normally propagate ACLs to existing descendants, even
 // when the specific edited ACE is non-inheritable. Microsoft documents that
@@ -1111,26 +1155,62 @@ impl Edit {
     pub(super) fn folder(&self)->bool{self.folder_path.is_some()}
     pub(super) fn rights(&self)->&'static [(u32,&'static str);8]{if self.folder(){&FOLDER_RIGHTS}else{&RIGHTS}}
     pub(super) fn begin(path: &Path, expected: &Snapshot, index: usize) -> Result<Self, String> {
-        let ace = expected.entries.get(index).filter(|a| a.editable()).ok_or("This entry is not editable.")?.clone();
+        let folder=expected.identity.attributes&0x10!=0;
+        let ace=expected.entries.get(index).filter(|a|a.editable()||(folder&&a.editable_folder_scope())).ok_or("This entry is not editable.")?.clone();
         let (file,current,folder_path,_parent_locks)=Self::review(path,expected)?;
         let wanted=ace.mask;
-        Ok(Self { file, expected: current, ace, operation: Operation::Modify(index), wanted,folder_path,_parent_locks })
+        let scope=Some(ace.flags);
+        Ok(Self { file, expected: current, ace, operation: Operation::Modify(index), wanted,folder_path,scope,_parent_locks })
     }
     pub(super) fn begin_add(path: &Path, expected: &Snapshot, sid: &str) -> Result<Self,String> {
         if sid_bytes(sid).is_none() { return Err("Enter a canonical numeric account SID (S-1-...).".into()); }
         let (file,current,folder_path,_parent_locks)=Self::review(path,expected)?;
         let bytes=current.acl.as_ref().ok_or("Null or absent DACL cannot be edited.")?;
-        if added_acl(bytes,sid,1,folder_path.is_some()).is_none() { return Err("Duplicate explicit Allow SID, unsupported ACE ordering or ACL limit.".into()); }
+        let folder=folder_path.is_some();
+        let scope=added_acl(bytes,sid,1,folder).map(|_|0);
+        if scope.is_none()&&(!folder||!ALLOW_SCOPES.iter().any(|(flags,_)|added_acl_scoped(bytes,sid,1,true,*flags).is_some())){
+            return Err("Duplicate explicit Allow SID/scope, unsupported ACE ordering or ACL limit.".into())
+        }
         let ace=Ace{offset:0,kind:0,flags:0,mask:0,sid:sid.to_owned()};
-        Ok(Self{file,expected:current,ace,operation:Operation::Add,wanted:0,folder_path,_parent_locks})
+        Ok(Self{file,expected:current,ace,operation:Operation::Add,wanted:0,folder_path,scope,_parent_locks})
     }
     pub(super) fn ace(&self) -> &Ace { &self.ace }
     pub(super) fn adding(&self) -> bool { self.operation==Operation::Add }
     pub(super) fn removing(&self) -> bool { matches!(self.operation,Operation::Remove(_)) }
-    pub(super) fn unchanged(&self) -> bool { matches!(self.operation,Operation::Modify(_))&&self.wanted==self.ace.mask }
+    pub(super) fn unchanged(&self) -> bool { matches!(self.operation,Operation::Modify(_))&&self.wanted==self.ace.mask&&self.scope==Some(self.ace.flags) }
+    pub(super) fn scope_label(&self)->&'static str{self.scope.and_then(allow_scope_label).unwrap_or("Choose a scope")}
+    pub(super) fn original_scope_label(&self)->&'static str{allow_scope_label(self.ace.flags).unwrap_or("Unsupported scope")}
+    pub(super) fn selected_scope(&self)->Option<u8>{self.scope}
+    pub(super) fn can_choose_scope(&self)->bool{
+        self.folder()&&!self.removing()&&(self.adding()||self.ace.editable_folder_scope())
+    }
+    pub(super) fn scope_available(&self,flags:u8)->bool{
+        if !self.can_choose_scope(){return false}
+        let Some(bytes)=self.expected.acl.as_ref()else{return false};
+        match self.operation{
+            Operation::Add=>added_acl_scoped(bytes,&self.ace.sid,self.wanted.max(1),true,flags).is_some(),
+            Operation::Modify(i)=>changed_folder_scope(bytes,i,if self.wanted==0{self.ace.mask}else{self.wanted},flags).is_some(),
+            _=>false,
+        }
+    }
+    pub(super) fn choose_scope(&mut self,flags:u8){if self.scope_available(flags){self.scope=Some(flags);}}
+    pub(super) fn needs_scope_confirm(&self)->bool{
+        self.folder()&&(self.ace.flags!=0||self.scope.is_some_and(|f|f!=0))
+    }
+    fn planned(&self,bytes:&[u8])->Option<Vec<u8>>{
+        match self.operation{
+            Operation::Modify(i) if self.folder()=>changed_folder_scope(bytes,i,self.wanted,self.scope?),
+            Operation::Modify(i)=>changed_acl(bytes,i,self.wanted),
+            Operation::Add if self.scope==Some(0)=>added_acl(bytes,&self.ace.sid,self.wanted,self.folder()),
+            Operation::Add=>added_acl_scoped(bytes,&self.ace.sid,self.wanted,self.folder(),self.scope?),
+            Operation::Remove(i) if self.folder()=>removed_folder_scope(bytes,i),
+            Operation::Remove(i)=>removed_acl(bytes,i,false),
+        }
+    }
+    pub(super) fn can_review(&self)->bool{self.unchanged()||self.expected.acl.as_ref().is_some_and(|a|self.planned(a).is_some())}
     pub(super) fn can_remove(&self) -> bool {
         let Operation::Modify(index)=self.operation else{return false};
-        self.expected.acl.as_ref().and_then(|a|removed_acl(a,index,self.folder())).is_some()
+        self.expected.acl.as_ref().and_then(|a|if self.folder(){removed_folder_scope(a,index)}else{removed_acl(a,index,false)}).is_some()
     }
     pub(super) fn review_remove(&mut self) {
         if self.can_remove() { if let Operation::Modify(index)=self.operation { self.operation=Operation::Remove(index); } }
@@ -1151,11 +1231,7 @@ impl Edit {
             return Err("Folder access rules are no longer supported.".into())
         }
         let original = now.acl.as_ref().ok_or("No DACL to edit.")?;
-        let changed = match self.operation {
-            Operation::Modify(index) => changed_acl(original,index,self.wanted),
-            Operation::Add => added_acl(original,&self.ace.sid,self.wanted,self.folder()),
-            Operation::Remove(index) => removed_acl(original,index,self.folder()),
-        }.ok_or("Invalid or unsupported ACL change. Select at least one right when adding/editing.")?;
+        let changed=self.planned(original).ok_or("Invalid or unsupported ACL change. Review the scope and select at least one right.")?;
         // Windows ACLs require DWORD alignment. Copy the reviewed ACL.
         let mut aligned = vec![0u32; changed.len().div_ceil(4)];
         let dacl = aligned.as_mut_ptr().cast::<ACL>();
@@ -1604,6 +1680,39 @@ mod tests {
         assert!(removed_acl(&only,0,true).is_none()); // would leave no effective Allow
     }
 
+    #[test] fn scoped_folder_allow_preserves_other_bytes_and_rejects_unsafe_changes(){
+        let mut bytes=vec![2,0,0,0,3,0,0,0];
+        for (kind,flags,rid) in [(1u8,3u8,22u32),(0,0,23),(0,0x13,24)]{
+            bytes.extend([kind,flags,20,0]);bytes.extend(1u32.to_le_bytes());
+            bytes.extend([1,1,0,0,0,0,0,5]);bytes.extend(rid.to_le_bytes());
+        }
+        let n=bytes.len()as u16;bytes[2..4].copy_from_slice(&n.to_le_bytes());
+        let sid="S-1-5-21-100-200-300-1100";
+        for (flags,_) in ALLOW_SCOPES{
+            let added=added_acl_scoped(&bytes,sid,128,true,flags).unwrap();
+            let list=entries(&added).unwrap();
+            assert_eq!(list[2].flags,flags);assert_eq!(list[2].sid,sid);
+            assert_eq!(&added[8..48],&bytes[8..48]);assert_eq!(&added[list[3].offset..],&bytes[48..]);
+            assert!(added_acl_scoped(&added,sid,1,true,flags).is_none());
+            let changed=changed_folder_scope(&added,2,129,0x09).unwrap();
+            let c=entries(&changed).unwrap();assert_eq!(c[2].flags,0x09);assert_eq!(c[2].mask,129);
+            assert_eq!(removed_folder_scope(&changed,2).unwrap(),bytes);
+            assert!(changed_folder_scope(&added,3,128,0).is_none());
+        }
+        let direct=added_acl(&bytes,sid,128,true).unwrap();
+        let scoped=added_acl_scoped(&direct,sid,128,true,3).unwrap();
+        assert!(changed_folder_scope(&scoped,2,128,3).is_none()); // duplicate SID/scope
+        assert!(added_acl_scoped(&bytes,sid,WRITE_DAC,true,3).is_none());
+        assert!(added_acl_scoped(&bytes,sid,1,false,3).is_none());
+        for flags in [4,8,0x13,0x80]{assert!(added_acl_scoped(&bytes,sid,1,true,flags).is_none());}
+        for sid in ["S-1-3-0","S-1-5-10","S-1-5-18","S-1-5-32-544"]{
+            assert!(added_acl_scoped(&bytes,sid,1,true,3).is_none());
+        }
+        let mut only=vec![2,0,28,0,1,0,0,0];only.extend_from_slice(&bytes[28..48]);
+        assert!(changed_folder_scope(&only,0,1,0x0b).is_none()); // last effective Allow
+        assert!(removed_folder_scope(&only,0).is_none());
+    }
+
     #[test] fn folder_deny_preserves_explicit_deny_prefix_and_inheritance(){
         let mut bytes=vec![2,0,0,0,5,0,0,0];
         for (kind,flags,rid) in [(1u8,3u8,22u32),(1,0,23),(0,3,24),(1,0x13,25),(0,0x13,26)]{
@@ -1943,6 +2052,93 @@ mod tests {
         let final_state=inspect(&folder).unwrap();assert!(same_acl(&initial.acl,&final_state.acl));
         assert_eq!(initial.owner_sid,final_state.owner_sid);assert_eq!(initial.group_sid,final_state.group_sid);
         assert_eq!(initial.control&DACL_PROTECTED,final_state.control&DACL_PROTECTED);check_unchanged();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test] fn real_ntfs_scoped_folder_allow_changes_only_target_and_new_children(){
+        use windows_sys::Win32::Security::{GetSecurityDescriptorDacl,Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW};
+        let root=std::env::temp_dir().join(format!("wr-props-folder-scoped-allow-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let Ok((_,attr,locks))=super::super::versions::target(&root)else{
+            std::fs::remove_dir_all(root).unwrap();eprintln!("Scoped Allow fixture requires ordinary fixed NTFS");return
+        };
+        drop(attr);drop(locks);
+        let account=process_account().unwrap();let parent=open(&root,true).unwrap();
+        let text=winrust_common::wide(&format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)",account.sid));
+        unsafe{
+            let mut sd=std::ptr::null_mut();
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(),SDDL_REVISION_1,&mut sd,std::ptr::null_mut()),0);
+            let _sd=Local(sd.cast());let(mut present,mut defaulted)=(0,0);let mut dacl=std::ptr::null_mut();
+            assert_ne!(GetSecurityDescriptorDacl(sd,&mut present,&mut dacl,&mut defaulted),0);assert_ne!(present,0);
+            assert_eq!(SetSecurityInfo(parent.as_raw_handle(),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|DACL_PROTECTION_INFO,
+                std::ptr::null_mut(),std::ptr::null_mut(),dacl,std::ptr::null_mut()),0);
+        }
+        drop(parent);
+        let folder=root.join("folder");let sibling=root.join("sibling");
+        let sub=folder.join("sub");let child=folder.join("child.txt");let nested=sub.join("nested.txt");
+        std::fs::create_dir_all(&sub).unwrap();std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(&child,b"child content").unwrap();std::fs::write(&nested,b"nested content").unwrap();
+        let unchanged_paths=[&root,&sibling,&sub,&child,&nested];
+        let unchanged:Vec<_>=unchanged_paths.iter().map(|p|inspect(p).unwrap()).collect();
+        let check_unchanged=||{
+            for (path,before) in unchanged_paths.iter().zip(&unchanged){
+                assert!(before.same(&inspect(path).unwrap()),"Unexpected descendant or parent change: {}",path.display());
+            }
+            assert_eq!(std::fs::read(&child).unwrap(),b"child content");assert_eq!(std::fs::read(&nested).unwrap(),b"nested content");
+        };
+        let initial=inspect(&folder).unwrap();assert!(initial.can_add());
+        let sid="S-1-5-21-100-200-300-1100";
+        let mut direct=Edit::begin_add(&folder,&initial,sid).unwrap();direct.toggle(128);
+        direct.save().unwrap();drop(direct);
+        let with_direct=inspect(&folder).unwrap();
+        let mut next=Edit::begin_add(&folder,&with_direct,sid).unwrap();
+        assert_eq!(next.selected_scope(),None);next.toggle(128);assert!(!next.can_review());
+        assert!(!next.scope_available(0));assert!(next.scope_available(3));drop(next);
+        let direct_index=with_direct.entries.iter().position(|a|a.sid==sid&&a.flags==0).unwrap();
+        let mut cleanup=Edit::begin(&folder,&with_direct,direct_index).unwrap();
+        cleanup.review_remove();cleanup.save().unwrap();drop(cleanup);
+        let initial=inspect(&folder).unwrap();check_unchanged();
+        let mut cancelled=Edit::begin_add(&folder,&initial,sid).unwrap();
+        assert_eq!(cancelled.selected_scope(),Some(0));cancelled.choose_scope(3);cancelled.toggle(128);
+        assert!(cancelled.needs_scope_confirm());assert!(cancelled.can_review());drop(cancelled);
+        assert!(initial.same(&inspect(&folder).unwrap()));check_unchanged();
+        let mut add=Edit::begin_add(&folder,&initial,sid).unwrap();
+        for (flags,_) in ALLOW_SCOPES{assert!(add.scope_available(flags));}
+        add.choose_scope(3);add.toggle(128);
+        let busy=OpenOptions::new().access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&folder).unwrap();
+        assert!(add.save().is_err());drop(busy);assert!(initial.same(&inspect(&folder).unwrap()));
+        add.save().unwrap();drop(add);check_unchanged();
+        let added=inspect(&folder).unwrap();let index=added.entries.iter().position(|a|a.sid==sid&&a.flags==3).unwrap();
+        assert!(same_acl(&added.acl,&added_acl_scoped(initial.acl.as_ref().unwrap(),sid,128,true,3)));
+        assert!(Edit::begin_add(&folder,&initial,sid).is_err());
+        let duplicate=Edit::begin_add(&folder,&added,sid).unwrap();
+        assert!(!duplicate.scope_available(3));drop(duplicate);
+        let before_file=folder.join("future-before.txt");let before_sub=folder.join("future-before-sub");
+        std::fs::write(&before_file,b"future before").unwrap();std::fs::create_dir(&before_sub).unwrap();
+        let before_file_acl=inspect(&before_file).unwrap();let before_sub_acl=inspect(&before_sub).unwrap();
+        assert!(before_file_acl.entries.iter().any(|a|a.sid==sid&&a.flags==0x10&&a.mask==128));
+        assert!(before_sub_acl.entries.iter().any(|a|a.sid==sid&&a.flags==0x13&&a.mask==128));
+        let mut change=Edit::begin(&folder,&added,index).unwrap();
+        assert!(change.can_choose_scope());change.choose_scope(0x09);change.toggle(1);
+        assert!(change.can_review());change.save().unwrap();drop(change);check_unchanged();
+        let changed=inspect(&folder).unwrap();assert_eq!(changed.entries[index].flags,0x09);assert_eq!(changed.entries[index].mask,129);
+        assert!(before_file_acl.same(&inspect(&before_file).unwrap()));assert!(before_sub_acl.same(&inspect(&before_sub).unwrap()));
+        let later_file=folder.join("future-after.txt");let later_sub=folder.join("future-after-sub");
+        std::fs::write(&later_file,b"future after").unwrap();std::fs::create_dir(&later_sub).unwrap();
+        let later_file_acl=inspect(&later_file).unwrap();let later_sub_acl=inspect(&later_sub).unwrap();
+        assert!(later_file_acl.entries.iter().any(|a|a.sid==sid&&a.flags==0x10&&a.mask==129));
+        assert!(later_sub_acl.entries.iter().any(|a|a.sid==sid&&a.flags==0x19&&a.mask==129));
+        let mut remove=Edit::begin(&folder,&changed,index).unwrap();assert!(remove.can_remove());remove.review_remove();
+        assert!(remove.needs_scope_confirm());remove.save().unwrap();drop(remove);check_unchanged();
+        let after=inspect(&folder).unwrap();assert!(same_acl(&after.acl,&initial.acl));
+        assert_eq!(after.owner_sid,initial.owner_sid);assert_eq!(after.group_sid,initial.group_sid);
+        assert_eq!(after.control&DACL_PROTECTED,initial.control&DACL_PROTECTED);
+        assert!(before_file_acl.same(&inspect(&before_file).unwrap()));assert!(before_sub_acl.same(&inspect(&before_sub).unwrap()));
+        assert!(later_file_acl.same(&inspect(&later_file).unwrap()));assert!(later_sub_acl.same(&inspect(&later_sub).unwrap()));
+        let final_child=folder.join("future-final.txt");std::fs::write(&final_child,b"final").unwrap();
+        assert!(!inspect(&final_child).unwrap().entries.iter().any(|a|a.sid==sid));
         std::fs::remove_dir_all(root).unwrap();
     }
 
