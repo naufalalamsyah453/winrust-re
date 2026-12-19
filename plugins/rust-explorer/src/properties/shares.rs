@@ -23,6 +23,42 @@ impl Access{
     fn marker(self)->&'static str{match self{Self::Read=>MARKER,Self::Change=>CHANGE_MARKER}}
     pub(super) fn label(self)->&'static str{match self{Self::Read=>"Read",Self::Change=>"Change"}}
     pub(super) fn description(self)->&'static str{match self{Self::Read=>"Read and execute",Self::Change=>"Read, create, modify and delete"}}
+    // The remark binds a managed share to the operator who created it. A share
+    // granted to the operator keeps the original marker; one granted to another
+    // reviewed user also records the creator, so only that creator can remove it.
+    fn remark(self,grantee:&str,operator:&str)->String{
+        if grantee==operator{self.marker().into()}else{format!("{}; creator {operator}",self.marker())}
+    }
+}
+/// A named grantee is accepted only as an ordinary local/domain/Entra user, never a
+/// group, built-in, well-known or guest principal (Everyone, Users, Authenticated Users...).
+pub(super) fn grantee_sid_allowed(sid:&str)->bool{
+    let Some(tail)=sid.strip_prefix("S-1-")else{return false};
+    let parts:Vec<&str>=tail.split('-').collect();
+    if parts.iter().any(|p|p.is_empty()||!p.bytes().all(|b|b.is_ascii_digit())){return false}
+    let rid=parts.last().and_then(|p|p.parse::<u32>().ok());
+    match parts.as_slice(){
+        ["5","21",_,_,_,_]=>matches!(rid,Some(r) if r>=1000||r==500),
+        ["12","1",_,_,_,_]=>rid.is_some(),
+        _=>false,
+    }
+}
+/// The operator's own account (the default) needs no extra check.
+pub(super) fn check_grantee(account:&super::acl::Account,operator:&str)->Result<(),String>{
+    if account.sid==operator{return Ok(())}
+    if account.kind!="User"{return Err("Choose a Windows user account. Groups and built-in principals are not accepted.".into())}
+    if !grantee_sid_allowed(&account.sid){return Err("This account class is not accepted for a share (broad, built-in, guest or unsupported principal).".into())}
+    Ok(())
+}
+// Resolve the reviewed name again immediately before the write; refuse any change.
+fn revalidate_grantee(account:&super::acl::Account,operator:&str)->Result<(),String>{
+    check_grantee(account,operator)?;
+    if account.sid==operator{return Ok(())}
+    let again=super::acl::resolve_account(&account.name)?;
+    if again.sid!=account.sid||again.name!=account.name||again.kind!=account.kind{
+        return Err("The account no longer resolves to the reviewed identity. Review it again.".into());
+    }
+    Ok(())
 }
 const NOT_FOUND: u32 = 2310; // NERR_NetNameNotFound
 const MORE_DATA: u32 = 234;
@@ -196,11 +232,15 @@ impl ShareAcl{
             Self::Rules(rules)
         }
     }
-    fn single_access(&self,sid:&str)->Option<Access>{
+    fn single_rule(&self)->Option<(Access,&str)>{
         let Self::Rules(rules)=self else{return None};
         let [rule]=rules.as_slice()else{return None};
-        if rule.kind!=0||rule.flags!=0||rule.sid.as_deref()!=Some(sid){return None}
-        match rule.mask{Some(READ_EXECUTE)=>Some(Access::Read),Some(CHANGE)=>Some(Access::Change),_=>None}
+        if rule.kind!=0||rule.flags!=0{return None}
+        let access=match rule.mask{Some(READ_EXECUTE)=>Access::Read,Some(CHANGE)=>Access::Change,_=>return None};
+        Some((access,rule.sid.as_deref()?))
+    }
+    fn single_access(&self,sid:&str)->Option<Access>{
+        self.single_rule().filter(|(_,s)|*s==sid).map(|(a,_)|a)
     }
     fn note(&self)->String{match self{
         Self::Unavailable=>"Share permissions unavailable; do not infer access.".into(),
@@ -221,12 +261,13 @@ pub(super) struct Share {
     acl:ShareAcl,
 }
 impl Share {
-    pub(super) fn managed_access(&self,target:&Target,sid:&str)->Option<Access>{
+    // `operator` is the account running WinRust. The grantee is read from the
+    // single Allow entry; the remark must match what this operator would have written.
+    pub(super) fn managed_access(&self,target:&Target,operator:&str)->Option<Access>{
         if self.kind!=0||!valid_name(&self.name)||!path_equal(&self.path,&target.path){return None}
-        let access=self.acl.single_access(sid)?;
-        (self.comment==access.marker()).then_some(access)
-    }
-    pub(super) fn removable(&self,target:&Target,sid:&str)->bool{self.managed_access(target,sid).is_some()&&self.connections==0}
+        let (access,grantee)=self.acl.single_rule()?;
+        (self.comment==access.remark(grantee,operator)).then_some(access)
+    }    pub(super) fn removable(&self,target:&Target,sid:&str)->bool{self.managed_access(target,sid).is_some()&&self.connections==0}
     pub(super) fn rules(&self)->&[Rule]{if let ShareAcl::Rules(r)=&self.acl{r}else{&[]}}
     pub(super) fn acl_note(&self)->String{self.acl.note()}
     pub(super) fn pages(&self)->usize{self.rules().len().div_ceil(2).max(1)}
@@ -347,15 +388,20 @@ fn verify_target(path:&Path,expected:&Inspection)->Result<(Vec<File>,Target),Str
     locks.push(live);locks.push(file);
     Ok((locks,target))
 }
-pub(super) fn create(path:&Path,expected:&Inspection,name:&str,access:Access)->Result<String,String>{
+/// `grantee` is the reviewed named account; `None` keeps the current-account default.
+pub(super) fn create(path:&Path,expected:&Inspection,name:&str,access:Access,grantee:Option<&super::acl::Account>)->Result<String,String>{
     if !valid_name(name){return Err("Use 1–64 letters, digits, underscore or hyphen.".into());}
     let (_file,target)=verify_target(path,expected)?;
+    let grantee_sid=match grantee{
+        Some(account)=>{revalidate_grantee(account,&expected.sid)?;account.sid.clone()}
+        None=>expected.sid.clone(),
+    };
     if get(name)?.is_some(){return Err("A share with that name already exists. Nothing was replaced.".into());}
-    let sd=descriptor(&expected.sid,access)?;
+    let sd=descriptor(&grantee_sid,access)?;
     // Verify the restrictive descriptor before it reaches the API. No NULL DACL.
-    if ShareAcl::read(sd.0).single_access(&expected.sid)!=Some(access){return Err("Cannot verify the reviewed share descriptor.".into());}
+    if ShareAcl::read(sd.0).single_access(&grantee_sid)!=Some(access){return Err("Cannot verify the reviewed share descriptor.".into());}
     let mut netname=winrust_common::wide(name);
-    let mut comment=winrust_common::wide(access.marker());
+    let mut comment=winrust_common::wide(&access.remark(&grantee_sid,&expected.sid));
     let mut folder=winrust_common::wide(&target.path);
     let mut info=SHARE_INFO_502{
         shi502_netname:netname.as_mut_ptr(),shi502_type:0,shi502_remark:comment.as_mut_ptr(),
@@ -366,7 +412,7 @@ pub(super) fn create(path:&Path,expected:&Inspection,name:&str,access:Access)->R
     let code=unsafe{NetShareAdd(std::ptr::null_mut(),502,(&mut info as *mut SHARE_INFO_502).cast(),&mut parm)};
     if code!=0{return Err(format!("{} Parameter: {parm}.",err("Could not create share",code)));}
     match get(name){
-        Ok(Some(s)) if s.name.eq_ignore_ascii_case(name) && s.managed_access(&target,&expected.sid)==Some(access) && share_target(&s.path,&target).is_ok()=>Ok(format!("Share created: {}",unc(name))),
+        Ok(Some(s)) if s.name.eq_ignore_ascii_case(name) && s.managed_access(&target,&expected.sid)==Some(access) && s.acl.single_access(&grantee_sid)==Some(access) && share_target(&s.path,&target).is_ok()=>Ok(format!("Share created: {}",unc(name))),
         _=>Err("Windows accepted creation, but the resulting share could not be verified. Review the SMB share before using it; no automatic deletion.".into()),
     }
 }
@@ -435,6 +481,44 @@ mod tests{
         let mut candidate=share();candidate.acl=ShareAcl::Rules(rules);
         assert!(!candidate.removable(&target(),"S-1-5-18"));
         assert!(candidate.copy_text().contains("S-1-1-0"));
+    }
+    fn account(kind:&'static str,sid:&str)->super::super::acl::Account{
+        super::super::acl::Account{name:r"PC\user".into(),kind,sid:sid.into()}
+    }
+    #[test]fn named_grantee_is_an_ordinary_user_never_a_broad_principal(){
+        for ok in ["S-1-5-21-1-2-3-1001","S-1-5-21-1-2-3-500","S-1-12-1-1-2-3-4"]{assert!(grantee_sid_allowed(ok),"{ok}");}
+        for bad in ["S-1-1-0","S-1-5-11","S-1-5-32-545","S-1-5-32-544","S-1-5-7","S-1-5-2","S-1-5-4","S-1-5-18",
+            "S-1-5-21-1-2-3-501","S-1-5-21-1-2-3-513","S-1-5-21-1-2-3-514","S-1-5-21-1-2-3-515","S-1-5-21-1-2-3-999",
+            "S-1-5-21-1-2-3","S-1-5-21-1-2-3-1001-5","S-1-5-21-1-2-3-","S-1-5-21)(A;;FA;;;WD","S-1-5-21-1-2-3-4294967296",""]{
+            assert!(!grantee_sid_allowed(bad),"{bad}");
+        }
+        let operator="S-1-5-21-1-2-3-1001";
+        assert!(check_grantee(&account("User","S-1-5-21-1-2-3-1002"),operator).is_ok());
+        assert!(check_grantee(&account("Process token user",operator),operator).is_ok());
+        assert!(check_grantee(&account("Group","S-1-5-21-1-2-3-1500"),operator).is_err());
+        assert!(check_grantee(&account("Built-in group","S-1-1-0"),operator).is_err());
+        assert!(check_grantee(&account("User","S-1-1-0"),operator).is_err());
+    }
+    #[test]fn named_grantee_share_is_bound_to_its_creator(){
+        let (operator,other)=("S-1-5-21-1-2-3-1001","S-1-5-21-1-2-3-1002");
+        let target=target();
+        for access in [Access::Read,Access::Change]{
+            let mut candidate=share();
+            candidate.acl=ShareAcl::read(descriptor(other,access).unwrap().0);
+            // A different grantee with the legacy current-account marker is not managed.
+            candidate.comment=access.marker().into();
+            assert_eq!(candidate.managed_access(&target,operator),None);
+            candidate.comment=access.remark(other,operator);
+            assert_eq!(candidate.managed_access(&target,operator),Some(access));
+            assert!(candidate.removable(&target,operator));
+            // Another operator can neither identify nor remove the creator's named-user share.
+            assert_eq!(candidate.managed_access(&target,"S-1-5-21-1-2-3-1003"),None);
+            // The grantee itself, as operator, cannot remove a share it did not create.
+            assert_eq!(candidate.managed_access(&target,other),None);
+            // Current-account shares keep the original marker.
+            assert_eq!(access.remark(operator,operator),access.marker());
+            assert!(access.remark(other,operator).len()<256);
+        }
     }
     #[test]fn descriptors_have_exactly_one_reviewed_ace_without_broad_grant(){
         let sid="S-1-5-21-1-2-3-1001";

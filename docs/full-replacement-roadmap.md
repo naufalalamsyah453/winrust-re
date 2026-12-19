@@ -17,8 +17,9 @@ verified Windows CI [50478529201](https://github.com/naufalalamsyah453/winrust-r
 build, workspace tests, rust-search tests and restore/app-renderer tests passed;
 publish skipped. A later documentation-only commit may be the branch tip.
 Draft PR #1 is open; no release gate is signed off by this CI run alone.
-Next implementation: exact named-user Sharing selection, then guarded managed
-share Read/Change permission edits. Continue in dev-full-roadmap; preserve
+Named-user Sharing selection is now implemented on the branch (CI pending, see
+Sharing below). Next implementation: guarded managed share Read/Change
+permission edits. Continue in dev-full-roadmap; preserve
 the P0 gates and safety/acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -648,8 +649,24 @@ the P0 gates and safety/acceptance matrix below.
   absent and NULL DACL and multiple-entry inspection. Windows CI passed
   (50478529201), including full build and test steps; publish skipped.
   Live SMB service, actual authenticated access/denial and competing-client
-  acceptance remain required. Next: exact named-user share selection, guarded
-  permission changes and client acceptance. See [SHARE_INFO_502](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/ns-lmshare-share_info_502).
+  acceptance remain required. Named-account increment (19 Dec 2026, awaiting
+  Windows CI; not acceptance): Create share has Choose account. An exact
+  Windows user name (no raw SID, group or wildcard) is resolved on a background
+  worker with LookupAccountNameW plus reverse SID verification; the canonical
+  name, type and full SID are reviewed, and the name is resolved again on the
+  worker immediately before NetShareAdd (any SID/name/type change is refused).
+  Accepted: ordinary local/domain user SIDs (S-1-5-21 with RID 500 or 1000+) and
+  Entra ID user SIDs (S-1-12-1); refused: groups, built-in/well-known principals
+  (Everyone, Users, Authenticated Users, Administrators, SYSTEM...), Guest, domain
+  groups and unresolved names. Default stays current-account Read, and the
+  share ACL is still exactly one Allow ACE (Read or Change, never Full Control).
+  The operator is distinguished from the grantee: a share granted to another
+  user records `; creator <operator SID>` in its remark, and is managed/removable
+  only by that creator while idle; current-account shares keep the original
+  marker, so the managed-share guard is not widened. Unit tests cover the
+  accepted/refused SID classes, creator binding and non-transferability; real
+  named-user authenticated access/denial and domain/Entra accounts are still
+  untested. Next: guarded permission changes and client acceptance. See [SHARE_INFO_502](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/ns-lmshare-share_info_502).
   Previous Versions now queries existing
   client-accessible local VSS snapshots through WMI Win32_ShadowCopy in
   a bounded background enumeration (no backup creation/mount/deletion or
@@ -719,7 +736,8 @@ the P0 gates and safety/acceptance matrix below.
   folders, other datasets and unsupported layouts are not inferred.
   Guarded File History file copy passed Windows CI (run 50434392530).
   Bounded VSS folder copy also passed Windows CI (run 50435802976); real VSS acceptance remains pending.
-  Next: named-account Sharing and managed permission changes, real VSS folder
+  Next: managed Sharing permission changes (named-account selection is on the
+  branch, awaiting CI/acceptance), real VSS folder
   and configured File History acceptance, catalog-aware File History folder
   recovery, remaining supported ACL/Deny rights/account classes and advanced
   ACE types, real file/folder inheritance, ownership, current/named-user
