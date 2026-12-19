@@ -444,7 +444,7 @@ pub(super) fn remove(path:&Path,expected:&Inspection,share:&Share)->Result<Strin
 fn set_remark(name:&str,remark:&str)->Result<(),String>{
     let mut name=winrust_common::wide(name);
     let mut remark=winrust_common::wide(remark);
-    let info=SHARE_INFO_1004{shi1004_remark:remark.as_mut_ptr(),shi1004_reserved:0};
+    let info=SHARE_INFO_1004{shi1004_remark:remark.as_mut_ptr()};
     let mut parm=0;
     let code=unsafe{NetShareSetInfo(std::ptr::null_mut(),name.as_mut_ptr(),1004,(&info as *const SHARE_INFO_1004).cast(),&mut parm)};
     if code!=0{return Err(format!("{} Parameter: {parm}.",err("Could not update the share marker",code)))}
