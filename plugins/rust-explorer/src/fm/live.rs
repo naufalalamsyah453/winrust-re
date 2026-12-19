@@ -151,6 +151,10 @@ impl crate::shellmenu::Win for WinHost {
     fn toggle_pin(&self, h: *mut c_void, p: PathBuf) {
         toggle_pin(h as isize, &p);
     }
+
+    fn paste_into(&self, h: *mut c_void, p: PathBuf) {
+        run(h as isize, Do::Paste(p));
+    }
 }
 
 unsafe extern "system" fn subclass(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {

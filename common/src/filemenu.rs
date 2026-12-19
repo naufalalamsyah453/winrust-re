@@ -62,6 +62,10 @@ pub mod rq {
 /// [`Act::Fill`] like for any lazy submenu, and [`SubReply`] brings it, whenever it is ready.
 pub const MORE_SUB: u32 = 0x7FFF_FF01;
 
+/// WinRust-owned paste into the one selected filesystem folder. The owner of
+/// the menu performs the transfer, using the same pipeline as ordinary Paste.
+pub const OWN_PASTE_INTO: u32 = 0x8008;
+
 /// Flags of a [`ShellItem`].
 pub mod fl {
     pub const DISABLED: u8 = 1;

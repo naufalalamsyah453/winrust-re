@@ -50,6 +50,7 @@ pub const I_RUNAS: usize = 14;
 pub const I_OPEN_HERE: usize = 15;
 // 16 belongs to I_BIN_RESTORE; shared item dispatch needs distinct IDs.
 pub const I_CHOOSE_APP: usize = 17;
+pub const I_PASTE_INTO: usize = 18;
 
 /// The menu icons, as the mockup's `I` writes them.
 mod ic {
@@ -265,11 +266,25 @@ impl Fm {
     /// The window's own menu for the selection (no bar, an archive, a drive).
     pub fn item_menu_own(&mut self, at: Option<(f32, f32)>, cx: &mut Cx) {
         let (x, y) = at.or(cx.pointer).unwrap_or((self.geo.size.0 / 2.0, self.geo.size.1 / 2.0));
+        self.paste_menu_target = self.item_paste_target();
         let items = if self.at_bin() { self.bin_item_items() } else { self.item_items() };
         if items.is_empty() {
             return;
         }
         cx.menu(TAG_ITEM, items, Rect::new(x, y, 0.0, 0.0));
+    }
+
+    /// The selection is one actual folder, not a file, archive or bin item.
+    fn item_paste_target(&self) -> Option<PathBuf> {
+        if self.at_bin() || self.in_zip() { return None; }
+        let i = self.one()?;
+        let p = self.row_path(i);
+        (self.rows[i].dir && p.is_absolute() && self.be.is_target(&p)).then_some(p)
+    }
+
+    fn paste_into_item(&self) -> MenuItem {
+        MenuItem::new(t!("Вставить в папку", "Paste into folder", ja: "フォルダーに貼り付け", pt: "Colar na pasta", zh: "粘贴到文件夹"))
+            .icon(ic::PASTE).disabled(!self.be.can_paste()).value(I_PASTE_INTO)
     }
 
     fn item_items(&self) -> Vec<MenuItem> {
@@ -282,6 +297,7 @@ impl Fm {
             // a drive
             v.push(MenuItem::new(t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开")).icon(ic::OPEN).kbd("Enter").value(I_OPEN));
             v.push(MenuItem::new(t!("Открыть в новой вкладке", "Open in new tab", ja: "新しいタブで開く", pt: "Abrir em nova guia", zh: "在新标签页中打开")).icon(ic::TAB).value(I_OPEN_TAB));
+            if self.paste_menu_target.is_some() { v.push(self.paste_into_item()); }
             if self.be.tool("winrust-disk") {
                 v.push(MenuItem::sep());
                 v.push(MenuItem::new(t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）")).icon(ic::DISK).value(I_OPEN_HERE));
@@ -306,6 +322,7 @@ impl Fm {
         v.push(MenuItem::sep());
         v.push(MenuItem::new(t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切")).icon(ic::CUT).kbd("Ctrl+X").disabled(zip).value(I_CUT));
         v.push(MenuItem::new(t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制")).icon(ic::COPY).kbd("Ctrl+C").value(I_COPY));
+        if self.paste_menu_target.is_some() { v.push(self.paste_into_item()); }
         v.push(MenuItem::new(t!("Копировать как путь", "Copy as path", ja: "パスのコピー", pt: "Copiar como caminho", zh: "复制文件地址")).icon(ic::COPY_PATH).value(I_COPY_PATH));
         v.push(MenuItem::sep());
         if let Some(i) = one {
@@ -373,6 +390,13 @@ impl Fm {
             }
             I_CUT => self.copy(true, cx),
             I_COPY => self.copy(false, cx),
+            I_PASTE_INTO => {
+                if let Some(p) = self.paste_menu_target.take() {
+                    if self.be.can_paste() && self.be.is_target(&p) {
+                        self.be.run(self.hwnd, Do::Paste(p));
+                    }
+                }
+            }
             I_COPY_PATH => self.be.run(self.hwnd, Do::CopyPaths(paths)),
             I_RENAME => {
                 if let Some(i) = one {

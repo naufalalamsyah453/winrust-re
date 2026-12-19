@@ -19,6 +19,7 @@ use crate::ui::taskview::OwnedIcon;
 // the design's icons (24 px grid, `I` in the mockup)
 pub const CUT: &str = "M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM20 4L8.1 15.9M14.5 14.5L20 20M8.1 8.1L12 12";
 pub const COPY: &str = "M9 9h11v11H9zM5 15H4V4h11v1";
+pub const PASTE: &str = "M8 4h8v3H8zM6 6H5v15h14V6h-1M9 12h6M9 16h4";
 pub const RENAME: &str = "M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4";
 pub const SHARE: &str = "M4 12v7h16v-7M12 3v12M7.5 7.5L12 3l4.5 4.5";
 pub const DEL: &str = "M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13M10 11v5M14 11v5";
@@ -322,6 +323,7 @@ fn pic_of(i: &ShellItem) -> Pic {
         "runas" => Some((SHIELD, Tint::Blue)),
         "windows.modernshare" => Some((SHARE, Tint::Dim)),
         "copyaspath" => Some((PATH, Tint::Dim)),
+        "paste" => Some((PASTE, Tint::Dim)),
         "properties" => Some((PROPS, Tint::Dim)),
         "openas" => Some((CHOOSE, Tint::Dim)),
         _ => None,
@@ -474,6 +476,12 @@ pub fn build(f: &Facts, items: &[ShellItem], head: HeadIcon) -> Menu {
     let copy_path = Row::line(if several { label("Копировать пути", "Copy as paths", "パスのコピー", "Copiar como caminhos", "复制文件地址") } else { label("Копировать как путь", "Copy as path", "パスのコピー", "Copiar como caminho", "复制文件地址") }, PATH, Do::Ours(Act::CopyPath)).keys(&["Ctrl", "Shift", "C"]);
     let zip = Row::line(label("Сжать в ZIP", "Compress to ZIP", "ZIP に圧縮", "Compactar em ZIP", "压缩为 ZIP"), ZIP, Do::Ours(Act::Zip));
     let verb_row = |verb: &str, text: &'static str, d: &'static str| by_verb(items, verb).map(|i| Row::line(text, d, Do::Shell(i.id)));
+    // Only a WinRust-owned, destination-aware Paste row is used in the
+    // primary menu. No binding to a shell handler's generic Paste verb.
+    let paste = || items.iter().find(|i| i.id == winrust_common::filemenu::OWN_PASTE_INTO && i.verb.eq_ignore_ascii_case("paste") && !i.is_sep() && !i.has_sub()).map(|i| {
+        let row = Row::line(label("Вставить в папку", "Paste into folder", "フォルダーに貼り付け", "Colar na pasta", "粘贴到文件夹"), PASTE, Do::Shell(i.id));
+        if i.disabled() { row.off() } else { row }
+    });
     let props = by_verb(items, "properties").map(|i| Row::line(label("Свойства", "Properties", "プロパティ", "Propriedades", "属性"), PROPS, Do::Shell(i.id)).keys(&["Alt", "Enter"]));
 
     let mut rows: Vec<Row> = Vec::new();
@@ -542,6 +550,7 @@ pub fn build(f: &Facts, items: &[ShellItem], head: HeadIcon) -> Menu {
             if f.flags & rq::TAB != 0 {
                 rows.push(Row::line(label("Открыть в новой вкладке", "Open in new tab", "新しいタブで開く", "Abrir em nova guia", "在新标签页中打开"), TAB, Do::Ours(Act::NewTab)).keys(&["Ctrl", "Enter"]));
             }
+            rows.extend(paste());
             rows.push(Row::line(label("Открыть в Терминале", "Open in Terminal", "ターミナルで開く", "Abrir no Terminal", "在终端中打开"), TERM, Do::Ours(Act::Terminal)));
             rows.push(Row::line(
                 if f.flags & rq::PINNED != 0 { label("Открепить от быстрого доступа", "Unpin from Quick access", "クイック アクセスからピン留めを解除", "Desafixar do Acesso rápido", "从快速访问取消固定") } else { label("Закрепить в быстром доступе", "Pin to Quick access", "クイック アクセスにピン留め", "Fixar no Acesso rápido", "固定到快速访问") },
@@ -559,6 +568,7 @@ pub fn build(f: &Facts, items: &[ShellItem], head: HeadIcon) -> Menu {
         }
         Target::Drive => {
             rows.extend(open);
+            rows.extend(paste());
             if f.flags & rq::TAB != 0 {
                 rows.push(Row::line(label("Открыть в новой вкладке", "Open in new tab", "新しいタブで開く", "Abrir em nova guia", "在新标签页中打开"), TAB, Do::Ours(Act::NewTab)));
             }
@@ -791,6 +801,28 @@ mod tests {
         f.flags = rq::DESKTOP;
         let m = build(&f, &text_items(), head());
         assert!(m.rows.iter().all(|r| r.act != Do::Ours(Act::NewTab)), "the desktop has no tabs");
+    }
+
+    #[test]
+    fn paste_into_folder_is_owned_and_disabled_when_clipboard_is_empty() {
+        let id = winrust_common::filemenu::OWN_PASTE_INTO;
+        let act = Do::Shell(id);
+        let mut items = text_items();
+        // A shell Paste verb is not enough: we need the routed own action.
+        items.push(it(32, "paste", "Paste"));
+        assert!(!build(&facts(Target::Folder), &items, head()).rows.iter().any(|r| r.act == Do::Shell(32)));
+        items.pop();
+        items.push(it(id, "paste", "Paste into folder"));
+        for target in [Target::Folder, Target::Drive] {
+            let m = build(&facts(target), &items, head());
+            let row = m.rows.iter().find(|r| r.act == act).unwrap();
+            assert!(!row.off && row.keys.is_empty(), "Ctrl+V belongs to the current folder");
+        }
+        items.last_mut().unwrap().flags = fl::DISABLED;
+        assert!(build(&facts(Target::Folder), &items, head()).rows.iter().find(|r| r.act == act).unwrap().off);
+        for target in [Target::Text, Target::File, Target::Several, Target::Bin] {
+            assert!(!build(&facts(target), &items, head()).rows.iter().any(|r| r.act == act));
+        }
     }
 
     #[test]

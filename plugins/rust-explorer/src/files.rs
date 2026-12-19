@@ -118,6 +118,16 @@ pub(crate) fn new_entry_named(dir: &Path, base: &str, folder: bool) -> Option<St
 /// protected folders that need the shell's permission/conflict handling.
 pub(crate) fn paste(h: HWND, dir: &PathBuf) {
     if zipx::split_zip(dir).is_some() { return; }
+    // A selected folder can disappear or become a file after its menu opens.
+    // Never pass such a stale destination to the transfer scheduler.
+    let unavailable = match std::fs::metadata(dir) {
+        Ok(info) => !info.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if unavailable {
+        transfer_popup::job_error("The destination folder is no longer available.".into());
+        return;
+    }
     // The scheduler may accept a guarded local file copy while another job
     // runs. Cut and virtual clipboard jobs still return busy rather than wait.
     let seq=sh::clipboard_sequence();
@@ -129,7 +139,7 @@ pub(crate) fn paste(h: HWND, dir: &PathBuf) {
         None if sh::can_paste() => jobs::transfer_virtual(h as isize,dir.clone(),seq),
         None => return,
     };
-    if !started { transfer_popup::job_error("Another file operation is running. Only eligible local file copies can wait; the queue may be full.".into()); }
+    if !started { transfer_popup::job_error("Another file operation is running. Only eligible local file or folder copies can wait; the queue may be full.".into()); }
 }
 
 /// Whether a finished move empties the clipboard: it did not fail, and the clipboard still holds the cut that was moved (a new Ctrl+C

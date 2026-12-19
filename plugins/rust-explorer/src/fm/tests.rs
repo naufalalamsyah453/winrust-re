@@ -659,6 +659,46 @@ fn a_right_click_on_a_row_without_the_bar_shows_the_windows_own_menu_and_its_row
     assert_eq!(calls[2], r#"CopyPaths(["C:\\Projects"])"#);
 }
 
+#[test]
+fn item_paste_uses_the_folder_the_menu_was_opened_for() {
+    let mut t = T::new("folder");
+    t.select("Projects");
+    let mut cx = Cx::default();
+    t.fm.item_menu_own(None, &mut cx);
+    t.settle(cx);
+    let (_, items) = t.menu.take().unwrap();
+    assert!(!items.iter().find(|m| m.value == Some(I_PASTE_INTO)).unwrap().disabled);
+    // The listing's selection changed after the menu was opened.
+    t.select("Temp");
+    t.fm.item_command(I_PASTE_INTO, &mut Cx::default());
+    assert_eq!(t.calls(), [r#"Paste("C:\\Projects")"#]);
+    assert_eq!(t.dir(), r"C:\");
+    t.fm.item_command(I_PASTE_INTO, &mut Cx::default()); // consumed, never repeated
+    assert!(t.calls().is_empty());
+}
+
+#[test]
+fn item_paste_requires_current_clipboard_and_single_folder() {
+    let mut t = T::new("folder");
+    t.select("Projects");
+    t.fake.clip_empty.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut cx = Cx::default();
+    t.fm.item_menu_own(None, &mut cx);
+    t.settle(cx);
+    let (_, items) = t.menu.take().unwrap();
+    assert!(items.iter().find(|m| m.value == Some(I_PASTE_INTO)).unwrap().disabled);
+    t.fm.item_command(I_PASTE_INTO, &mut Cx::default());
+    assert!(t.calls().is_empty());
+    for names in [vec!["config.toml".to_string()], vec!["Projects".to_string(), "Temp".to_string()]] {
+        t.fm.select_names(&names);
+        let mut cx = Cx::default();
+        t.fm.item_menu_own(None, &mut cx);
+        t.settle(cx);
+        let (_, items) = t.menu.take().unwrap();
+        assert!(!items.iter().any(|m| m.value == Some(I_PASTE_INTO)));
+    }
+}
+
 /// The fake machine, with the bar there to draw the shell's menu.
 struct Barred(Fake);
 

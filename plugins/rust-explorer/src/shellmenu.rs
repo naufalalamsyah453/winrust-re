@@ -9,7 +9,7 @@
 //! on a worker of its own (an STA thread with a message loop: the `IContextMenu`, its `HMENU`, the submenu fills and
 //! `InvokeCommand` all run there; the UI thread talks to it through channels and events). The UI thread waits for the built list
 //! for [`BUDGET`], pumping messages, and not a moment longer; if Windows has not answered, the bar gets our own rows at once
-//! ([`own_items`]: Open, Run as administrator, Cut, Copy, Delete, Properties; the bar adds Copy as path, Rename, Open file
+//! ([`own_items`]: Open, Run as administrator, Cut, Copy, Delete, Properties, Paste into folder; the bar adds Copy as path, Rename, Open file
 //! location and the pins itself). The worker that did not answer is given up (its thread leaks, nothing else), what was slow is
 //! remembered by kind for the session, and "Show more options" (the submenu [`MORE_SUB`]) is made by [`more`] instead: handler by
 //! handler, each on a worker of its own with a budget of its own, the ones that hang left out.
@@ -545,6 +545,23 @@ fn own_items(paths: &[PathBuf]) -> Vec<ShellItem> {
     v
 }
 
+/// Only one real filesystem directory can be the destination. No archives,
+// virtual shell items, files or multiple selection.
+fn paste_target(paths: &[PathBuf]) -> Option<&PathBuf> {
+    let [p] = paths else { return None };
+    (p.is_absolute() && !crate::recycle::is_bin(p) && p.is_dir() && crate::zipx::split_zip(p).is_none()).then_some(p)
+}
+
+/// Whether Windows returned its menu or timed out, the primary folder menu
+/// gets an own Paste action, never an undocumented shell command.
+fn add_paste_into(items: &mut Vec<ShellItem>, paths: &[PathBuf], can_paste: bool) {
+    if paste_target(paths).is_none() { return; }
+    items.retain(|i| !i.verb.eq_ignore_ascii_case("paste"));
+    let mut item = ShellItem::new(filemenu::OWN_PASTE_INTO, "paste", "Paste into folder");
+    if !can_paste { item.flags |= fl::DISABLED; }
+    items.push(item);
+}
+
 /// The items and flags of the request for how the wait ended.
 fn choose(built: Built, paths: &[PathBuf]) -> (Vec<ShellItem>, u32) {
     match built {
@@ -692,7 +709,8 @@ fn offer_now(hw: *mut c_void, dir: &Path, paths: &[PathBuf], key_at: Option<(i32
         let (h, ps) = (hw as isize, paths.to_vec());
         (Some(spawn(move || more::build_more(h, ps))), Late::Waiting)
     };
-    let (items, mut flags) = choose(built, paths);
+    let (mut items, mut flags) = choose(built, paths);
+    add_paste_into(&mut items, paths, crate::sh::can_paste());
     let mut pt = POINT::default();
     // SAFETY: plain call.
     unsafe { let _ = GetCursorPos(&mut pt); }
@@ -824,6 +842,11 @@ pub(crate) trait Win {
     fn new_tab(&self, hw: *mut c_void, p: PathBuf);
     /// The pins of Quick access changed.
     fn toggle_pin(&self, hw: *mut c_void, p: PathBuf);
+    /// Paste into a folder from the menu's captured paths, without navigating.
+    fn paste_into(&self, hw: *mut c_void, p: PathBuf) {
+        crate::paste(hw, &p);
+        self.reload(hw);
+    }
 }
 
 /// The desktop's own: its list view and its statics.
@@ -875,6 +898,11 @@ fn own(w: &dyn Win, hw: *mut c_void, s: &Live, id: u32) {
         syn::RUNAS => if let [p] = s.paths.as_slice() { crate::run_as(hw, p) },
         syn::PROPS => if let [p] = s.paths.as_slice() { crate::properties(p) },
         syn::CHOOSE_APP => if let [p] = s.paths.as_slice() { crate::choose_app(p) },
+        filemenu::OWN_PASTE_INTO => {
+            if let Some(p) = paste_target(&s.paths) {
+                if crate::sh::can_paste() { w.paste_into(hw, p.clone()); }
+            }
+        }
         syn::DELETE => {
             crate::transfer_popup::ask_delete(hw as isize, s.paths.clone(), false);
         }
@@ -1022,6 +1050,33 @@ mod tests {
         assert!(!own_items(&[PathBuf::from("a.txt")]).iter().any(|i| i.verb == "runas"));
         // the stuck worker is given up: dropping it neither waits nor panics
         drop(w);
+    }
+
+    #[test]
+    fn folder_paste_uses_own_command_even_if_shell_fails_and_tracks_clipboard() {
+        let root = std::env::temp_dir().join(format!("wr-menu-paste-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("note.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let paths = [root.clone()];
+        for built in [Built::Ready(vec![ShellItem::new(31, "Paste", "Paste")]), Built::Slow, Built::Failed] {
+            let (mut items, _) = choose(built, &paths);
+            add_paste_into(&mut items, &paths, true);
+            let rows: Vec<_> = items.iter().filter(|i| i.verb.eq_ignore_ascii_case("paste")).collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, filemenu::OWN_PASTE_INTO);
+            assert!(!rows[0].disabled());
+            add_paste_into(&mut items, &paths, false);
+            assert!(items.iter().find(|i| i.id == filemenu::OWN_PASTE_INTO).unwrap().disabled());
+        }
+        for invalid in [vec![file.clone()], vec![root.clone(), file], vec![root.join("missing")], vec![]] {
+            assert!(paste_target(&invalid).is_none());
+            let mut items = vec![];
+            add_paste_into(&mut items, &invalid, true);
+            assert!(items.is_empty());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

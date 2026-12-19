@@ -267,6 +267,8 @@ pub struct Fm {
     pub hook: Hook,
     /// The menu that is open names these (a row's menu while the bar is asked; the folder's).
     pub menu_paths: Vec<PathBuf>,
+    /// The exact directory offered by the local item menu's Paste action.
+    pub paste_menu_target: Option<PathBuf>,
     /// Space was a key of the window (a quick look): the space the keyboard types after it is not a letter to jump to.
     pub skip_space: bool,
     /// A menu of the window is open (the last frame knew).
@@ -350,6 +352,7 @@ impl Fm {
             nav_fresh: false,
             hook: Hook::None,
             menu_paths: Vec::new(),
+            paste_menu_target: None,
             skip_space: false,
             menu_open: false,
             watch_pending: false,
