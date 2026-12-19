@@ -22,7 +22,7 @@ use crate::texts;
 
 pub const ID_FIELD: Id = 100;
 const ID_OK: Id = 101;
-const ID_CANCEL: Id = 102;
+pub(super) const ID_CANCEL: Id = 102;
 const ID_SEG: Id = 103; // .. 104
 const ID_ADD: Id = 105;
 const ID_GRID: Id = 106;
@@ -64,6 +64,7 @@ pub enum Dlg {
     Protected,
     Import { sum: Summary, file: PathBuf, ops: Vec<Op> },
     ImportBad { file: PathBuf, line: usize },
+    ExportOverwrite { key: String, file: PathBuf, target: winrust_common::guarded_save::SaveTarget },
     Perms(Vec<Ace>),
     Backups,
 }
@@ -237,6 +238,10 @@ impl View {
             Dlg::ImportBad { file, line } => {
                 (440.0, vec![B::Title(texts::import_bad_title().into()), B::Text(texts::import_bad_text(*line)), B::Chip(file.to_string_lossy().into_owned()), B::Buttons(vec![(ID_OK, texts::got_it(), Kind::Primary)])])
             }
+            Dlg::ExportOverwrite { key, file, .. } => (
+                480.0,
+                vec![B::Title(texts::export_replace_title().into()), B::Text(texts::export_replace_note().into()), B::Chip(file.to_string_lossy().into_owned()), B::Note(key.clone()), cancel_ok(texts::export_replace_ok(), Kind::Danger)],
+            ),
             Dlg::Perms(list) => (
                 480.0,
                 vec![B::Title(texts::perms_title(leaf(&self.key))), B::Perms(list.len()), B::Note(texts::perm_note().into()), B::Buttons(vec![(ID_OK, texts::close(), Kind::Plain)])],
@@ -598,6 +603,10 @@ impl View {
                 self.refresh();
                 toast(cx, texts::imported(s.keys, s.values));
             }),
+            Dlg::ExportOverwrite { key, file, target } => {
+                self.write_export(key, file, *target, cx);
+                Ok(())
+            }
             Dlg::Protected | Dlg::ImportBad { .. } | Dlg::Perms(_) | Dlg::Backups => Ok(()),
         };
         if self.dlg.is_none() {
@@ -691,7 +700,9 @@ impl View {
             }
             return true;
         }
-        if vk == 0x0D && focus.is_none() {
+        // An overwrite question requires an explicitly focused button;
+        // a lost focus must not turn Enter into replacement.
+        if vk == 0x0D && focus.is_none() && !matches!(self.dlg, Some(Dlg::ExportOverwrite { .. })) {
             self.dlg_ok(cx);
             return true;
         }

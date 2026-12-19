@@ -1,0 +1,893 @@
+# WinRust full replacement development — release hold
+
+Base: v0.8.34 / c9f7a8cb2f781a93512c105390d50af6fe7abf7c.
+Development branch: `dev-full-roadmap`. Next stable release target: **v0.8.35 —
+P0 Foundation Update**. P0 completion and all v0.8.35 release acceptance gates
+are required before merging to main or publishing. P1–P3 are planned follow-up
+milestones and do not block v0.8.35. The signed updater version remains numeric;
+a descriptive release title is separate from the version. A draft PR may run
+Windows tests; the release job is restricted to main. Do not bump the actual
+release version or replace the signed latest release before the gates pass.
+
+## Handover checkpoint (19 Dec 2026)
+
+Start with [README — Developer handover](../README.md#developer-handover--resume-here-19-dec-2026).
+Last implementation: [64d2140](https://github.com/naufalalamsyah453/winrust-re/commit/64d2140586b27454410caeaf3085ab2940b70a47),
+verified Windows CI [50478529201](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50478529201):
+build, workspace tests, rust-search tests and restore/app-renderer tests passed;
+publish skipped. A later documentation-only commit may be the branch tip.
+Draft PR #1 is open; no release gate is signed off by this CI run alone.
+Named-user Sharing selection passed Windows CI (50480744404, commit 5fb9992).
+Guarded managed-share Read/Change edits passed Windows CI (50482138263, commit
+0213bd9); real-client acceptance is still open. Next: remaining P0 work in the
+order listed in README “What to do next”. Run one CI at a time. Continue in dev-full-roadmap; preserve
+the P0 gates and safety/acceptance matrix below.
+
+## P0 — file manager and window reliability
+- [ ] Transitions: restore/minimize from taskbar, opening, tiling, resize:
+  inspect real frames on Windows with custom and native renderer, no ghost/black
+  frame, no dropped animation or abrupt geometry change.
+- [ ] Start Menu Power dropdown: keep the launcher visible by drawing the
+  flyout in the same Start panel, anchored to its footer button, in compact
+  and fullscreen layouts. Toggle, Esc and clicks elsewhere inside Start
+  dismiss only the flyout; only an actual action closes Start. Restart and
+  shutdown retain the existing confirmation. Regression tests cover both
+  layouts, bar sides, scaling, resize, search retention and deferred actions;
+  verify on the real Windows desktop before release.
+- [ ] File conflict UI: first increment handles Keep both, Skip and Cancel
+  for writable filesystem paths. Native replacement now stages bounded batches
+  (up to 64 ordinary local COPY files, including non-conflicting names), keeps
+  old files in a uniquely named recovery folder, rechecks source/destination
+  identities and stamps, and never overwrites on final rename/rollback. Native
+  Replace (keep backups) for CUT/MOVE now supports batches of up to 64 ordinary
+  files on one fixed volume. It reserves the recovery folder and flushes a
+  readable plan before moving any original, checks source directories by
+  identity, renames the source object (no copy/delete or fake byte throughput),
+  and preserves old destinations. A failed installation attempts reverse-order
+  recovery; competing changes, source name recreation or rollback vetoes
+  leave files for manual review and do not clear the cut transaction. The
+  recovery plan documents intended locations, not a crash-proof log. This is
+  not an atomic batch or Explorer Undo entry. Native nested folder merge
+  now covers Copy of a single existing folder into a matching folder on
+  ordinary fixed disks, now with up to 50,000 files, 8,192 directories and depth 32 (also a 64 MiB estimated manifest-path budget).
+  Its review lists relative paths and sizes, defaults to keeping each existing
+  file, allows per-file or all choices, and copies new files and empty folders.
+  Same-name files in different directories get separate numbered recovery slots
+  mapped to full paths. Existing directories are preserved; rollback attempts
+  to remove only verified newly created, still-empty directories. New folders
+  use destination-inherited permissions; full directory metadata/ACL parity
+  is not implemented. Native same-volume Cut/Move folder merge now uses
+  the same bounded review and backup plan, renames original file objects
+  without copying bytes, and keeps skipped files at the source. Before
+  cleanup it verifies all installed file identities and the exact expected
+  remainder of the source tree. Only after successful renames does it
+  remove verified empty source directories in reverse tree order using a
+  delete-capable, identity-checked handle (also used for newly-created
+  destination-directory rollback); no recursive deletion. Skips, late
+  arrivals, changed identities or cleanup errors report a partial/uncertain
+  move and preserve the clipboard cut transaction. Directory cleanup is a
+  separate phase, not rolled back after directories have been removed;
+  the recovery map records original source directories. Multiple-root merges,
+  oversized trees, type collisions and links still require explicit Windows
+  review. The native cross-volume file
+  replacement option specifically retains originals on the source volume:
+  up to 64 ordinary files from one verified source directory, with at least
+  one name conflict, on different fixed volumes. Stage all destination copies,
+  compare primary-stream bytes and flush the staged copies, then write recovery
+  maps to both volumes before any original names change. Install with old
+  destinations backed up, then rename original source files into a unique
+  recovery folder on their own volume; original files are not deleted and
+  source space is not freed. The dialog explicitly states this tradeoff and
+  offers Windows review for a normal move. If source rollback is vetoed or
+  original identities cannot be confirmed, keep installed copies alongside
+  recovery files instead of risking data loss. Other metadata and alternate
+  streams are not independently verified, backups are not automatically
+  purged, and the recovery maps are not atomic crash journals. The same
+  retained-original protocol now applies to a bounded single-folder
+  cross-volume Cut/Move merge (same expanded tree limits): nested
+  conflict choices, new/empty directories, numbered recovery slots for
+  duplicate leaf names, primary-stream comparison and two recovery maps.
+  Verify the expected source remainder and all installed copies/backups,
+  then remove only verified empty original directories. Skipped files
+  stay in place and keep the cut transaction pending; a failed destination
+  install or original retention attempts reverse rollback before cleanup.
+  If a source restoration is uncertain, preserve installed copies and
+  recovery files. The cleanup phase is nonrecursive and not rolled back
+  after removing directories. Both dialogs make it explicit that source
+  space is not freed; normal Windows review remains available. Real distinct
+  volume testing is pending; automated file and folder protocol tests use
+  isolated folders on the Windows runner's single volume. Protected/virtual and unsupported
+  operations continue to use Windows confirmations.
+  Scale increment: keep the 64-file standalone replacement/queue bounds,
+  but use a distinct 50,000-file, 8,192-directory, depth-32 single-tree
+  limit. Index the reviewed source/destination and created-directory
+  identities; verify the active path's ancestor chain before each mutation
+  and perform full linear checkpoints at phase boundaries. Replace nested
+  source remainder scans with a path set. Recovery maps are buffered and
+  written/flushed to disk without holding a second full map in memory.
+  Conflict review includes case-insensitive path search, first/last paging,
+  filtered Keep/Replace matches and global selection count; filtering never
+  changes hidden choices. Active-path revalidation can allow unaffected
+  branches to proceed until a phase checkpoint detects a late change
+  elsewhere; recovery then preserves uncertain items. This is not atomic.
+  CI covers a 1,024-file actual copy, 160-file cross-volume protocol on a
+  single test volume and a synthetic 42,807-conflict search, not a timed
+  50,000-file physical-volume benchmark.
+  Test duplicate roots, a late arrival, same folder, cancel, and mixed-volume
+  moves on Windows.
+- [ ] Recovery Manager: available from the folder's More or background menu,
+  in a recovery folder or its immediate parent. Enumerate actual previous/
+  incoming files and retained-original slots on ordinary fixed disks, including
+  interrupted staging with no plan. Bounded searchable inspection shows
+  plan-derived original-path hints only; the plan is not a trusted manifest
+  or proof of completion. Copy to an explicitly entered new full path outside
+  recovery folders; hold non-reparse ancestor and source handles, recheck
+  identities, create only a new file, flush and compare primary-stream bytes.
+  Copy-out keeps the backup; incomplete copies may leave a partial new file.
+  Restore original now moves one reviewed file object to an explicitly entered
+  unused name on the same volume through its delete-access handle (no replace),
+  preserving its file identity and named streams. Confirm both frozen paths
+  before mutation. Cleanup separately confirms permanent removal of one
+  inspected backup, requires an explicitly chosen independent outside file
+  with equal primary bytes, refuses encryption/named streams/unknown stream
+  enumeration, rechecks the root, slot folder and identity, and marks only the
+  verified open handle for deletion. No deletion of the comparison file or
+  entire recovery folder; no auto-purge. ACL/timestamps/EAs and other metadata
+  are not compared before cleanup; warn that original metadata can be lost.
+  Recheck stream tables immediately before deletion, not a guarantee against
+  adversarial concurrent alternate-stream changes. Refuse protected, linked,
+  changed and locked items. Explicit destructive confirmation is bounded to
+  336 characters per path so full paths fit the review; longer paths can still
+  use non-destructive copy-out. No auto-restore from untrusted plans, no global
+  index, no full metadata copy-out or bulk cleanup. Verify real UI rendering,
+  actual separate-volume paths and Windows filesystem-specific behavior.
+- [ ] Transfer progress parity: real bytes/time, pause/resume, safely queue
+  jobs and reopen via status bar; distinguish system estimates from true speed.
+  Serial queue now accepts up to 16 waiting local file COPY requests (at most
+  64 ordinary files each), rechecks identities/stamps before execution, and
+  exposes a clear-queue action. The progress popup now names the next waiting
+  copy (and how many more follow) using the real job label, no estimated time,
+  with a Skip next button that removes only that waiting copy (never the
+  running job; Clear still removes all). Minimum popup height grew from 350 to
+  380 px. Evidence: Windows CI passed for the label line (run 50483822984,
+  `2b7adf1`: build success, publish skipped); the Scheduler label-order and
+  skip-next logic pass a standalone Linux test. Skip next is not yet
+  CI-verified; real popup rendering and click behaviour are still pending. Directory
+  copies, cuts, deletes, and other destructive/virtual jobs remain immediate-only.
+- [ ] Properties: compact UI, permissions and metadata editing, previous
+  versions and sharing with capability/permission checks. General now edits
+  Hidden, file Read-only, Archive and System without changing the other flags.
+  General/Details size counting now publishes observed file/folder counts,
+  logical bytes and measured allocation bytes progressively (coalesced at
+  about 10 updates/second, immediate final result). Totals are labelled
+  so-far/partial/stopped, with skipped entries and unknown allocation
+  reported separately; never invent a percentage or estimated total.
+  Single-file logical size comes directly from metadata; its individual
+  allocation query runs in the background. Stop/Recalculate cancels the
+  active folder scan between filesystem operations; stale wakes cannot
+  replace a newer scan. Folder totals are live traversal estimates, not
+  an atomic snapshot; hard-linked paths may be counted more than once.
+  Allocation is queried by attributes-only handles without following
+  reparse leaves; inaccessible, changing and skipped items remain partial.
+  Created, Modified and Accessed timestamps are individually editable in UTC
+  with a handle identity and relevant timestamp checks; other timestamps are
+  not explicitly changed and filesystem-managed access time may still update.
+  Security now reads the descriptor on an identity-checked handle and shows
+  explicit/inherited DACL entries, trustee SID, type, flags and mask, plus
+  raw SDDL. Native ACL edit increment: for an existing standard explicit
+  allow ACE on an ordinary local fixed NTFS file, review and toggle specific
+  file rights (data, execute, attributes and EAs). WRITE_DAC is requested
+  without auto-elevation; owner, group, generic/standard rights, other ACEs
+  and ACL order remain intact. Hold the verified handle during review
+  without delete sharing, re-read the descriptor before save and verify
+  the result afterward. There is no atomic compare-and-swap for ACLs;
+  competing permission edits remain a race and a verification mismatch is
+  reported, not blindly rolled back. Explicit Allow creation supports exact
+  canonical numeric SID input (up to 96 characters; manual entry does not
+  verify account existence). It also supports exact Windows account/group
+  name lookup via LookupAccountNameW, reverse LookupAccountSidW verification
+  of the resolved user/group/alias/well-known group, and an explicit current
+  process-token user SID shortcut (which can differ after elevation).
+  Account lookup is user-initiated, bounded in input/returned buffer sizes,
+  and runs on one background worker per Properties window; the local Windows
+  security authority may consult connected domains. Cancel discards a late
+  result, but cannot interrupt an in-flight OS lookup; no second lookup starts
+  until the previous one finishes. No account enumeration, credentials,
+  privilege change or writes during lookup. Review the canonical qualified
+  name, type and full exact SID before choosing rights; stale file/DACL
+  state and duplicate explicit Allows are still refused. Review the entire SID and choose
+  specific allowed rights; reject duplicate explicit Allow SIDs, zero masks,
+  unsupported ordering and nonstandard ACEs when adding. Insert after explicit
+  Deny/Allow entries and before the inherited suffix without moving other ACEs.
+  An empty (non-null) DACL may receive an explicit Allow; never transform a
+  null/absent DACL. Remove one reviewed standard explicit Allow only after a
+  distinct confirmation displaying its SID and mask; refuse removal of SYSTEM,
+  Administrators, or the last nonzero Allow. Existing opaque entries remain
+  byte-preserved during eligible edits/removal. No effective-access calculation
+  or promise that a change cannot lock out a user. Inherited/complex Deny/conditional
+  or object ACE mutation, inheritable/recursive directory ACL editing, complex inheritance re-enable and recursive inheritance changes,
+  effective-access evaluation, bulk account browsing and remote file edits
+  remain pending. Guarded Allow add/remove passed Windows CI (50437161540);
+  initial Properties/System Properties clarity changes passed CI (50437513268).
+  Account lookup passed Windows CI (50438587553); real desktop/domain acceptance remains pending.
+  Ownership increment: change one ordinary local fixed NTFS file or folder owner to
+  an explicitly resolved user/group SID or the current process-token SID.
+  Show current/new full SID in a separate final confirmation, reject manual
+  unresolved SIDs for ownership, unsupported/null ACLs and same owner; freeze
+  the item identity and complete retrieved descriptor. Reuse the Previous
+  Versions local NTFS path guard (ordinary drive-letter path, no volume root,
+  no reparse ancestor or leaf); retain verified ancestor/selected-object handles
+  without delete sharing and verify the owner handle identity independently.
+  Open with READ_CONTROL, file attributes and WRITE_OWNER (not WRITE_DAC),
+  backup semantics only on the directory owner handle, no delete sharing, no
+  automatic elevation, bypass or privilege enablement. Submit only the owner
+  field via SetSecurityInfo on that handle and rely on Windows authorization
+  to refuse missing rights or ineligible owner SIDs. Verify exact owner SID,
+  primary group SID, DACL bytes/order and retrieved control bits (except the
+  owner-defaulted bit). A post-write divergence or read failure is uncertainty,
+  never an automatic rollback. Owner assignment can affect effective access
+  even when explicit DACL bytes remain unchanged; SACL and effective access
+  are not evaluated. Folder owner reviews explicitly apply to the selected
+  folder alone: send only OWNER_SECURITY_INFORMATION on its handle, never
+  enumerate descendants or issue recursive ownership/DACL changes. File owner
+  change passed Windows CI (50438986707). First folder owner CI (50439906494)
+  failed during compilation (E0502); compute the folder flag before the
+  mutable account input borrow. Replacement CI passed (50440327389). Tests include a nested folder with file/subfolder descriptor and
+  content comparison, cancelled review, stale review, a redirected/reparse
+  ancestor fixture when the runner permits links, and real owner mutation when
+  the token allows a distinct eligible owner. A refused fixture reports the
+  skip. No recursive owner replacement; inheritable directory ACL/inheritance
+  mutations still require their own reviewed propagation strategy. Real standard/elevated
+  account, folder, access-denied and cancellation desktop tests remain required.
+  Inheritance increment: one ordinary local fixed NTFS file offers **Disable
+  inheritance — keep rules** when its non-null DACL is unprotected, nonempty,
+  with a nonzero Allow and supported standard Allow/Deny entries. Retain every
+  SID, access mask, used ACE byte and original order, clearing only
+  INHERITED_ACE on applicable inherited entries. Refuse generic, opaque,
+  unusual inheritance flags or any conversion that would place an explicit
+  Deny after an Allow or reorder rules. Review direct/inherited counts, state
+  that parent changes no longer flow automatically, and disclose that
+  re-enabling later adds eligible parent rules while preserving direct rules. Hold verified ordinary ancestor/selected
+  handles, recheck the exact file and descriptor, request WRITE_DAC only for
+  security mutation, set DACL plus PROTECTED_DACL_SECURITY_INFORMATION through
+  the same handle, then verify protected state, full planned ACL bytes and
+  owner/group/identity. Only DACL protection/automatic inheritance/defaulted
+  control bits may normalize; report mismatches as uncertain, no blind rollback.
+  No rule removal, effective-access computation, directory DACL change, parent
+  mutation, privilege enablement or auto-elevation. Tests cover supported and
+  refused conversions plus a disposable NTFS file inheriting a controlled
+  parent DACL, cancel/stale review, parent/sibling descriptors and content.
+  Disable-inheritance/keep-rules passed Windows CI (50441322769).
+  Enable increment: a protected, ordinary single-link fixed NTFS file with
+  standard canonical explicit DACL can review every effective inheritable
+  parent ACE (up to 32) before enabling inheritance. Keep all direct ACEs
+  including previously converted copies; append standard object-inheritable
+  Allow/Deny ACEs in parent order, with effective file inheritance flags.
+  Container-only rules do not flow to files. Refuse generic mapping, creator
+  SID substitution, nonstandard/invalid ACEs, null/empty parent DACL,
+  noncanonical explicit order, hard links and unknown identities. Parent
+  folder identity and ACL are checked against held ancestor handles; both
+  descriptors are rechecked before applying and the parent is checked again
+  afterwards. Request unprotected DACL state with the reviewed ACL, verify
+  all applicable ACE bytes, protection, owner/group and identity, and report
+  uncertainty if Windows normalizes differently or another process changes the
+  descriptor. There is no atomic parent/child security-descriptor transaction;
+  no blind rollback, automatic elevation, or directory mutation is attempted.
+  Paginated preview shows exact SID, Allow/Deny and mask before confirmation;
+  future parent changes may affect access. Synthetic derivation tests and a
+  disposable disable/enable round trip cover direct-rule retention, cancel,
+  stale review, parent/sibling descriptors and file contents. Enable inheritance
+  passed Windows CI (50442746248); real Windows GUI acceptance remains pending.
+  Folder-only ACL increment: allow standard direct, non-inheritable Allow
+  add/edit/remove on ordinary local fixed NTFS folders with canonical standard
+  Allow/Deny ACLs and an effective nonzero Allow. Show folder-specific rights
+  (List folder/Create files/Create folders/Traverse folder), exact SID/mask,
+  and explicit "This folder only" scope. Preserve all other ACE bytes, order,
+  existing propagation flags, primary group, owner and protection. Reject
+  inherited/inheritable rule mutations, generic or opaque folder DACLs,
+  unsupported order/flags, null/empty ACL, removing the final effective Allow,
+  protected principal removal, volume roots and reparse ancestors.
+  Hold verified selected and ancestor handles through review. At save acquire
+  an exclusive directory-list handle with WRITE_DAC (not a metadata-only
+  handle); if sharing or permissions prevent it, refuse without fallback.
+  Microsoft's documented SetSecurityInfo exclusive-directory case prevents
+  automatic descendant propagation; the exclusive handle is held only for
+  save. Stop the local size scan before save; concurrent folder reads may still
+  cause a temporary refusal. Verify exact reviewed folder identity, full ACL,
+  owner/group and protection after mutation. No recursive edits, automatic
+  elevation or blind rollback. Pure tests cover insertion/removal, refusal of
+  inheritable/opaque/invalid rules and the last effective Allow. Disposable
+  NTFS fixture tests cancel, busy-directory refusal, add/edit/remove,
+  stale review, parent/sibling and existing nested descendants' descriptor
+  and content comparisons, and no new ACE on subsequent children.
+  Folder-only Windows CI passed (50444608085); real Windows desktop
+  acceptance is still pending.
+  Deny increment: on an ordinary, single-link local fixed NTFS file with a
+  canonical standard non-null DACL and a nonzero Allow, use Deny… with exact
+  Windows name lookup, full identity/SID review and ordinary user type
+  (canonical local/domain account SID, RID >= 1000). Do not add/strengthen
+  denial for the current process SID, owner, primary group, built-in/service,
+  group or unresolved identities. Add standard direct Deny after existing
+  explicit Denies but before explicit Allows/inherited ACEs; reuse one
+  matching standard explicit Deny for the resolved user instead of duplicating
+  it. Refuse multiple matching entries. Bounded file data/EA/attribute/execute
+  rights only; no DELETE, WRITE_DAC, WRITE_OWNER, generic/advanced or inherited
+  Deny mutation. Existing supported explicit Deny rows can reduce/remove
+  reviewed denial, including group rows; increasing a mask requires the
+  separate resolved-user flow. Both adding and removing a denial may change
+  access; show exact SID, selected rights and old/new mask, then require a
+  separate confirm screen. No effective-access claim, no elevated privilege,
+  no directory mutation in this initial single-file increment. Hold verified selected/ancestor handles,
+  recheck single-link identity and exact descriptor, use same-handle DACL
+  write and verify full ACE bytes/order, owner/group/protection. Report
+  uncertainty, never blindly roll back. Pure tests cover canonical insertion,
+  duplicate/refused identities and masks, and byte-preserving edits/removal.
+  Disposable NTFS descriptor fixture uses a synthetic non-current SID to
+  exercise cancel/add/strengthen/reduce/remove and unchanged parent/sibling
+  descriptors and contents; it does not establish real account access outcomes.
+  Deny Windows CI passed (50445111150); real Windows user/group access
+  acceptance remains pending.
+  Folder-only Deny increment: extend the same verified-user add/strengthen
+  and eligible direct-rule reduce/remove flows to ordinary local fixed NTFS
+  folders with supported canonical standard DACLs and a nonzero effective
+  Allow. Use folder-specific list/create/traverse/EA/attribute rights; insert
+  after every explicit Deny (including propagating ones) before Allow and
+  inherited entries; preserve existing inherited/inheritable rules, order,
+  and bytes. The new rule is explicit and non-inheritable (flags = 0).
+  Hold verified item and ancestor handles during review; stop the Properties
+  size scan before save, open the same folder with exclusive directory-list
+  access as in the folder Allow flow, revalidate and write through that
+  handle only. Refuse a busy folder without falling back to shared mutation.
+  Verify exact DACL, identity, owner/group and descriptor protection; no
+  auto-elevation or blind rollback. The review and confirmation distinguish
+  unchanged child ACLs from actual access through this folder, which may be
+  affected by its Deny even without propagation. Pure tests cover insertion
+  around explicit propagating and inherited ACEs, scope rejection, unsupported
+  generic and ineffective Allow, and edit/remove preservation. Disposable
+  nested NTFS tests cover cancel and busy-folder refusal, add/strengthen/
+  reduce/remove, stale review, unchanged parent/sibling/existing descendant
+  descriptors and contents, and no Deny inherited by future files or folders.
+  This uses a synthetic non-current SID, not a real account access test.
+  Folder-only Deny passed Windows CI (50462213174); real desktop/account
+  acceptance is pending. Inheritable and recursive Deny, broader account/
+  rights support remain out of scope.
+  Folder disable-inheritance increment: extend the Keep & disable review to
+  ordinary local fixed NTFS folders. Convert inherited ACEs into explicit
+  rules in their existing order, clearing only the inherited bit; retain
+  OI/CI/NP/IO propagation flags, exact SID/mask, and all other ACE bytes.
+  Require a standard canonical DACL with a nonzero effective Allow; refuse
+  creator/SELF substitutions, generic/opaque ACEs, bad flags, null/empty
+  descriptors and any conversion that would put a Deny after an Allow.
+  Show direct/inherited counts, explain this stops inheritance from the
+  parent, not future inheritance by newly created children, and explicitly
+  explained (at that stage) that folder re-enable was not yet available in WinRust. Lock
+  verified selected/ancestor handles for review; stop the folder size scan
+  before acquiring an exclusive directory-list handle for save. As documented
+  by SetSecurityInfo, use that handle only to avoid rewriting existing
+  descendants. Refuse busy folders without a shared/path mutation fallback.
+  Verify identity, owner/group, protection flag and exact planned DACL after
+  save; no elevation or blind rollback. Single-file conversion also refuses
+  multiple hard links at review/save. Pure tests verify only the inherited
+  marker changes and reject unsafe ordering, flags, generic/creator and
+  ineffective Allow. Disposable nested NTFS fixture covers cancel, busy
+  refusal, stale review, exact target conversion, untouched parent/sibling/
+  existing descendants and contents, and equivalent inherited ACLs on new
+  files/folders. Folder-only disable-inheritance passed Windows CI
+  (50464497385); real desktop acceptance remains pending.
+  Folder re-enable-inheritance increment: extend the paginated Enable review
+  to an ordinary local fixed NTFS folder with a protected standard DACL and
+  explicit concrete rules. Retain all direct ACE bytes (including previously
+  converted copies); append eligible parent ACEs in reviewed order. Apply
+  Microsoft's [ordinary container inheritance rules](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules):
+  CI creates an effective rule, preserving OI/CI unless NP stops inheritance;
+  OI alone becomes inherit-only for files below unless NP prevents it.
+  Refuse unsupported, generic, applicable creator/SELF, noncanonical, null/empty ACLs
+  and more than 32 selected parent rules. Show exact SID, rights/mask, the
+  folder/file/subfolder scope and flags of each new entry; review every page.
+  Warn that existing child ACLs aren't rewritten by this save but future
+  children and subsequent parent changes may inherit different permissions.
+  Securely hold the selected folder and ancestor handles, snapshot/recheck
+  the parent and folder, stop size counting, acquire exclusive directory-list
+  access for SetSecurityInfo with DACL unprotection, and verify exact planned
+  DACL, unprotection, owner/group and unchanged parent descriptor. Refuse a
+  busy folder without shared mutation; no elevation or blind rollback.
+  Pure tests cover the supported scope combinations, unchanged direct rules,
+  excessive rules and unsupported flags, masks and principals. Disposable
+  NTFS tests compare the reviewed inherited suffix against a Windows-created
+  sibling, check cancel, busy refusal, changed parent and stale descriptor, ensure existing
+  descendants/parent/sibling ACLs and contents remain unchanged, and verify
+  retained inheritance scopes on new files/folders. Folder re-enable passed
+  Windows CI (50465600889); real desktop acceptance is pending. Removing inherited rules instead of
+  retaining them, broader ACE editing and recursive propagation remain separate flows.
+  Scoped Allow increment: add seven explicit standard folder scopes (folder
+  only; folder + files + subfolders; folder + files; folder + subfolders;
+  files + subfolders only; files only; subfolders only). Set the corresponding
+  OI/CI/IO flags according to Windows inheritance rules. Default to folder
+  only if available; if the same SID already has that scope, require an
+  explicit available scope choice rather than silently granting inheritance.
+  Preserve separate rules with distinct scope, reject duplicate SID/scope,
+  inherited/opaque/noncanonical rules and unsupported flags. Scope addition,
+  modification and removal are bounded to data/EA/attribute/execute rights
+  and concrete SIDs; do not grant administrative rights or change critical
+  built-in SYSTEM/Administrators or creator/SELF scopes. Protect the last
+  effective Allow from becoming inherit-only or being removed. Show friendly
+  scope labels, exact SID, selected rights and before/after scope/mask;
+  require a separate confirmation when an inheritable ACE is involved. The
+  exclusive directory-list save modifies only the selected folder descriptor,
+  preserves all unrelated ACEs and verifies identity, bytes, owner/group and
+  protection. Existing descendants are explicitly not rewritten; new objects
+  inherit from immediate parents, and later propagation may affect existing
+  children. No recursion, elevation or shared/path mutation fallback. Pure
+  tests cover all seven flags, exact byte preservation, duplicate and invalid
+  scope refusal, administrative/critical principal and last-Allow protection.
+  Disposable nested NTFS tests cover cancel, busy refusal, stale review,
+  add/scope+mask edit/remove, unchanged existing descendants/parent/sibling
+  ACLs and content, changed scope on newly created files and directories,
+  and no inherited scoped rule on subsequent children after removal. Scoped
+  Allow passed Windows CI (50466354025); real user/desktop acceptance remains
+  pending.
+  Scoped Deny increment: support the same seven explicit folder scopes for
+  bounded data/EA/attribute/execute rights. Use exactly resolved ordinary
+  local/domain Windows users for new/stronger Deny and any scope change;
+  reject the current process user, owner, primary group and unsupported or
+  ambiguous multiple explicit Deny entries. Reuse a single existing direct
+  or supported scoped Deny for that verified SID rather than adding a
+  separate overlapping Deny. Eligible existing rows allow only reduction
+  or removal of the exact rule (including standard group rules), never scope
+  change or a new denied right without account verification. Preserve the
+  explicit Deny prefix before Allow/inherited rules and leave unrelated
+  ACE bytes unchanged. Show scope, SID and old/new mask; confirm independently
+  even for scope-only changes. Recheck the user's eligibility before saving
+  a stronger denial or changed scope. Exclusive directory-list save prevents
+  rewriting existing child ACLs; new children may inherit the new Deny and
+  actual access through the folder may change. No elevation, recursive
+  mutation or shared fallback; verify the exact descriptor and report uncertainty
+  without blind rollback. Pure tests cover all seven flags, unsupported scope,
+  protected principal/mask, duplicate explicit Deny, scope-only review,
+  reduction/removal and order/byte preservation. Disposable NTFS nested tests
+  cover cancel, busy refusal, stale review, add, verified scope-only change,
+  strengthen, existing-row reduction/removal, unchanged old child/parent/
+  sibling descriptors and content, and actual inherited ACE scope on new
+  child files/folders. Synthetic SID tests do not establish real account
+  access; Scoped Deny passed Windows CI (50467273394), with publish skipped.
+  Real user/desktop acceptance remains pending.
+  Existing-child propagation preview increment: from an unchanged saved
+  standard explicit inheritable Allow or Deny rule, launch a cancellable
+  read-only worker for a local ordinary NTFS tree. Compare proposed inherited
+  flags and exact SID/kind/mask to existing ACLs; distinguish missing-rule
+  candidates, matching inherited rules (not proof of provenance), conflicts,
+  protected DACLs, unsupported/unavailable entries and out-of-scope files.
+  Verify ordinary canonical paths, volume, identity and ACL snapshots; reject
+  ambiguous root SID rules, reparse points, multiple hard links and unsafe
+  ACL branches. Bound traversal to 256 entries and 24 directory levels and
+  disclose partial coverage; never follow a blocked branch. Present three
+  rows per page, summary, copyable report and cancel/close in the Properties
+  style. Preview does not write or elevate; no claim of complete effective
+  access or atomic snapshot. See [ACE inheritance rules](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules)
+  and [ACE inheritance protection](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance).
+  New tests cover classification/scope, limited/cancelled/stale preview and
+  unchanged old/new descendant ACLs on a disposable NTFS tree. Recursive
+  Preview passed Windows CI (50468495772); real desktop acceptance pending.
+  Recursive Allow Apply increment: retain exact identity/path/ACL snapshots
+  from the completed preview. Offer Apply only where the full immediate-parent
+  derived inherited ACE suffix, excluding the selected missing standard Allow,
+  matches the existing inherited suffix byte for byte in the same order.
+  Matching rows are not rewritten; ambiguous provenance, unsupported rule
+  layouts, partial coverage and blocked paths remain read-only.
+  Show exact SID, mask, scope and candidate count in separate confirmation;
+  allow return to preview without writing. Run a fresh complete scan, compare
+  every reviewed path and descriptor, open/retain WRITE_DAC handles for all
+  candidates and ordinary no-delete attribute handles before the first write.
+  Use exclusive directory-list handles for folder changes to suppress automatic
+  descendant propagation ([SetSecurityInfo](https://learn.microsoft.com/en-us/windows/desktop/api/aclapi/nf-aclapi-setsecurityinfo)).
+  Recheck root, ancestors, item, and link count; insert only the selected ACE
+  at the derived inherited position. Verify exact resulting ACL, identity,
+  owner/group/protection and unrelated bytes. Stop at the first discrepancy;
+  no elevation, broad rewrite, blind rollback or atomicity claim. Report
+  verified count, failed path, uncertain attempted write, and final tree
+  recheck; cancellation stops between items and completed changes remain.
+  Closing the dialog requests cancellation; keep it open for the result.
+  Tests cover missing/matching suffix, differing order/mask/extra rules,
+  Deny refusal, bounded/stale/cancelled and busy preflight, interrupted Apply
+  and fresh retry on a disposable NTFS tree, unchanged unrelated ACEs,
+  root/parent/sibling descriptors and file contents. Recursive Allow Apply
+  passed Windows CI (50470205937), including workspace tests; publish skipped.
+  Real desktop acceptance remains pending.
+  Recursive Deny Apply increment: require a saved unambiguous inheritable
+  standard Deny and exactly resolved ordinary Windows user. Reverse-resolve
+  its numeric SID, resolve the qualified account name again and confirm
+  matching SID/type; require Windows S4U authorization context with verified
+  group SIDs. Refuse unresolved SID/group, protected built-in or domain
+  administrator/operator groups (including deny-only membership), current
+  process user, owner/primary group of root or any in-scope child, unsupported
+  descriptor or incomplete review. Require exact parent-derived inherited
+  suffix/order and no unrelated changes as in Allow. For each proposed write,
+  create read-only owner/group/DACL descriptors, verify their exact ACL bytes,
+  then use the current process identification token to compare all displayed
+  rights before/after. Require unchanged results and ordinary READ_CONTROL
+  and WRITE_DAC retention without privilege. For effective (not inherit-only)
+  Deny ACEs use S4U context to require each selected bit is denied in the
+  proposed descriptor; do not claim real user logon/path/policy access.
+  Re-resolve the user and authorization context before apply and check again
+  per item; no elevation/impersonation, privilege adjustment, broad rewrite
+  or rollback. Display verified account, SID, scope, mask/count and explicit
+  Deny warning/confirmation; share bounded preflight, progress, cancellation,
+  per-item verification and partial/uncertain result reporting with Allow.
+  Missing S4U, failed checks or prior Allow granting the proposed denied right
+  keep Apply disabled. Tests cover exact Deny suffix, protected identity
+  and group checks, temporary descriptor round-trip/current-token evaluation,
+  owner/primary-group/current-user refusal, and unresolved synthetic SID
+  preview with no writes on a disposable NTFS tree. No real alternate Windows
+  account is created in CI; positive recursive Deny apply/access/recovery
+  with distinct actual local and domain users requires manual acceptance
+  before release. Recursive Deny Apply passed Windows CI (50470966588), including workspace tests; publish skipped. See [Authz context information](https://learn.microsoft.com/en-us/windows/win32/api/authz/ne-authz-authz_context_information_class)
+  and [AccessCheck](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-accesscheck).
+  Selected standard rights increment: separate Basic and Advanced rights
+  pages in the compact Properties editor. Allow exposes Delete, Read
+  permissions, Synchronize and (folders only) Delete children. Deny exposes
+  Delete and folder-only Delete children, with the same verified-user
+  strengthening/scope checks and reduction/removal-only existing-row flow.
+  Reject Delete children in file-inheritable scopes; require supported
+  standard ACL and noncritical concrete principal for extra Allow rights.
+  Preserve other rights and exact ACE bytes/order, refuse changes to
+  WRITE_DAC/WRITE_OWNER and sensitive Deny READ_CONTROL/SYNCHRONIZE.
+  Separate confirmation shows named rights differences plus old/new
+  mask and scope. File Allow now uses verified path/ancestor locks and
+  refuses hard links, with link-count recheck at save and verification.
+  Tests cover inappropriate scope, protected principals, unrelated ACE
+  preservation, Deny strengthening refusal, direct file Allow and scoped
+  folder Allow/Deny saved masks, existing child preservation and future
+  subfolder-only inheritance on NTFS. Windows CI passed (50472343281),
+  including build and workspace tests; publish skipped. Real desktop/account
+  acceptance remains required. References:
+  [File access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
+  and [ACE inheritance rules](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules).
+  Immediate-child inheritance increment: retain the seven ordinary scopes
+  and add six NO_PROPAGATE variants for the selected folder plus immediate
+  files/subfolders or immediate files/subfolders only, on a separate compact
+  scope page. Changing pages never changes the selected rule; a scope choice
+  still requires review and explicit confirmation. Existing-child ACLs are
+  not rewritten during the folder-only save. New immediate children inherit
+  effective entries with propagation flags cleared, so their children do
+  not inherit this rule. Use the same concrete principal, canonical ACL,
+  verified-user Deny and folder-only Delete children constraints.
+  Existing-child preview and bounded Apply stop at immediate children for
+  these scopes; grandchildren are outside the selected rule and are not
+  enumerated. Strict inherited suffix/mask/order verification and separate
+  authorization checks remain required. Tests cover all six flag combinations
+  in pure derivation/edit tests and disposable NTFS Allow/Deny fixtures,
+  exact initial descriptor retention, immediate candidate counts, bounded
+  Allow Apply, synthetic-user recursive Deny refusal, and first-level-only
+  inheritance with unchanged grandchild descriptors. Windows CI passed
+  (50476822059), publish skipped; separate real local/domain user and desktop
+  acceptance still required.
+  See [ACE inheritance rules](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules).
+  Next: validate the selected rights, immediate-child scopes and both bounded
+  Apply flows, evaluate remaining account/rights variants and unsupported
+  ACE types; Sharing development proceeds in parallel with acceptance.
+  Effective Access increment: on an ordinary local fixed NTFS file/folder,
+  open the selected item's verified path with READ_CONTROL/FILE_READ_ATTRIBUTES
+  only; hold ordinary ancestor and item handles, recheck exact identity and
+  descriptor from the Properties snapshot. Evaluate the same retrieved
+  owner/group/DACL using native [AccessCheck](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-accesscheck)
+  and a duplicate identification token from the current WinRust process,
+  with file generic mapping and one specific access mask per result. Show
+  exact evaluated user SID, 13 file or 14 folder rights with folder labels,
+  Granted/Not granted and privilege-used status; distinguish API failure
+  from denial, null/absent DACL from empty non-null DACL, refuse generic,
+  advanced/callback/conditional/unsupported ACL entries. Native token context
+  includes its real groups/restrictions; do not infer results from individual
+  ACEs, impersonate, adjust privileges, read file contents or mutate security.
+  Check runs on a background worker, with cancel discarding a late result
+  and no raw pointer payload. Verify the descriptor has not changed while
+  evaluating. Results are paginated and copyable; explicitly limit them to
+  the retrieved descriptor and this exact process token, not a real file-open
+  test or the signed-in user's alternate/elevated logon. Mandatory integrity,
+  central policy, shares, parent traversal, encryption, locking and other
+  real logon tokens remain outside the current-process check.
+  Tests use the real token with in-memory null/empty/explicit Deny descriptors
+  and a disposable NTFS file/folder with a direct denial and group grant,
+  verify expected mask outcomes, stale descriptor rejection, unsupported
+  ACE refusal, unchanged target/parent/sibling ACL/content and actual file
+  read vs refused write-open for that controlled fixture. Current-process
+  Effective Access passed Windows CI (50446022747); real desktop,
+  elevated and restricted token acceptance remains pending.
+  Named-user increment: choose current process or another exactly resolved
+  local/domain Windows user, confirm name/type and exact SID via existing
+  background account lookup. Require Windows [AuthzInitializeContextFromSid](https://learn.microsoft.com/en-us/windows/win32/api/authz/nf-authz-authzinitializecontextfromsid)
+  with AUTHZ_REQUIRE_S4U_LOGON, not a SID-only context or partial group
+  lookup. Refuse groups, unresolved/unsupported identities, unavailable S4U
+  and effective SELF ACEs requiring an object-specific context. Verify the
+  user SID in the returned authorization context. Use AuthzAccessCheck on
+  the verified same owner/group/DACL, one specific right per request; distinguish
+  per-result denial from any API or unavailable authorization error. Create
+  the authorization context before acquiring ordinary selected/ancestor
+  handles so a slow connected-domain lookup does not lock the path. Free the
+  client context before its resource manager; no credentials, thread
+  impersonation, account impersonation actions, privilege computation/elevation,
+  central-policy evaluation, file data reads or ACL mutation. Results clearly
+  read S4U user estimate, not that user's interactive/elevated/logged-on token;
+  group/logon/device/privilege details may differ in another real session.
+  Preserve current-process AccessCheck as a separate token-based option.
+  Show the returned SID, paginated rights and copyable report with context
+  limitations. Cancellation discards late background results; no fallback
+  to the current process token. Tests build a context from the real token
+  only as a test fixture for Authz check and user SID extraction, validate
+  Deny/Allow/group rights and reject group principals. Exercise real S4U
+  when available; explicitly verify/report unavailable S4U on restricted
+  CI runners. Named-user Effective Access passed Windows CI (50447493859);
+  real local/domain user/elevated-context comparison remains required; this
+  is not a claim of actual file-open access.
+  Sharing now queries active local SMB shares (level 502) on a
+  background worker rather than inferring live state from registry entries.
+  It exposes only exact same-folder matches on fixed local NTFS, checks
+  folder identity and current token SID, reports unavailable Server service,
+  denied access or incomplete enumeration, and does not infer absence from
+  failed reads. The first management increment creates an explicitly
+  confirmed ordinary named share with a non-null DACL granting read/execute
+  only to the current process's Windows account SID (NTFS ACLs still apply);
+  existing shares cannot be overwritten. Only an idle, exact-path share
+  marked WinRust-managed with the same restrictive descriptor and account
+  may be removed after explicit confirmation; refuse active connections and
+  re-check the name, folder, descriptor and connection count immediately
+  before removal. Local directory handles are checked and held during
+  mutations; NetShareDel has no atomic compare/delete or connection veto so
+  a competing connection or share change can still race the check. Both
+  mutations verify the result; uncertain results are reported, not blindly
+  rolled back. No firewall, service, NTFS or privilege/elevation changes.
+  Other shares, parent/DFS/remote/cluster shares, roots, long-path folders,
+  arbitrary account selection and arbitrary share ACL editing remain out
+  of scope for the first increment. Real authenticated share create/remove
+  tests are still required.
+  Share permissions increment: inspect the returned SMB security descriptor
+  without touching NTFS permissions; parse up to 128 ACEs, display standard
+  Allow/Deny with exact mask, flags and SID, represent advanced entries as
+  opaque, distinguish absent/NULL/empty/unavailable/oversized DACLs; provide
+  paginated Details and copyable review. Do not infer effective network
+  access. Default Read; explicitly select Change (0x001301bf, read/execute,
+  write, DELETE, excluding WRITE_DAC, WRITE_OWNER and FILE_DELETE_CHILD).
+  Separate confirmation displays share name, UNC, current SID, scope and
+  deletion warning. A restrictive single explicit Allow is validated before
+  NetShareAdd and re-read afterward; neither mode changes NTFS ACLs/firewall/
+  service state. Distinct exact markers identify managed Read/Change shares;
+  removal remains restricted to matching SID/marker/mask and zero connections
+  with full ACE-byte snapshot comparison and verified folder/ancestor locks.
+  Other/advanced ACLs are inspection-only. Descriptor tests evaluate both
+  modes, no broad grant, marker mismatch, active connection refusal, empty,
+  absent and NULL DACL and multiple-entry inspection. Windows CI passed
+  (50478529201), including full build and test steps; publish skipped.
+  Live SMB service, actual authenticated access/denial and competing-client
+  acceptance remain required. Named-account increment (19 Dec 2026, Windows CI
+  50480744404 passed; not acceptance): Create share has Choose account. An exact
+  Windows user name (no raw SID, group or wildcard) is resolved on a background
+  worker with LookupAccountNameW plus reverse SID verification; the canonical
+  name, type and full SID are reviewed, and the name is resolved again on the
+  worker immediately before NetShareAdd (any SID/name/type change is refused).
+  Accepted: ordinary local/domain user SIDs (S-1-5-21 with RID 500 or 1000+) and
+  Entra ID user SIDs (S-1-12-1); refused: groups, built-in/well-known principals
+  (Everyone, Users, Authenticated Users, Administrators, SYSTEM...), Guest, domain
+  groups and unresolved names. Default stays current-account Read, and the
+  share ACL is still exactly one Allow ACE (Read or Change, never Full Control).
+  The operator is distinguished from the grantee: a share granted to another
+  user records `; creator <operator SID>` in its remark, and is managed/removable
+  only by that creator while idle; current-account shares keep the original
+  marker, so the managed-share guard is not widened. Unit tests cover the
+  accepted/refused SID classes, creator binding and non-transferability; real
+  named-user authenticated access/denial and domain/Entra accounts are still
+  untested. Permission-change increment (19 Dec 2026, Windows CI 50482138263 passed): the
+  share details page offers To Change / To Read only for an idle share whose
+  marker, exact path, single Allow ACE (Read or Change, flags 0) and creator
+  match this operator. Review shows old/new level and the grantee SID; apply
+  rechecks the folder identity, operator SID, live share equality and zero
+  connections, then uses NetShareSetInfo level 1004 (marker) and 1501 (DACL).
+  These are two non-atomic calls: narrowing writes the DACL first, widening
+  writes it last, so access is never widened before the marker changes. The
+  result is re-read and verified; a partial or unverifiable state is reported
+  and not rolled back (the share then shows as inspect-only). No Full Control,
+  NTFS/firewall/service change or elevation. Tests cover idle/managed
+  eligibility, marker/DACL mismatch and creator binding; real authenticated
+  client access after a change and concurrent connections remain untested. See [SHARE_INFO_502](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/ns-lmshare-share_info_502).
+  Previous Versions now queries existing
+  client-accessible local VSS snapshots through WMI Win32_ShadowCopy in
+  a bounded background enumeration (no backup creation/mount/deletion or
+  elevation). Match the live handle's volume GUID and ordinary relative
+  path to the provider's verified snapshot ID and shadow-device spelling;
+  reject reparse points along both paths and verify the snapshot handle's
+  NT device. List only versions whose path and item type are accessible,
+  sort valid provider timestamps in UTC, report missing paths and unreadable
+  entries distinctly, and report provider access/timeout failures rather
+  than claiming there are no backups. File export is an explicit Save copy
+  to a user-reviewed NEW sibling name (ordinary unencrypted, online NTFS
+  file, up to 2 GiB, no named streams). Recheck live identity, snapshot
+  identity/provider and source stamp, hold parent directory handles,
+  create a unique staging file with no replacement, flush and compare
+  primary bytes, then publish via same-handle no-replace rename. No
+  in-place restore or silent overwrite; a refused/incomplete publication
+  retains the distinctly named staging file for review. Exports inherit
+  destination permissions and do not restore metadata, ACLs or EAs.
+  Eligible VSS directory versions now offer bounded Save copy to an unused
+  sibling name; preserve folder names and empty directories, not original
+  ACLs, metadata, EAs or hard-link topology. Preflight exact snapshot paths,
+  ordinary file identities, directory/file stream checks, depth (16), entry
+  count (1,024 descendants), path length and total primary bytes (2 GiB).
+  Reject any unsupported or unreadable member before staging. Build an
+  exclusive new staging directory, verify bytes and complete layout, recheck
+  snapshot provider and manifests, and publish the verified root by the same
+  handle with no replacement. Incomplete staging trees are distinctly named
+  and never recursively purged by this operation. Child handles must be closed
+  before directory rename; a concurrent same-user mutation can still race the
+  final check, so a post-publication identity/layout mismatch reports uncertainty.
+  Larger/unsupported items, non-client-accessible snapshots, in-place recovery,
+  and remote/other backup providers remain pending; real VSS namespace,
+  directory stream enumeration and folder rename acceptance are required. File History configuration is read independently on a
+  separate background COM worker using IFhConfigMgr (current caller,
+  read-only); unsupported providers report unavailable. Direct-copy discovery
+  uses the current user's LocalAppData known folder and both local Config1/
+  Config2.xml files (Windows XML parser, DTD and external resolution off,
+  bounded depth/read). Require agreement on the user ID, computer, relative
+  store, configured target drive and volume GUID, match the connected
+  volume's GUID and both target-side XML copies. Only one exact mapped
+  directory under FileHistory/user/computer/Data is inspected for the
+  selected ordinary live NTFS file, never other datasets. Reject reparse
+  points, remote paths, unavailable files and inconsistent configurations.
+  Match the exact stem/extension and valid UTC timestamp, verify ordinary
+  handles, sort by date and show actual sizes; limit to 16,384 entries,
+  256 matches and eight seconds between I/O operations. Show incomplete/
+  unreadable results explicitly. Configuration is posted before scanning;
+  VSS rows and action mapping do not shift when History results arrive.
+  Direct-name candidates remain catalog-unverified. For an eligible ordinary
+  local NTFS backup file up to 2 GiB, Copy opens a source-labelled review
+  with date/size, explicit new sibling name, and no-overwrite warning.
+  Freeze the reviewed dataset, live item identity, directory identity,
+  exact file path/name/date and source stamp. Only enable History row
+  actions after the VSS row count settles; VSS and History inspections
+  still run independently. Reload IFhConfigMgr and both local/target XML
+  pairs, recheck drive GUID (distinct backup and live volumes), mapped
+  directory, live item and exact file stamp, hold verified ancestor and
+  source handles while copying. Use the shared VSS no-replace staging,
+  flush, compare primary bytes, recheck stamp and stream table, and publish
+  by the same handle; refuse named/unknown streams, encryption, offline
+  items, changed/locked data or an existing destination. Original and
+  backup are not written/deleted; interrupted/refused publication can leave
+  a distinctly named staging file for review. Output inherits destination
+  permissions, with no metadata, ACL or EA restoration. Non-NTFS or larger
+  backups remain list-only; no service start, configuration/catalog mutation,
+  network scan or elevation. Overflow ($OF), staging, renamed/deleted items,
+  folders, other datasets and unsupported layouts are not inferred.
+  Guarded File History file copy passed Windows CI (run 50434392530).
+  Bounded VSS folder copy also passed Windows CI (run 50435802976); real VSS acceptance remains pending.
+  Next: real authenticated Sharing acceptance (named account and Read/Change
+  edits are on the branch), real VSS folder
+  and configured File History acceptance, catalog-aware File History folder
+  recovery, remaining supported ACL/Deny rights/account classes and advanced
+  ACE types, real file/folder inheritance, ownership, current/named-user
+  Effective Access and bounded existing-child Allow/Deny Apply acceptance.
+- [ ] MTP/PTP browsing and transfer (requires physical phone).
+- [ ] Network discovery/SMB: first increment replaces drive mapping with a
+  WinRust dialog for explicit SMB shares using current Windows credentials;
+  alternate credentials use the opt-in system wizard. Explicit Discover uses
+  Windows network providers (connected, remembered and available disk shares),
+  with bounded enumeration on a background thread. Mapped network roots also have an explicit Disconnect dialog, verifying the
+  current mapping, refusing active jobs and using no forced disconnect. Forget
+  saved mapping is opt-in. Real authenticated SMB and unavailable/busy provider
+  tests remain outstanding; discovery may be incomplete.
+- [ ] Safe removal: first increment uses Configuration Manager with an exact
+  removable-disk match, refuses the Windows disk, multi-letter devices and
+  active transfers, displays PnP rejection; never force removal or disable
+  devices. Fixed USB disks and multi-volume selection are still missing.
+  Requires real USB device and veto/in-use tests.
+- [ ] Open/save/select-folder dialog integrations for supported applications.
+  Shared themed filesystem picker (Open, Save, Folder modes) is introduced;
+  Notepad Open and Save As now use it in their own window with bounded directory
+  scans, Ctrl multi-select, text/all-files filter and explicit System dialog
+  fallback. Save As confirms existing targets, rechecks file identity, and
+  holds the file without write/delete sharing while making a recovery copy;
+  new names recheck destination folder identity and install without replacement. Existing targets use guarded
+  in-place writing (not atomic replacement); reparse, multi-link and >50 MiB
+  targets need the explicit system fallback. PhotoView uses shared Open picture
+  and Select Folder modes (Ctrl+O and Ctrl+Shift+O), with supported image type
+  filters and a single selected image. Its explicit system fallback opens an
+  image rather than returning a bare directory (equivalent viewer navigation).
+  Registry Editor now opens and exports .reg files through the shared picker,
+  with an explicit system fallback, unchanged import review/backup rules and
+  an export confirmation tied to the selected target identity. Notepad and
+  Registry Editor share the guarded save implementation. A late arrival or
+  modified target is refused; unsupported existing files (reparse, multi-link,
+  >50 MiB) must use a new file name for interactive registry export. The
+  explicit CLI /e behavior is unchanged. Other applications and third-party
+  dialogs still need coverage. Native picker
+  does not yet create folders or browse virtual namespaces. Real visual/keyboard
+  checks remain.
+
+### Cross-cutting P0 usability gate
+
+- [ ] Review WinRust dialogs for clear purpose, understandable labels, primary
+  actions, read-only/unavailable status, administrator requirements and
+  accessible keyboard navigation rather than raw registry terminology.
+  Preserve shared WinRust theme, spacing, buttons, DPI scaling, native UAC and
+  supported system fallback boundaries. No imitation of Windows dialog artwork.
+  Initial increment: Properties uses a Permissions tab, readable file/folder
+  ACE right summaries (not effective-access calculation), Direct/Inherited
+  origin, clear Add permission review and advanced raw SDDL for diagnostics.
+  System Properties (sysdm.cpl replacement) uses shorter navigation labels with
+  explanatory section headings, explicit policy-blocked/unknown states,
+  read-only remote status, contextual administrator requirements, current-user
+  versus all-users environment variable scope, labelled name/value inputs and
+  plain-language literal/expand reference selection. No privilege or backend
+  behavior changes in this UI increment.
+  Subsequent Permissions UI adds account-name/current-account selection and
+  exact identity review, retaining manual SID entry for advanced use.
+  Next: real desktop screenshots at small/default and mixed-DPI sizes,
+  keyboard/focus/error testing; audit MSConfig/System Configuration routing and
+  coverage (standalone WinRust implementation not confirmed), other native
+  control-panel replacements and confusing dialogs. Keep unsupported functions
+  visibly unavailable or explicit Windows fallback; never silently change boot
+  configuration or services. Do not mark a replacement as complete until its
+  features and safe privilege behavior are verified.
+
+## P1 — settings and desktop shell (after v0.8.35)
+- [ ] Third-party Windows notifications (supported identity/permission path).
+- [ ] Emoji/GIF input picker, hotkey.
+- [ ] Snap Assist and tiling settings, custom shortcuts.
+- [ ] Touchpad/gestures, accounts, accessibility.
+- [ ] Default-app coverage within Windows' association protections.
+- UAC is intentionally out of scope for UI replacement by user decision:
+  keep the Windows-owned consent/credential prompt and secure-desktop policy.
+  Registry Editor's explicit Run as administrator invokes native Windows
+  runas directly; no additional WinRust preflight. Cancellation or launch
+  failure leaves the original non-elevated window open. Retain the normal
+  privilege boundary and test administrator/standard-user cases as a release
+  regression check, not a migration feature.
+- [ ] Search on non-NTFS volumes.
+
+## P2 — administration (after v0.8.35)
+- [ ] Services, Task Scheduler, Resource/Performance Monitor.
+- [ ] Computer Management, Firewall management, Credential Manager.
+- [ ] Integrate tools into Settings and safe installer/uninstaller, keep
+  system services, security and OS policies intact.
+
+## P3 — ecosystem (after v0.8.35)
+- [ ] Script/plugin API with capability isolation; shared theme engine.
+- [ ] Optional media backend, expanded archive handling.
+- [ ] Font viewer/settings, lightweight image editor.
+
+## Gates before v0.8.35 release
+- [ ] Complete all P0 implementation groups, the cross-cutting usability gate and manual acceptance matrix; P1–P3 remain follow-up work.
+- [ ] Windows CI builds and tests all crates, no publishing during development.
+- [ ] Manual clean Windows 11 VM install/upgrade/uninstall/rollback and reboot.
+- [ ] Real device/network and accessibility checks where required.
+- [ ] Verify existing v0.8.34 features with no regression; test default/fallback.
+- [ ] Review each P0 checkbox and update known limitations accurately; do not mark unverified gates as passed.
+- [ ] Only then merge to main and allow signed release.
+
+## Manual P0 regression matrix (not yet signed off)
+
+Run on a disposable Windows 11 environment, with scratch files and throwaway
+test shares. Do not use real personal data for conflict, move or delete tests.
+
+| Scenario | Acceptance criteria |
+| --- | --- |
+| Opening, taskbar restore/minimize | Record at the highest practical frame rate; inspect initial, moving and final frames. No black rectangle, transparent border around the animation, duplicate window, stale snapshot, missing animation or size jump. Test every transition type, including disabled, both renderers and app launch from icon/desktop. |
+| Native drag-resize and tiling | Test normal, maximized, left/right tile, repeated resize, mixed DPI and rapid restore. Content and shadow must agree each frame; no flashing old geometry. |
+| Transfer progress | Copy a large test file, pause/resume, hide the popup, click the explorer status progress to reopen. Repeat for cut, recycle and permanent delete (scratch only). The same operation stays visible; no duplicate popup or fake throughput. |
+| Replacement conflict | Copy and same-volume Cut a single file and mixed batch (conflicting and new names); choose Replace (keep backups), compare new destinations and preserved previous destinations byte-for-byte, verify source identity for Cut and item-only progress. Also test cancel during preparation, Keep both, Skip, duplicate names, same-file source, locked source, late destination, recreated source and replaced source directory. Verify reverse-order recovery without overwriting new arrivals and inspect the recovery plan. Cross-volume Cut offers a retained-original replacement option for the bounded one-directory file selection; unsupported folder merges continue with explicit system review. |
+| Nested folder merge | Copy one existing folder with duplicate leaf names in different subfolders, new and empty folders, unrelated destination files and mixed per-file choices. Verify default Keep existing, Replace all, Keep all, paging, path search, filtered bulk actions that preserve hidden selections, Cancel, and separate backup slots with a recovery map. Reject late source changes, file/directory collisions and late destination directories. Force a failed finalization and verify original files and unrelated arrivals survive; retain nonempty new directories. |
+| Same-volume nested folder Cut/Move | Repeat nested merge with Cut, verify original file identities and streams survive rename, previous destinations are backed up, and unique/new/empty folders move. A full move removes only verified empty source directories; a skipped conflict remains in source and the cut clipboard is retained. Test all-empty matching trees, cancellation, late source/destination arrivals, busy directory, replaced source directory, reverse rollback and recovery map. Verify partial/uncertain status rather than false success when cleanup is blocked. |
+| Cross-volume file Cut/Move replacement | Use two actual fixed volumes and scratch files from one directory, with conflicting and nonconflicting names. Verify dialog explains source disk space is not freed; choose Move (keep both backups), compare primary stream bytes and retained source object identities, inspect both recovery maps and previous destination files. Test an equal-length corrupted staging file, cancelled verification, out-of-space, locked files, late source name or recovery slot, changed destination, source and destination rollback and clipboard retention on partial results. Verify normal Windows review remains available and multiple source directories do not offer the bounded file replacement. |
+| Cross-volume nested folder Cut/Move merge | Use two actual fixed volumes; one matching folder with repeated leaf names across subfolders, mixed Replace/Skip choices, new and empty directories. Verify both recovery maps and original file identities, byte comparison, prior destinations and empty-directory cleanup. Full completion removes the old empty tree but source volume retains original files in recovery; a skip leaves its original source and retains clipboard. Test all-empty trees, cancelled verification, late destination, recreated nested source, late source directory contents, rollback and cleanup veto. Unsupported roots, type collisions, reparse points and over-limit trees use explicit Windows review. |
+| Recovery Manager | From More in the parent or recovery folder, inspect previous/incoming and retained-original slots, search hints, copy plan/hint text, recover a file to an explicit unused path. Verify original and recovered bytes, refusal of an existing output, changed/replaced source and slot folder, links, missing/partial plan, virtual folders and a failed copy. Confirm/cancel exact reviewed paths; restore one original on same volume and verify identity and named streams. Cleanup requires a distinct equal comparison copy outside recovery; test equal-length mismatch, locked source, missing copy, named streams on either file, and retained sibling/plan. No recursive or automated purge, metadata not compared. |
+| Large folder merge | Use scratch trees around 1,024, 10,000 and 42,807 files including many subfolders, large files, duplicate leaf names, matching folders, and mixed conflicts. Record scan/staging/verification/finalization times and peak memory, search for paths, test filtered Keep/Replace and page navigation, and verify byte/item counts and recovery maps. Test changed siblings and ancestors, late arrivals, cancellation during staging, rollback and cap/path-budget refusal. No publishing until physical-volume and real desktop checks pass. |
+| Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count and clear-queue. Modify a waiting source or replace its destination directory: it must be skipped. Confirm cut/delete are not silently queued. |
+| Properties / System Properties usability | At 100%, 125%, 150% and 200% DPI, confirm labels, card/row values, permission review SID/mask, add/remove and Cancel are readable and reachable; copy retains the diagnostic rights mask and SID. Verify System Properties tabs, policy unknown vs blocked, read-only remote status, user/system environment scope, name/value fields, literal/expand settings, admin prompts and keyboard navigation. Confirm no setting changes merely by viewing the pages. Audit MSConfig routing and verify safe explicit fallback if native coverage is absent. |
+| Properties | During a large nested folder scan, verify counts, logical and allocation totals update before completion; stop, recalculate, rename/refresh and close without stale results. Compare final totals with a scratch tree, verify empty folders are zero and unreadable/reparse paths report partial. A regular file's logical size must appear immediately. Rename a scratch file, change only selected attributes, edit Created, Modified and Accessed individually in UTC, verify the other explicitly unedited timestamps and file content remain unchanged (allow normal filesystem access-time updates). Refuse reparse-point or stale identity edits; verify invalid dates and access-denied feedback. On a disposable ordinary NTFS file, edit one explicit Allow ACE data right, verify the exact SID, other ACE bytes, owner/group and content stay unchanged; deny stale and unsupported writes. Add an explicit standard Allow for a disposable account SID; verify complete SID review, rights, insertion before inherited ACEs, no duplicate entry and exact preservation of other bytes. Cancel addition and removal; remove the reviewed entry and compare its former DACL. Resolve a localized local user/group and a qualified domain user; confirm exact identity/type/SID and current-process account, including an alternate account after elevation. Try ambiguous or nonexistent names, denied/unavailable domain, cancelled slow lookup and late result; the permissions of the target must remain unchanged until explicit rights review/save. Refuse invalid SID, duplicate explicit Allow, zero mask, noncanonical/unsupported ACL insertion, protected built-in or last Allow removal and changed review. Verify denied WRITE_DAC and cancel on the real desktop. Disable inheritance on a disposable ordinary file with standard inherited Allow entries, retain all masks/SIDs/order as direct rules and confirm the protection flag, owner/group, parent and sibling descriptors and bytes. Try cancel, stale review, multi-hard-link file, null/empty/advanced/noncanonical DACL and denied permission; refuse unsafe reorder or unsupported operation. On a disposable ordinary NTFS folder with ordinary inherited OI/CI rules, review Keep & disable; verify only the inheritance marker is cleared and protection is set, all propagation flags/masks/SIDs/order remain, existing child/parent/sibling descriptors and contents are untouched, and newly created child files and folders receive equivalent inherited ACLs. Try busy directory, cancelled/stale review, denied WRITE_DAC, creator/SELF/generic, reparse/root cases and a noncanonical conversion. Re-enable inheritance on a supported protected folder after reviewing all pages, including effective folder and descendant-only scope labels. Compare the exact inherited suffix to a normal folder created under the same parent, ensure the direct ACL is unchanged and protection removed, test CI/OI/NP/IO, busy and changed-parent refusal, confirm existing child ACLs and contents remain unchanged and new children inherit appropriate rules. Re-enable inheritance on a file after reviewing every page of eligible parent rules. Verify the direct rules remain (including any previously converted copies), inherited masks/SIDs/order match the reviewed plan, protection is removed, parent and sibling descriptors and content are unchanged; test container-only, inherit-only, no-propagate, generic, creator SID, opaque, multi-hard-link, excessive-rule and stale parent cases. Cancel before confirmation, try denied WRITE_DAC and changed parent/file descriptors; ensure unsupported or uncertain results are clearly reported and no blind rollback occurs. Change the owner of a disposable local NTFS file to an eligible resolved user/group or current process SID; compare exact owner, primary group, DACL bytes and content, cancel before save, refuse same owner, unknown/ineligible SID, stale review, denied WRITE_OWNER, volume root and reparse point/ancestor. Repeat owner change for an ordinary folder with nested descendants and verify every child owner/group/DACL and sample content stay unchanged; confirm cancellation and explicit folder-only scope. Verify refusal or uncertainty is clear and no elevation, privilege enablement or ACL reset is attempted. On a disposable ordinary NTFS folder with inheritable rules and existing unprotected nested descendants, add/edit/remove a direct non-inheritable Allow for a test account using This folder only; compare exact folder ACL, owner/group/protection and all existing child/sibling/parent descriptors and content. Create a new child and verify the new folder-only rule did not flow to it. Verify inherited and unsupported inheritable rows remain read-only, cancel, stale descriptor, denied WRITE_DAC, root/reparse/advanced ACL and busy folder refusal, and no fallback propagation when exclusive access cannot be acquired. On a disposable folder choose each supported explicit Allow scope; verify exact flags and SID, duplicate same-scope refusal, no automatic broader scope if folder-only already exists, and separate confirmation. Add, edit mask/scope and remove supported scoped Allow entries, comparing parent/sibling/old child descriptors and contents and new child inherited rules. Verify last effective Allow, critical/creator/SELF, inherited, unsupported flags and administrative-right changes are refused, and the review distinguishes future inheritance from recursive propagation to existing descendants. On a disposable ordinary NTFS file and a distinct eligible local/domain test user, add selected denied rights while a group Allow exists; compare DACL order, SID, mask, owner/group/protection and file content. Confirm cancellation at account, rights and final review; verify real access using the test user's token, strengthen via the verified-user flow, reduce via the existing row and remove after confirmation. Verify denying current user, owner, primary group, unresolved or built-in/group account, generic/advanced or inherited Deny, duplicate matching entries, stale review, file hard links, reparse points, unsupported directory ACLs and permission-denied cases are refused; confirm removal may increase access and no automatic rollback is performed. On an ordinary NTFS scratch folder use Deny with a verified separate test user, inspect folder-specific rights and This folder only scope; compare existing file/subfolder ACL bytes, owner/group and content before and after add, strengthen, reduce and remove; verify future child files/folders inherit no new Deny, a busy folder refuses save, and access through the parent path can still change. Verify inherited and unsupported inheritable Denies cannot be edited. On a disposable NTFS folder add a scoped Deny for a separately verified ordinary test account, review exact SID and seven scope options, compare the explicit Deny prefix and all unrelated ACEs, and verify only the verified-user flow can change scope or add denied rights. Confirm a scope-only change, strengthen, reduce and remove, test ambiguous duplicate explicit Deny, group-only/current/owner/primary-group/advanced/unsupported rules and busy/stale targets. Compare old descendants and new inherited ACE flags after each operation; confirm path access may change while existing child ACL bytes stay intact. From an unchanged saved scoped Allow or Deny, Preview children on a disposable NTFS tree; compare candidate/matching/out-of-scope/conflict/protected status to exact child ACLs, verify blocked branches (junctions/reparse/hard links, access-denied and advanced ACLs) are not traversed, verify depth/entry cap clearly reports partial coverage, copy report and paginate, cancel and close with no late results, compare all parent/root/child descriptors and content before and after. For a complete eligible Allow preview, review Apply, verify exact SID/scope/mask and candidate count, exercise Back/Cancel, add a new file or change ACL after review, and hold a busy subfolder; confirm refusal before any write. Apply on the scratch tree, check exact inherited order and unrelated bytes, unchanged owner/group/protection/root/siblings/content, no rewrite of matching or out-of-scope rows, cancel after one verified write, compare partial report to actual descriptors, refresh and retry; verify final tree recheck and partial failure/uncertainty. Incomplete/blocked or ambiguous-order previews must not expose Apply. For a saved Deny with a separate non-admin local/domain user, require exact reverse/qualified name verification and S4U; review account/SID/scope/mask/count and confirm explicitly. Test administrator/operator membership, current user, owner/primary group on root or child, unresolved/group SID, unavailable S4U, direct Allow precedence and any operator access difference; no writes on refusal. Compare real controlled opens with target/operator tokens and exact ACL order, including inherit-only container rules, cancellation, busy/stale descriptors, partial results, unchanged unrelated content and rights, and no privilege escalation or recovery rollback. Positive alternate-account tests require a real Windows desktop, not the synthetic CI SID. In Effective access, check a disposable NTFS file/folder with standard group Allow and specific user Deny under the actual normal WinRust process token; compare read/write and permission-management results to Windows access checks and controlled real opens. Repeat with an elevated/restricted token, verify exact current SID, folder labels, null/empty DACL distinction, cancelled/stale/unsupported/denied descriptor reads, no permissions or file contents changed and no false claim about other users or real openability. For Another Windows user, resolve a real local user and qualified domain user, confirm SID and S4U-derived group context, compare standard ACL rights with actual appropriate user token/controlled opens while noting differences between S4U and actual logon context; confirm disabled/unavailable domain, group-only principal, unresolved identity, SELF/advanced DACL, S4U-denied and cancelled check produce unavailable/cancelled, not Deny or current-user substitution. Query SMB with Server available/unavailable and with denied management rights; on a disposable folder create a unique current-account read-only share, confirm read works and remote writes are denied, duplicate name is refused, another account cannot use it, then remove after all connections close. Confirm file contents and NTFS ACL unchanged; do not run network mutations in CI. With a disposable file and an existing client-accessible VSS snapshot, verify same-volume/path matching, missing and inaccessible items, no false empty result on WMI error; save a separate version, compare all primary bytes, verify original and colliding target unchanged, and verify no snapshot mutation. Test a vanished snapshot and a denied destination. Without real VSS, exercise parser and same-handle copy publication on disposable files. |
+| VSS folder Save copy | On a real client-accessible VSS snapshot of a scratch folder, restore to a new sibling and compare nested primary bytes, exact names and empty directories; original and provider remain unchanged. Test dotted folder names, empty folder, size/entry/depth cap, named directory/file streams, reparse/unavailable items, existing and late destination conflicts, provider disappearance and staging interruption. Check that partial/uncertain results are not reported as completion. Windows CI tests disposable local NTFS directory publication and refusal; a real VSS provider still requires acceptance. |
+| File History direct candidates and Save copy | Use a disposable Windows user and configured local drive with at least two saved versions of a scratch file. Verify exact names, sizes, newest-first dates, unsupported folder/remote cases, disconnected or reused drive letter, mismatched config pairs/user ID, denied or locked files, reparse points and different stems/extensions. Backup and configuration remain unchanged; verify VSS actions stay mapped and no incomplete discovery is described as absence of backups. Include removable drive testing. On a distinct NTFS target, save a selected old copy to a new sibling and compare primary bytes. Verify original and backup stay unchanged; reject same/existing output names, modified/replaced candidate, changed mapped directory or config, named streams, locked files and an unplugged/reused drive. Non-NTFS and over-limit candidates remain list-only. Confirm source/date/size and catalog warning in the review; no in-place restoration. |
+| SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
+| USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
+| Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. |
+| Registry picker / export | Open a scratch .reg using the native picker; preview before any registry changes and cancel. Export a throwaway HKCU key to a new file, select an existing export and cancel, then approve replacement. Verify a late arrival or modified file is refused and the exported contents parse; use explicit system fallback. |
+| Administrator / UAC | From non-elevated Registry Editor invoke Run as administrator and deny the native Windows prompt; the original non-elevated window and registry remain unchanged. Approve via Windows and check the new process token. Repeat with standard-user credentials, existing administrator and differing policy, without changing policy or capturing credentials. No extra preflight or simulated consent UI. |
+| Install/upgrade/rollback | Clean VM and previous v0.8.34 installation, install/upgrade, reboot and uninstall; verify settings, registration, startup, and restoration of any shell integrations. |
+
+Passing CI alone is not manual visual or physical-device acceptance. Keep every
+unverified gate unchecked and the draft PR/production release separate.

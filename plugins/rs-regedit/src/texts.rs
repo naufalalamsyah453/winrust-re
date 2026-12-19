@@ -541,3 +541,20 @@ mod tests {
         assert_eq!(import_text(3, 11, 0, "HKEY_CURRENT_USER\\Software\\WinRust").rsplit(". ").next().unwrap(), "В файле: 3 раздела и 11 значений в HKEY_CURRENT_USER\\Software\\WinRust.");
     }
 }
+
+pub fn export_replace_title() -> &'static str {
+    l("Заменить файл экспорта?", "Replace export file?", "エクスポートファイルを置き換えますか？", "Substituir arquivo exportado?", "替换导出文件？")
+}
+pub fn export_replace_note() -> &'static str {
+    l("Будет заменён только выбранный файл. Если он изменится, запись будет отклонена.",
+      "Only the selected file will be replaced. If it changes, the export will be refused.",
+      "選択したファイルのみ置き換えます。ファイルが変更された場合はエクスポートを中止します。",
+      "Somente o arquivo selecionado será substituído. Se ele mudar, a exportação será recusada.",
+      "仅替换选中的文件。如果文件已更改，将拒绝导出。")
+}
+pub fn export_replace_ok() -> &'static str {
+    l("Заменить", "Replace", "置き換える", "Substituir", "替换")
+}
+pub fn elevation_cancelled() -> &'static str {
+    l("Запрос прав отменён", "Administrator request cancelled", "管理者権限の要求がキャンセルされました", "Solicitação de administrador cancelada", "已取消管理员权限请求")
+}

@@ -31,6 +31,7 @@ pub const F_TERMINAL: usize = 34;
 pub const F_DISK: usize = 35;
 pub const F_PIN: usize = 36;
 pub const F_PROPS: usize = 37;
+pub const F_RECOVERY: usize = 38;
 
 // the choices of an item's menu
 pub const I_OPEN: usize = 1;
@@ -47,7 +48,8 @@ pub const I_PROPS: usize = 12;
 pub const I_SHOW_IN_FOLDER: usize = 13;
 pub const I_RUNAS: usize = 14;
 pub const I_OPEN_HERE: usize = 15;
-pub const I_CHOOSE_APP: usize = 16;
+// 16 belongs to I_BIN_RESTORE; shared item dispatch needs distinct IDs.
+pub const I_CHOOSE_APP: usize = 17;
 
 /// The menu icons, as the mockup's `I` writes them.
 mod ic {
@@ -440,6 +442,7 @@ impl Fm {
         v.push(MenuItem::new(t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新")).icon(ic::REFRESH).kbd("F5").value(F_REFRESH));
         if !pc && !bin && !self.in_zip() {
             v.push(MenuItem::sep());
+            if !self.searching(){v.push(MenuItem::new(t!("Менеджер восстановления", "Recovery Manager")).icon(ic::REFRESH).value(F_RECOVERY));}
             v.push(MenuItem::new(t!("Открыть в Терминале", "Open in Terminal", ja: "ターミナルで開く", pt: "Abrir no Terminal", zh: "在终端中打开")).icon(ic::TERM).value(F_TERMINAL));
             if self.be.tool("winrust-disk") {
                 v.push(MenuItem::new(t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）")).icon(ic::DISK).value(F_DISK));
@@ -470,6 +473,7 @@ impl Fm {
             F_NEW_TEXT => self.new_entry(false, cx),
             F_PASTE => self.paste(),
             F_REFRESH => self.reload(cx),
+            F_RECOVERY if !self.virtual_dir() && !self.in_zip() && !self.searching() => self.be.run(self.hwnd,Do::RecoveryManager(self.dir.clone())),
             F_TERMINAL => self.be.run(self.hwnd, Do::Terminal(self.dir.clone())),
             F_DISK => self.be.run(self.hwnd, Do::DiskUsage(self.dir.clone())),
             F_PIN => {

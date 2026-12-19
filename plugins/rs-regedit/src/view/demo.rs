@@ -203,3 +203,33 @@ pub fn demo(state: &str) -> Box<dyn App> {
     }
     Box::new(v)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_picker_and_headless_admin_action_preserve_registry_and_selection() {
+        let r = registry();
+        let mut v = View::new(Env { reg: Arc::new(r), backups: std::env::temp_dir().join("rs-regedit-cancel-never-written"), settings: None, admin: false });
+        v.go(BAR, Some("Opacity".into()));
+        let mut cx = Cx::default();
+        let before = v.reg.values(BAR).unwrap();
+        v.open_import(&mut cx);
+        assert!(v.picker.is_some());
+        v.picker_choice(PickChoice::Cancel, &mut cx);
+        assert!(v.picker.is_none() && v.dlg.is_none());
+        assert_eq!(v.key, BAR);
+        v.export(&mut cx);
+        v.picker_choice(PickChoice::Cancel, &mut cx);
+        assert!(v.picker.is_none() && v.dlg.is_none());
+        cx.reqs.clear();
+        v.elevate(&mut cx);
+        // No actual window exists in the test; never invoke Windows UAC.
+        // It also must not open an application-owned consent/preflight dialog.
+        assert!(v.dlg.is_none());
+        assert!(!cx.reqs.iter().any(|r| matches!(r, winrust_ui::frame::Req::Close | winrust_ui::frame::Req::Dialog { .. })));
+        assert!(!v.admin);
+        assert_eq!(v.reg.values(BAR).unwrap(), before);
+    }
+}

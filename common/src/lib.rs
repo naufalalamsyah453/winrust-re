@@ -16,6 +16,7 @@ pub mod desktop;
 pub mod disk;
 pub mod eco;
 pub mod fg;
+pub mod guarded_save;
 pub mod filemenu;
 pub mod files;
 pub mod ifeo;

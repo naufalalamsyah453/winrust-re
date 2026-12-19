@@ -3,6 +3,7 @@
 //! the end comes to the window as WM_JOB.
 use std::{
     fs,
+    collections::{VecDeque,HashMap,HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -11,6 +12,8 @@ use std::{
     time::Instant,
 };
 use winrust_common::{t, tf};
+
+pub(crate) mod recovery;
 
 pub struct Progress {
     pub what: String, // "Copying", "Packing x.zip"...
@@ -28,15 +31,17 @@ pub struct Progress {
     shell_work: AtomicU64,
     pub(crate) popup_open: AtomicBool,
     pub(crate) popup_hwnd: AtomicIsize,
+    pub(crate) waiting_conflict: AtomicBool,
+    pub(crate) conflict_hwnd: AtomicIsize,
     pub(crate) current: Mutex<String>,
     pub(crate) route: Mutex<String>, // Esc: packing and unpacking stop at the next step
-    pub(crate) done: AtomicBool, // this job's own end: its ticker stops on it, not on RUNNING (a job that starts next sets that again)
+    pub(crate) done: AtomicBool, // this job's own end: its ticker stops on it, not on the shared scheduler
     started: Instant,
 }
 
 impl Progress {
     fn new(what: String) -> Arc<Progress> {
-        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), control: Mutex::new(()), paused: false.into(), pausable: false.into(), finalizing: false.into(), system_assisted: false.into(), shell_work: 0.into(), popup_open: false.into(), popup_hwnd: 0.into(), current: Mutex::new(String::new()), route: Mutex::new(String::new()), done: false.into(), started: Instant::now() })
+        Arc::new(Progress { what, files: 0.into(), total_files: 0.into(), bytes: 0.into(), total_bytes: 0.into(), cancel: false.into(), control: Mutex::new(()), paused: false.into(), pausable: false.into(), finalizing: false.into(), system_assisted: false.into(), shell_work: 0.into(), popup_open: false.into(), popup_hwnd: 0.into(), waiting_conflict: false.into(), conflict_hwnd: 0.into(), current: Mutex::new(String::new()), route: Mutex::new(String::new()), done: false.into(), started: Instant::now() })
     }
 
     pub(crate) fn fraction(&self) -> Option<f64> {
@@ -66,7 +71,47 @@ impl Progress {
 }
 
 static JOB: Mutex<Option<Arc<Progress>>> = Mutex::new(None);
-static RUNNING: AtomicBool = AtomicBool::new(false);
+type Work=Box<dyn FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static>;
+struct JobSpec{owner:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,work:Work,queued:bool}
+#[derive(Default)]
+struct Scheduler{running:bool,pending:VecDeque<JobSpec>}
+enum Admission{Start(JobSpec),Queued(usize),Rejected}
+const QUEUE_LIMIT:usize=16;
+impl Scheduler{
+    fn admit(&mut self,mut job:JobSpec,queueable:bool)->Admission{
+        if !self.running{self.running=true;return Admission::Start(job)}
+        if !queueable||job.cut.is_some()||self.pending.len()>=QUEUE_LIMIT{return Admission::Rejected}
+        job.queued=true;self.pending.push_back(job);Admission::Queued(self.pending.len())
+    }
+    fn complete(&mut self)->Option<JobSpec>{
+        let next=self.pending.pop_front();self.running=next.is_some();next
+    }
+    /// Drops only the waiting job that would run next; the running job is untouched.
+    fn drop_first(&mut self)->Option<JobSpec>{self.pending.pop_front()}
+    /// Labels of the first `limit` waiting jobs, in the order they will run.
+    fn labels(&self,limit:usize)->Vec<String>{self.pending.iter().take(limit).map(|j|j.what.clone()).collect()}
+}
+static SCHEDULER:Mutex<Scheduler>=Mutex::new(Scheduler{running:false,pending:VecDeque::new()});
+pub(crate) fn queued_count()->usize{SCHEDULER.lock().unwrap().pending.len()}
+/// Removes only the next waiting copy (never the running job) and tells its window which one was skipped.
+pub(crate) fn skip_next()->bool{
+    let job=SCHEDULER.lock().unwrap().drop_first();
+    match job{
+        Some(j)=>{crate::fm::live::post_boxed(j.owner,crate::fm::live::MSG_SAY,format!("Queued copy skipped: {}",j.what));true}
+        None=>false,
+    }
+}
+/// Names of the next waiting copies (real job labels, first in line first), for the progress popup.
+pub(crate) fn queued_labels(limit:usize)->Vec<String>{SCHEDULER.lock().unwrap().labels(limit)}
+pub(crate) fn clear_pending()->usize{
+    let removed=std::mem::take(&mut SCHEDULER.lock().unwrap().pending);
+    let count=removed.len();
+    let owners:std::collections::HashSet<_>=removed.iter().map(|j|j.owner).collect();
+    for owner in owners{
+        crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,"Queued copy operations cancelled.".to_owned());
+    }
+    count
+}
 
 /// The label of the job that runs and how far it is, 0 to 1 (None while its size is not known yet): what the window's status line draws.
 pub fn progress() -> Option<(String, Option<f32>)> {
@@ -82,6 +127,7 @@ pub fn progress() -> Option<(String, Option<f32>)> {
         let secs = p.started.elapsed().as_secs_f64().max(0.1);
         label += &format!("  \u{00B7}  {}", tf!("{}/с", "{}/s", ja: "{}/秒", pt: "{}/s", zh: "{}/秒", super::size_text((b as f64 / secs) as u64)));
     }
+    let queued=queued_count();if queued>0{label+=&format!("  ·  {queued} queued");}
     Some((label, frac))
 }
 
@@ -91,7 +137,7 @@ pub fn show_progress() {
 }
 
 pub fn busy() -> bool {
-    RUNNING.load(Relaxed)
+    SCHEDULER.lock().unwrap().running
 }
 
 /// Asks the running job to stop: a copy stops inside the file it is on (what was copied before stays, a move deletes nothing), a pack
@@ -115,13 +161,34 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Arc<Progress>) -> Result<(), St
 
 /// Runs the operation on a worker; the completion is posted to h as WM_JOB.
 fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: impl FnOnce(&Arc<Progress>) -> Result<(), String> + Send + 'static) -> bool {
-    if RUNNING.swap(true, Relaxed) {
-        return false;
+    schedule(h,what,cut,false,f)
+}
+fn schedule(h:isize,what:String,cut:Option<(Vec<PathBuf>,u32)>,queueable:bool,f:impl FnOnce(&Arc<Progress>)->Result<(),String>+Send+'static)->bool{
+    let admission=SCHEDULER.lock().unwrap().admit(JobSpec{owner:h,what,cut,work:Box::new(f),queued:false},queueable);
+    match admission{
+        Admission::Start(job)=>{launch_job(job);true}
+        Admission::Queued(n)=>{
+            crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("Copy queued ({n} waiting)."));
+            true
+        }
+        Admission::Rejected=>false,
     }
-    let p = Progress::new(what);
+}
+fn launch_job(job:JobSpec){
+    let JobSpec{owner:h,what,cut,work:f,queued}=job;
+    let p=Progress::new(what);
     *JOB.lock().unwrap() = Some(p.clone());
     let delayed=p.clone();
-    std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(450)); if !delayed.done.load(Relaxed) { crate::transfer_popup::show_automatically(delayed); } });
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        // Never put the progress window over a question that must be answered first.
+        while delayed.waiting_conflict.load(Relaxed) && !delayed.done.load(Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !delayed.done.load(Relaxed) && !delayed.cancelled() {
+            crate::transfer_popup::show_automatically(delayed);
+        }
+    });
     let ticker = std::thread::spawn({
         let p = p.clone();
         move || {
@@ -130,18 +197,23 @@ fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: im
                 unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as _, super::fm::live::MSG_TICK, 0, 0) };
                 let popup=p.popup_hwnd.load(Relaxed);
                 if popup!=0 { winrust_ui::window::post(popup,crate::transfer_popup::TICK,0,0); }
+                let question=p.conflict_hwnd.load(Relaxed);
+                if question!=0 { winrust_ui::window::post(question,crate::transfer_popup::TICK,0,0); }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             drop(p);
         }
     });
     std::thread::spawn(move || {
-        let r = f(&p);
+        // A queued request whose originating Explorer window disappeared
+        // is not executed in the background.
+        let r=if queued&&unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(h as _)}==0{
+            Err("Queued copy cancelled: originating window closed.".into())
+        }else{f(&p)};
         *JOB.lock().unwrap() = None;
         p.done.store(true, Relaxed);
         let popup=p.popup_hwnd.load(Relaxed);
         if popup!=0 { winrust_ui::window::post(popup,crate::transfer_popup::TICK,0,0); }
-        RUNNING.store(false, Relaxed);
         let _ = ticker.join();
         let msg = Box::into_raw(Box::new(JobDone { error: r.err(), cut }));
         unsafe {
@@ -149,8 +221,9 @@ fn spawn_with_cut(h: isize, what: String, cut: Option<(Vec<PathBuf>,u32)>, f: im
                 drop(Box::from_raw(msg));
             }
         }
+        let next=SCHEDULER.lock().unwrap().complete();
+        if let Some(next)=next{launch_job(next);}
     });
-    true
 }
 
 /// Delete only the explicitly selected paths. Recycle uses the Windows storage API
@@ -229,15 +302,15 @@ fn walk(src: &Path, rel: PathBuf, out: &mut Vec<Entry>) -> std::io::Result<()> {
 /// [`walk`] that also says which folder links it left out.
 fn walk_links(src: &Path, rel: PathBuf, out: &mut Vec<Entry>, links: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let md = fs::symlink_metadata(src)?;
-    if md.is_dir() {
+    use std::os::windows::fs::MetadataExt;
+    if md.file_attributes() & 0x400 != 0 && (md.is_dir() || fs::metadata(src).is_ok_and(|m| m.is_dir())) {
+        links.push(src.to_path_buf());
+    } else if md.is_dir() {
         out.push((src.to_path_buf(), rel.clone(), None));
         for e in fs::read_dir(src)? {
             let e = e?;
             walk_links(&e.path(), rel.join(e.file_name()), out, links)?;
         }
-    } else if md.file_type().is_symlink() && fs::metadata(src).is_ok_and(|m| m.is_dir()) {
-        // a directory link: skipped on purpose
-        links.push(src.to_path_buf());
     } else {
         out.push((src.to_path_buf(), rel, Some(fs::metadata(src).map_or(md.len(), |m| m.len()))));
     }
@@ -285,18 +358,67 @@ fn reserve<T>(path: &Path, is_dir: bool, make: impl Fn(&Path) -> std::io::Result
 
 /// Plain paths on a drive (not shell items like a phone or a library), and the destination not inside a source.
 pub fn can_fast_copy(from: &[PathBuf], to: &Path) -> bool {
-    to.is_dir() && to.has_root() && !from.is_empty() && from.iter().all(|p| p.has_root() && fs::symlink_metadata(p).is_ok() && !to.starts_with(p))
+    if !to.is_dir() || !to.has_root() || from.is_empty() {return false}
+    // Windows paths have aliases and are usually case-insensitive. Do not
+    // walk a tree into itself via differently cased paths, mounts or links.
+    let Ok(canonical_to)=fs::canonicalize(to) else{return false};
+    let folded=|p:&Path|PathBuf::from(p.to_string_lossy().to_lowercase());
+    let dest=folded(&canonical_to);
+    from.iter().all(|p|{
+        if !p.has_root(){return false}
+        let Ok(meta)=fs::symlink_metadata(p) else{return false};
+        if meta.is_dir() || fs::metadata(p).is_ok_and(|m|m.is_dir()) {
+            fs::canonicalize(p).is_ok_and(|src|!dest.starts_with(folded(&src)))
+        }else{true}
+    })
 }
 
-/// Some source's name is already taken in `to` (its own folder included). Only "not found" means free, as in `free_name`.
-pub fn clashes(from: &[PathBuf], to: &Path) -> bool {
+/// Only a definite not-found is considered free. An unavailable path is never
+/// treated as an invitation to overwrite an existing item.
+fn destination_free(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The first available source for each name, in selection order, without
+/// touching the destination. Later duplicates are conflicts too.
+fn nonconflicting(from: &[PathBuf], to: &Path) -> Vec<PathBuf> {
     let mut names=std::collections::HashSet::new();
-    from.iter().any(|p| p.file_name().is_some_and(|n| {
-        // A multi-folder selection may contain two identically named roots.
-        // Leave those decisions to the Shell rather than silently merging them.
-        !names.insert(n.to_string_lossy().to_lowercase())
-            || !fs::symlink_metadata(to.join(n)).is_err_and(|e| e.kind()==std::io::ErrorKind::NotFound)
-    }))
+    from.iter().filter(|p| p.file_name().is_some_and(|n|
+        names.insert(n.to_string_lossy().to_lowercase()) && destination_free(&to.join(n))
+    )).cloned().collect()
+}
+
+pub fn clashes(from: &[PathBuf], to: &Path) -> bool {
+    nonconflicting(from, to).len() != from.len()
+}
+
+/// Plan distinct destination names for the entire batch, not just the
+/// files already present on disk. A late arrival must fail atomically at
+/// creation/rename; we never merge into an existing destination directory.
+fn plan_roots(from: &[PathBuf], to: &Path, keep_both: bool) -> Result<Vec<(PathBuf,PathBuf)>,String> {
+    let mut reserved=std::collections::HashSet::new();
+    let mut roots=Vec::with_capacity(from.len());
+    for src in from {
+        let name=src.file_name().ok_or_else(||format!("{}: no name",src.display()))?;
+        let name=name.to_string_lossy();
+        let (stem,ext)=match name.rsplit_once('.') {
+            Some((s,e)) if !src.is_dir() && !s.is_empty()=>(s.to_owned(),format!(".{e}")),
+            _=>(name.to_string(),String::new()),
+        };
+        let limit=if keep_both {10_000} else {1};
+        let mut chosen=None;
+        for n in 1..=limit {
+            let candidate=if n==1 {name.to_string()} else {format!("{stem} ({n}){ext}")};
+            let key=candidate.to_lowercase();
+            if !reserved.contains(&key) && destination_free(&to.join(&candidate)) {
+                reserved.insert(key);
+                chosen=Some(PathBuf::from(candidate));
+                break;
+            }
+        }
+        roots.push((src.clone(),chosen.ok_or_else(||format!("Destination name unavailable: {}",to.join(&*name).display()))?));
+    }
+    Ok(roots)
 }
 
 /// The destination accepts new files without elevation (otherwise the shell copy asks for it).
@@ -393,22 +515,1133 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
     if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
-/// All filesystem moves and copies use the same job/popup. Native fast copy
-/// is used on writable, conflict-free paths. Same-volume renames, protected
-/// destinations and conflicts use the shell service WITHOUT its progress UI.
+/// Native rename for explicitly resolved conflicts on the same volume. No
+/// REPLACE_EXISTING or COPY_ALLOWED: a late arrival or mount-point boundary
+/// fails instead of overwriting or silently turning into copy/delete.
+fn move_resolved(from: &[PathBuf], to: &Path, keep_both: bool, p: &Progress) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let roots=plan_roots(from,to,keep_both)?;
+    p.total_files.store(roots.len() as u64,Relaxed);
+    for (src,rel) in roots {
+        if !p.wait_copy(){return Err("Move cancelled; completed items remain at the destination.".into())}
+        let dst=to.join(rel);
+        *p.current.lock().unwrap()=src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if unsafe { MoveFileExW(crate::longpath::wide(&src).as_ptr(),crate::longpath::wide(&dst).as_ptr(),0) }==0 {
+            return Err(format!("Could not move {}: {}. Completed items remain at the destination.",src.display(),std::io::Error::last_os_error()));
+        }
+        p.files.fetch_add(1,Relaxed);
+    }
+    Ok(())
+}
+
+/// A handle-derived identity, not a guessed pathname or timestamp alone.
+/// Refuse reparse points, protected attributes and multi-link names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplaceStamp {
+    volume: u32,
+    index: u64,
+    size: u64,
+    write: u64,
+    attributes: u32,
+}
+fn replace_stamp(path: &Path) -> Option<ReplaceStamp> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let f=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    replace_stamp_handle(&f)
+}
+fn replace_stamp_handle(f:&fs::File)->Option<ReplaceStamp>{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+    let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(),&mut i) }==0{return None}
+    let index=(u64::from(i.nFileIndexHigh)<<32)|u64::from(i.nFileIndexLow);
+    // Read-only, system, directory, reparse point, offline: use system review
+    // instead. Do not infer identity on a provider returning zero.
+    if index==0 || i.nNumberOfLinks!=1 || i.dwFileAttributes&(1|4|16|0x400|0x1000)!=0{return None}
+    Some(ReplaceStamp{
+        volume:i.dwVolumeSerialNumber,index,
+        size:(u64::from(i.nFileSizeHigh)<<32)|u64::from(i.nFileSizeLow),
+        write:(u64::from(i.ftLastWriteTime.dwHighDateTime)<<32)|u64::from(i.ftLastWriteTime.dwLowDateTime),
+        attributes:i.dwFileAttributes,
+    })
+}
+
+fn fixed_path(p:&Path)->bool{
+    let Some(i)=drive_slot(p) else{return false};
+    let root=crate::w(&format!("{}:\\",(b'A'+i as u8) as char));
+    unsafe{windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr())==3}
+}
+/// Keep queued copy deliberately limited to ordinary files on reliable local
+/// drives, and capture the destination directory rather than just a path.
+#[derive(Clone,PartialEq,Eq,Debug)]
+struct QueueDir{canonical:PathBuf,volume:u32,index:u64}
+fn queue_dir(path:&Path)->Option<QueueDir>{
+    use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES};
+    if !fixed_path(path){return None}
+    let canonical=fs::canonicalize(path).ok()?;
+    if !fixed_path(&canonical){return None}
+    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut info)}==0||info.dwFileAttributes&16==0||info.dwFileAttributes&0x400!=0{return None}
+    let index=(u64::from(info.nFileIndexHigh)<<32)|u64::from(info.nFileIndexLow);
+    if index==0{return None}
+    Some(QueueDir{canonical,volume:info.dwVolumeSerialNumber,index})
+}
+struct QueueGuard{sources:Vec<(PathBuf,ReplaceStamp)>,target:QueueDir}
+impl QueueGuard{
+    fn capture(sources:&[PathBuf],to:&Path)->Option<Self>{
+        if sources.is_empty()||sources.len()>64{return None}
+        let target=queue_dir(to)?;
+        let mut stamps=Vec::with_capacity(sources.len());
+        for source in sources{
+            if !fixed_path(source)||!fixed_path(&fs::canonicalize(source).ok()?){return None}
+            stamps.push((source.clone(),replace_stamp(source)?));
+        }
+        Some(Self{sources:stamps,target})
+    }
+    fn unchanged(&self,to:&Path)->bool{
+        queue_dir(to).as_ref()==Some(&self.target)&&self.sources.iter().all(|(path,stamp)|replace_stamp(path).as_ref()==Some(stamp))
+    }
+}
+
+const REPLACE_BATCH_LIMIT:usize=64;
+// Separate limits for a reviewed tree, rather than increasing the limit
+// on unrelated top-level selections/queued operations.
+const MERGE_FILE_LIMIT:usize=50_000;
+const MERGE_DIR_LIMIT:usize=8_192;
+const MERGE_DEPTH_LIMIT:usize=32;
+// Refuse pathological long-path trees before retaining unbounded manifests.
+const MERGE_PATH_BUDGET:usize=64*1024*1024;
+
+struct MergeSourceDir {
+    path:PathBuf,
+    identity:QueueDir,
+    names:Vec<std::ffi::OsString>,
+}
+struct FolderMerge {
+    target:PathBuf,
+    source_dirs:Vec<MergeSourceDir>,
+    source_index:HashMap<PathBuf,usize>,
+    existing_dirs:HashMap<PathBuf,QueueDir>,
+    create_dirs:Vec<PathBuf>,
+    create_index:HashSet<PathBuf>,
+    skipped:usize,
+}
+impl FolderMerge {
+    fn destinations_unchanged(&self)->bool{
+        self.existing_dirs.iter().all(|(path,id)|queue_dir(path).as_ref()==Some(id))
+    }
+    // Check each ancestor of the current source path, not every unrelated
+    // directory per file. The full source manifest is checked at phase
+    // boundaries as well.
+    fn source_branch_unchanged(&self,path:&Path)->bool{
+        let Some(root)=self.source_dirs.first().map(|d|d.path.as_path())else{return false};
+        let mut current=path;
+        loop{
+            let Some(&i)=self.source_index.get(current)else{return false};
+            if queue_dir(current).as_ref()!=Some(&self.source_dirs[i].identity){return false}
+            if current==root{return true}
+            let Some(parent)=current.parent()else{return false};
+            current=parent;
+        }
+    }
+    fn source_dirs_unchanged(&self)->bool{
+        self.source_dirs.iter().all(|d|queue_dir(&d.path).as_ref()==Some(&d.identity))
+    }
+    fn source_unchanged(&self)->bool{
+        self.source_dirs_unchanged()
+            && self.source_dirs.iter().all(|d|merge_names(&d.path).as_ref()==Some(&d.names))
+    }
+    // Before removing any source directory, check the exact expected
+    // remainder: selected file names are gone, skipped names and all
+    // original child directories still exist. No unexpected additions.
+    fn source_remainder_matches(&self,moved:&[ReplaceEntry])->bool{
+        let moved_names:HashSet<&Path>=moved.iter().map(|e|e.source.as_path()).collect();
+        self.source_dirs_unchanged()&&self.source_dirs.iter().all(|d|{
+            let expected:Vec<_>=d.names.iter().filter(|name|
+                !moved_names.contains(&d.path.join(name).as_path())).cloned().collect();
+            merge_names(&d.path).as_ref()==Some(&expected)
+        })
+    }
+    fn snapshot_unchanged(&self)->bool{
+        self.destinations_unchanged()
+            && self.create_dirs.iter().all(|d|destination_free(d))
+            && self.source_unchanged()
+    }
+}
+
+// Read just one bounded directory at a time; a changed or oversized tree
+// must be reviewed through Windows rather than partially merged.
+fn merge_names(path:&Path)->Option<Vec<std::ffi::OsString>>{
+    let mut names=Vec::new();
+    let mut folded=std::collections::HashSet::new();
+    for item in fs::read_dir(path).ok()?{
+        if names.len()>=MERGE_FILE_LIMIT+MERGE_DIR_LIMIT{return None}
+        let name=item.ok()?.file_name();
+        if name.to_string_lossy().contains(':')||!folded.insert(name.to_string_lossy().to_lowercase()){return None}
+        names.push(name);
+    }
+    names.sort();
+    Some(names)
+}
+fn merge_dir(path:&Path)->Option<QueueDir>{
+    use std::os::windows::fs::MetadataExt;
+    let meta=fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir()||meta.file_attributes()&(1|4|0x400|0x1000)!=0{return None}
+    queue_dir(path)
+}
+
+struct ReplaceEntry {
+    source:PathBuf,
+    target:PathBuf,
+    source_stamp:ReplaceStamp,
+    target_stamp:Option<ReplaceStamp>,
+    // For a rename, recovery must address the original directory object,
+    // not a directory that later appeared at the same name.
+    source_parent:Option<QueueDir>,
+}
+impl ReplaceEntry {
+    fn source_parent_unchanged(&self)->bool{
+        self.source_parent.as_ref().is_none_or(|expected|
+            self.source.parent().and_then(queue_dir).as_ref()==Some(expected))
+    }
+    fn source_unchanged(&self)->bool{
+        self.source_parent_unchanged()
+            && replace_stamp(&self.source).as_ref()==Some(&self.source_stamp)
+    }
+    fn unchanged(&self)->bool{
+        self.source_unchanged()
+            && match &self.target_stamp {
+                Some(stamp)=>replace_stamp(&self.target).as_ref()==Some(stamp),
+                None=>destination_free(&self.target),
+            }
+    }
+}
+struct ReplacePlan {
+    entries:Vec<ReplaceEntry>,
+    destination:PathBuf,
+    parent:QueueDir,
+    moving:bool,
+    folder:Option<FolderMerge>,
+}
+impl ReplacePlan {
+    fn new(from:&[PathBuf],to:&Path,moving:bool)->Option<Self>{
+        // A bounded batch of ordinary fixed-drive files only: no folder merge,
+        // duplicate names, hardlinks, reparse points or protected items.
+        // Cut replacement is a same-volume rename only, never copy/delete.
+        if from.is_empty()||from.len()>REPLACE_BATCH_LIMIT{return None}
+        let parent=queue_dir(to)?;
+        let mut names=std::collections::HashSet::new();
+        let mut sources=std::collections::HashSet::new();
+        let mut entries=Vec::with_capacity(from.len());
+        for source in from {
+            if !fixed_path(source)||!fixed_path(&fs::canonicalize(source).ok()?){return None}
+            let name=source.file_name()?;
+            if name.to_string_lossy().contains(':')||!names.insert(name.to_string_lossy().to_lowercase()){return None}
+            let source_stamp=replace_stamp(source)?;
+            if !sources.insert((source_stamp.volume,source_stamp.index)){return None}
+            let source_parent=if moving {
+                let dir=queue_dir(source.parent()?)?;
+                if dir.volume!=parent.volume||source_stamp.volume!=parent.volume{return None}
+                Some(dir)
+            }else{None};
+            let target=to.join(name);
+            let target_stamp=if destination_free(&target){None}else{Some(replace_stamp(&target)?)};
+            if target_stamp.as_ref().is_some_and(|t|t.volume!=parent.volume){return None}
+            entries.push(ReplaceEntry{source:source.clone(),target,source_stamp,target_stamp,source_parent});
+        }
+        if !entries.iter().any(|e|e.target_stamp.is_some()){return None}
+        if entries.iter().any(|e|e.target_stamp.as_ref().is_some_and(|t|sources.contains(&(t.volume,t.index)))){return None}
+        Some(Self{entries,destination:to.to_owned(),parent,moving,folder:None})
+    }
+    /// A single ordinary source folder and its existing namesake. Cut
+    /// merge is restricted to a same-volume rename of the original files.
+    /// Capture every planned directory and file before offering choices.
+    #[cfg(test)]
+    fn for_merge(source:&Path,to:&Path,p:&Progress)->Option<Self>{
+        Self::for_merge_operation(source,to,false,p)
+    }
+    fn for_merge_operation(source:&Path,to:&Path,moving:bool,p:&Progress)->Option<Self>{
+        let parent=queue_dir(to)?;
+        let source_id=merge_dir(source)?;
+        let root=to.join(source.file_name()?);
+        let root_id=merge_dir(&root)?;
+        if root_id.volume!=parent.volume||(moving&&source_id.volume!=parent.volume){return None}
+        let folded=|path:&Path|PathBuf::from(path.to_string_lossy().to_lowercase());
+        let a=folded(&source_id.canonical);
+        let b=folded(&root_id.canonical);
+        if a.starts_with(&b)||b.starts_with(&a){return None}
+        let mut folder=FolderMerge{target:root.clone(),source_dirs:Vec::new(),source_index:HashMap::new(),existing_dirs:HashMap::new(),create_dirs:Vec::new(),create_index:HashSet::new(),skipped:0};
+        let mut entries=Vec::new();
+        let mut sources=std::collections::HashSet::new();
+        // Iterative bounded scan, parents are always recorded before children.
+        let mut pending=vec![(source.to_owned(),root,0usize)];
+        let mut path_bytes=0usize;
+        while let Some((src,dst,depth))=pending.pop(){
+            path_bytes=path_bytes.saturating_add(src.as_os_str().len()).saturating_add(dst.as_os_str().len());
+            if path_bytes>MERGE_PATH_BUDGET{return None}
+            if p.cancelled()||depth>MERGE_DEPTH_LIMIT||folder.source_dirs.len()>=MERGE_DIR_LIMIT{return None}
+            let source_dir=merge_dir(&src)?;
+            if (depth==0&&source_dir!=source_id)||(moving&&source_dir.volume!=parent.volume){return None}
+            let names=merge_names(&src)?;
+            *p.current.lock().unwrap()=format!("Reviewing {} ({} files)",src.display(),entries.len());
+            if destination_free(&dst){
+                if depth==0{return None}
+                folder.create_index.insert(dst.clone());
+                folder.create_dirs.push(dst.clone());
+            }else{
+                let identity=merge_dir(&dst)?;
+                if identity.volume!=parent.volume||(depth==0&&identity!=root_id){return None}
+                folder.existing_dirs.insert(dst.clone(),identity);
+            }
+            for name in &names{
+                if p.cancelled(){return None}
+                let src_file=src.join(name);
+                let dst_file=dst.join(name);
+                path_bytes=path_bytes.saturating_add(src_file.as_os_str().len())
+                    .saturating_add(dst_file.as_os_str().len())
+                    .saturating_add(source_dir.canonical.as_os_str().len())
+                    .saturating_add(name.len());
+                if path_bytes>MERGE_PATH_BUDGET{return None}
+                let meta=fs::symlink_metadata(&src_file).ok()?;
+                if meta.is_dir(){
+                    if pending.len()+folder.source_dirs.len()+1>=MERGE_DIR_LIMIT{return None}
+                    // No junction traversal or file/directory type collision.
+                    merge_dir(&src_file)?;
+                    pending.push((src_file,dst_file,depth+1));
+                }else{
+                    if entries.len()>=MERGE_FILE_LIMIT{return None}
+                    if entries.len()%128==0{*p.current.lock().unwrap()=format!("Reviewing {} files",entries.len());}
+                    let source_stamp=replace_stamp(&src_file)?;
+                    if moving&&source_stamp.volume!=parent.volume{return None}
+                    if !sources.insert((source_stamp.volume,source_stamp.index)){return None}
+                    let target_stamp=if destination_free(&dst_file){None}else{Some(replace_stamp(&dst_file)?)};
+                    if target_stamp.as_ref().is_some_and(|t|t.volume!=parent.volume){return None}
+                    entries.push(ReplaceEntry{source:src_file,target:dst_file,source_stamp,target_stamp,source_parent:Some(source_dir.clone())});
+                }
+            }
+            folder.source_index.insert(src.clone(),folder.source_dirs.len());
+            folder.source_dirs.push(MergeSourceDir{path:src,identity:source_dir,names});
+        }
+        if entries.iter().any(|e|e.target_stamp.as_ref().is_some_and(|t|sources.contains(&(t.volume,t.index)))){return None}
+        // Determine stable ordering for review and numeric recovery names.
+        entries.sort_by(|a,b|a.target.cmp(&b.target));
+        let plan=Self{entries,destination:to.to_owned(),parent,moving,folder:Some(folder)};
+        if !plan.unchanged(){return None}
+        Some(plan)
+    }
+    fn merge_conflicts(&self)->Vec<crate::transfer_popup::MergeConflict>{
+        let Some(folder)=&self.folder else{return Vec::new()};
+        self.entries.iter().filter_map(|e|e.target_stamp.as_ref().map(|old|crate::transfer_popup::MergeConflict{
+            relative:e.target.strip_prefix(&folder.target).unwrap_or(&e.target).display().to_string(),
+            incoming_size:e.source_stamp.size,existing_size:old.size,
+        })).collect()
+    }
+    fn select_merge(&mut self,replace:&[bool])->bool{
+        if self.folder.is_none()||self.conflicts()!=replace.len()||!self.unchanged(){return false}
+        let mut selected=replace.iter();
+        let before=self.entries.len();
+        self.entries.retain(|e|e.target_stamp.is_none()||selected.next().copied().unwrap_or(false));
+        self.folder.as_mut().unwrap().skipped=before-self.entries.len();
+        true
+    }
+    fn conflicts(&self)->usize{self.entries.iter().filter(|e|e.target_stamp.is_some()).count()}
+    fn base_parent_unchanged(&self)->bool{
+        queue_dir(&self.destination).as_ref()==Some(&self.parent)
+    }
+    fn parent_unchanged(&self)->bool{
+        self.base_parent_unchanged()
+            && self.folder.as_ref().is_none_or(FolderMerge::destinations_unchanged)
+    }
+    fn source_branch_unchanged(&self,entry:&ReplaceEntry)->bool{
+        self.folder.as_ref().is_none_or(|folder|
+            entry.source.parent().is_some_and(|parent|folder.source_branch_unchanged(parent)))
+    }
+    fn unchanged(&self)->bool{
+        self.parent_unchanged()
+            && self.folder.as_ref().is_none_or(FolderMerge::snapshot_unchanged)
+            && self.entries.iter().all(ReplaceEntry::unchanged)
+    }
+}
+/// No overwrite on installation or rollback. A competing arrival must
+/// survive even if it prevents automatic recovery of an original name.
+fn rename_without_replace(from:&Path,to:&Path)->std::io::Result<()>{
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    if unsafe{MoveFileExW(crate::longpath::wide(from).as_ptr(),crate::longpath::wide(to).as_ptr(),0)}==0{
+        Err(std::io::Error::last_os_error())
+    }else{Ok(())}
+}
+struct StagedEntry {
+    incoming:PathBuf,
+    previous:PathBuf,
+    stamp:ReplaceStamp,
+    saved_old:bool,
+    installed:bool,
+}
+struct StagedBatch {
+    recovery:PathBuf,
+    incoming_dir:PathBuf,
+    previous_dir:PathBuf,
+    recovery_id:QueueDir,
+    incoming_id:QueueDir,
+    previous_id:QueueDir,
+    entries:Vec<StagedEntry>,
+    // The only directories an automatic rollback may remove, and only
+    // when still the object created by us, empty, with parents unchanged.
+    created_dirs:Vec<(PathBuf,Option<QueueDir>)>,
+    created_index:HashMap<PathBuf,usize>,
+}
+impl StagedBatch {
+    fn base_directories_unchanged(&self,plan:&ReplacePlan)->bool{
+        plan.base_parent_unchanged()
+            && queue_dir(&self.recovery).as_ref()==Some(&self.recovery_id)
+            && queue_dir(&self.incoming_dir).as_ref()==Some(&self.incoming_id)
+            && queue_dir(&self.previous_dir).as_ref()==Some(&self.previous_id)
+    }
+    fn directories_unchanged(&self,plan:&ReplacePlan)->bool{
+        self.base_directories_unchanged(plan)
+            &&plan.folder.as_ref().is_none_or(FolderMerge::destinations_unchanged)
+            &&self.created_dirs.iter().all(|(path,id)|id.as_ref().is_some_and(|expected|queue_dir(path).as_ref()==Some(expected)))
+    }
+    // During staging, reviewed absent directories may still be missing.
+    // During installation/rollback every ancestor must have the recorded
+    // identity. Unknown paths never pass. O(depth), not O(all directories).
+    fn destination_branch_unchanged(&self,plan:&ReplacePlan,path:&Path,allow_missing:bool)->bool{
+        if !self.base_directories_unchanged(plan){return false}
+        if path==plan.destination.as_path(){return true}
+        let Some(folder)=&plan.folder else{return false};
+        let mut current=path;
+        loop{
+            if let Some(expected)=folder.existing_dirs.get(current){
+                if queue_dir(current).as_ref()!=Some(expected){return false}
+            }else if let Some(&i)=self.created_index.get(current){
+                if !self.created_dirs[i].1.as_ref().is_some_and(|expected|queue_dir(current).as_ref()==Some(expected)){return false}
+            }else if !(allow_missing&&folder.create_index.contains(current)&&destination_free(current)){
+                return false
+            }
+            if current==folder.target.as_path(){return true}
+            let Some(parent)=current.parent()else{return false};
+            current=parent;
+        }
+    }
+    fn entry_branch_unchanged(&self,plan:&ReplacePlan,entry:&ReplaceEntry,allow_missing:bool)->bool{
+        entry.target.parent().is_some_and(|parent|self.destination_branch_unchanged(plan,parent,allow_missing))
+    }
+}
+fn reserve_recovery(plan:&ReplacePlan)->std::io::Result<PathBuf>{
+    // A new selected filename could itself be "WinRust replacement backup".
+    // Never reserve the planned destination of an item as a staging directory.
+    let names:std::collections::HashSet<_>=plan.entries.iter()
+        .filter(|e|e.target.parent()==Some(plan.destination.as_path()))
+        .filter_map(|e|e.target.file_name()).map(|n|n.to_string_lossy().to_lowercase()).collect();
+    for n in 1..=10_000 {
+        let name=if n==1{"WinRust replacement backup".to_owned()}else{format!("WinRust replacement backup ({n})")};
+        if names.contains(&name.to_lowercase()){continue}
+        let path=plan.destination.join(name);
+        match fs::create_dir(&path){
+            Ok(())=>return Ok(path),
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+fn stage_replacement(plan:&ReplacePlan,p:&Progress)->Result<StagedBatch,String>{
+    if !p.wait_copy()||!plan.unchanged(){return Err("Replacement cancelled or files changed. No destination file was changed.".into())}
+    let recovery=reserve_recovery(plan)
+        .map_err(|e|format!("Could not reserve recovery folder: {e}"))?;
+    let incoming_dir=recovery.join("incoming");
+    let previous_dir=recovery.join("previous");
+    let stage_error=|e:&str|format!("{e}. No destination file replaced; work folder: {}",recovery.display());
+    fs::create_dir(&incoming_dir).map_err(|e|stage_error(&format!("Cannot create staging folder: {e}")))?;
+    fs::create_dir(&previous_dir).map_err(|e|stage_error(&format!("Cannot create backup folder: {e}")))?;
+    let recovery_id=queue_dir(&recovery).ok_or_else(||stage_error("Recovery folder identity unavailable"))?;
+    let incoming_id=queue_dir(&incoming_dir).ok_or_else(||stage_error("Staging folder identity unavailable"))?;
+    let previous_id=queue_dir(&previous_dir).ok_or_else(||stage_error("Backup folder identity unavailable"))?;
+    let mut batch=StagedBatch{recovery:recovery.clone(),incoming_dir,previous_dir,recovery_id,incoming_id,previous_id,entries:Vec::new(),created_dirs:Vec::new(),created_index:HashMap::new()};
+    p.total_files.store(plan.entries.len() as u64,Relaxed);
+    // Same-volume moves are metadata operations: item progress only.
+    // Do not claim that the file's full size was physically transferred.
+    p.total_bytes.store(if plan.moving {0}else{plan.entries.iter().fold(0u64,|n,e|n.saturating_add(e.source_stamp.size))},Relaxed);
+    for (i,entry) in plan.entries.iter().enumerate(){
+        if !p.wait_copy()||!batch.entry_branch_unchanged(plan,entry,true)||!plan.source_branch_unchanged(entry)||!entry.unchanged(){
+            return Err(stage_error("Replacement cancelled or an item changed"))
+        }
+        let name=if plan.folder.is_some(){
+            // Nested files can share a leaf. Distinct short slots avoid
+            // both collisions and overly long backup names; map them below.
+            std::ffi::OsString::from(format!("{:04}.file",i+1))
+        }else{entry.target.file_name().ok_or_else(||stage_error("Missing file name"))?.to_owned()};
+        let incoming=batch.incoming_dir.join(&name);
+        let previous=batch.previous_dir.join(&name);
+        *p.current.lock().unwrap()=entry.source.display().to_string();
+        let stamp=if plan.moving {
+            // Preparation does not move the source or replace a destination.
+            // Its original handle identity must still match at finalization.
+            entry.source_stamp.clone()
+        }else{
+            copy_file(&entry.source,&incoming,entry.source_stamp.size,p)
+                .map_err(|e|stage_error(&format!("Staging {} failed: {e}",entry.source.display())))?;
+            replace_stamp(&incoming).filter(|s|s.size==entry.source_stamp.size)
+                .ok_or_else(||stage_error("Staged file could not be verified"))?
+        };
+        batch.entries.push(StagedEntry{incoming,previous,stamp,saved_old:false,installed:false});
+    }
+    // Persist a human-readable recovery map before any rename, even if
+    // the process is interrupted. This is a plan, not a crash-proof journal.
+    if !batch.directories_unchanged(plan)||!plan.unchanged(){
+        return Err(stage_error("An item or recovery folder changed during preparation"))
+    }
+    use std::io::Write;
+    let note=batch.recovery.join("Recovery plan.txt");
+    let file=fs::OpenOptions::new().write(true).create_new(true).open(&note)
+        .map_err(|e|stage_error(&format!("Cannot create recovery plan: {e}")))?;
+    let mut f=std::io::BufWriter::with_capacity(128*1024,file);
+    let write_plan=(||->std::io::Result<()> {
+        writeln!(f,"WinRust {}. Planned locations, NOT a record of completed changes.",if plan.folder.is_some(){if plan.moving{"move folder merge"}else{"copy folder merge"}}else if plan.moving{"move replacement"}else{"copy replacement"})?;
+        writeln!(f,"Inspect actual files and never overwrite a competing arrival when recovering.\n")?;
+        if let Some(folder)=&plan.folder{
+            for path in &folder.create_dirs{writeln!(f,"Planned new folder: {}",path.display())?;}
+            if plan.moving{
+                writeln!(f,"Only after all renames succeed: remove verified empty source directories. Recreate missing directories before restoring files manually.")?;
+                for dir in &folder.source_dirs{writeln!(f,"Original source directory: {}",dir.path.display())?;}
+                writeln!(f,"Skipped files left in source: {}",folder.skipped)?;
+            }
+            writeln!(f)?;
+        }
+        for (entry,staged) in plan.entries.iter().zip(&batch.entries){
+            writeln!(f,"Source: {}\nDestination: {}\nPrevious destination: {}\nStaged incoming: {}\n",entry.source.display(),entry.target.display(),
+                if entry.target_stamp.is_some(){staged.previous.display().to_string()}else{"(none at confirmation)".into()},
+                if plan.moving{"(direct rename; no staged copy)".into()}else{staged.incoming.display().to_string()})?;
+        }
+        f.flush()?;
+        f.get_ref().sync_all()
+    })();
+    write_plan.map_err(|e|stage_error(&format!("Cannot flush recovery plan: {e}")))?;
+    Ok(batch)
+}
+fn create_merge_dirs(plan:&ReplacePlan,batch:&mut StagedBatch)->Result<(),String>{
+    let Some(folder)=&plan.folder else{return Ok(())};
+    for path in &folder.create_dirs{
+        if !path.parent().is_some_and(|parent|batch.destination_branch_unchanged(plan,parent,false))||!destination_free(path){
+            return Err(format!("New folder unavailable or changed: {}",path.display()))
+        }
+        fs::create_dir(path).map_err(|e|format!("Could not create {}: {e}",path.display()))?;
+        let identity=queue_dir(path);
+        let known=identity.is_some();
+        batch.created_index.insert(path.clone(),batch.created_dirs.len());
+        batch.created_dirs.push((path.clone(),identity));
+        if !known{return Err(format!("Created folder could not be verified: {}",path.display()))}
+    }
+    Ok(())
+}
+/// Remove only the specific verified empty directory. Open without delete
+/// sharing so another process cannot rename this directory while we mark the
+/// same handle for deletion. Windows refuses nonempty directories.
+fn remove_verified_empty_dir(path:&Path,id:&QueueDir)->bool{
+    use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,
+        DELETE,FILE_DISPOSITION_INFO,FileDispositionInfo,SetFileInformationByHandle,
+    };
+    if merge_dir(path).as_ref()!=Some(id)||!merge_names(path).is_some_and(|n|n.is_empty()){return false}
+    let Ok(file)=fs::OpenOptions::new().access_mode(DELETE|FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)else{return false};
+    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut info)}==0
+        ||info.dwFileAttributes&16==0||info.dwFileAttributes&(1|4|0x400|0x1000)!=0
+        ||info.dwVolumeSerialNumber!=id.volume
+        ||(u64::from(info.nFileIndexHigh)<<32|u64::from(info.nFileIndexLow))!=id.index{return false}
+    let disposition=FILE_DISPOSITION_INFO{DeleteFile:true};
+    let ok=unsafe{SetFileInformationByHandle(file.as_raw_handle(),FileDispositionInfo,(&disposition as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32)}!=0;
+    drop(file);
+    ok&&destination_free(path)
+}
+/// Reverse creation order, never recursively remove or touch an existing
+/// folder. A changed guard or nonempty directory is retained for review.
+fn rollback_created(plan:&ReplacePlan,batch:&mut StagedBatch)->usize{
+    let mut unresolved=0;
+    while let Some((path,id))=batch.created_dirs.pop(){
+        batch.created_index.remove(&path);
+        if !path.parent().is_some_and(|parent|batch.destination_branch_unchanged(plan,parent,false))
+            ||!id.as_ref().is_some_and(|id|remove_verified_empty_dir(&path,id)){
+            unresolved+=1;
+        }
+    }
+    unresolved
+}
+fn install_staged(plan:&ReplacePlan,batch:&mut StagedBatch,i:usize)->Result<(),String>{
+    let entry=&plan.entries[i];
+    if !batch.entry_branch_unchanged(plan,entry,false){return Err("Destination or recovery folder changed".into())}
+    if !plan.source_branch_unchanged(entry){
+        return Err("Source folder changed before installation".into())
+    }
+    let staged=&mut batch.entries[i];
+    if !entry.unchanged()||(!plan.moving&&replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp)){
+        return Err(format!("File changed before installation: {}",entry.target.display()))
+    }
+    if let Some(expected)=&entry.target_stamp{
+        rename_without_replace(&entry.target,&staged.previous)
+            .map_err(|e|format!("Could not preserve {}: {e}",entry.target.display()))?;
+        staged.saved_old=true;
+        // Verify the file that actually moved; never discard an unexpected
+        // arrival that appeared between validation and rename.
+        if replace_stamp(&staged.previous).as_ref()!=Some(expected){
+            return Err(format!("Original changed during backup: {}",entry.target.display()))
+        }
+    }
+    if !batch.entry_branch_unchanged(plan,entry,false){return Err("Destination or recovery folder changed during backup".into())}
+    let staged=&mut batch.entries[i];
+    // A cut moves the source object itself, preserving its identity and
+    // streams. No REPLACE_EXISTING, COPY_ALLOWED, or source deletion.
+    let incoming=if plan.moving {
+        if !entry.source_unchanged(){
+            return Err(format!("Source changed before move: {}",entry.source.display()))
+        }
+        &entry.source
+    }else{
+        if replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp){
+            return Err(format!("Staged copy changed: {}",staged.incoming.display()))
+        }
+        &staged.incoming
+    };
+    rename_without_replace(incoming,&entry.target)
+        .map_err(|e|format!("Could not install {}: {e}",entry.target.display()))?;
+    staged.installed=true;
+    if replace_stamp(&entry.target).as_ref()!=Some(&staged.stamp){
+        return Err(format!("Installed file changed: {}",entry.target.display()))
+    }
+    Ok(())
+}
+/// Restore only an unchanged installed copy or the verified original and
+/// only into a free name. Any competing change is left for manual review.
+fn rollback_staged(plan:&ReplacePlan,batch:&mut StagedBatch)->usize{
+    let mut unresolved=0;
+    for i in (0..batch.entries.len()).rev(){
+        let entry=&plan.entries[i];
+        if !batch.entries[i].installed&&!batch.entries[i].saved_old{continue}
+        if !batch.entry_branch_unchanged(plan,entry,false)
+            ||(plan.moving&&!plan.source_branch_unchanged(entry)){
+            unresolved+=1;continue
+        }
+        let staged=&mut batch.entries[i];
+        if staged.installed{
+            let restore=if plan.moving{&entry.source}else{&staged.incoming};
+            if (plan.moving&&!entry.source_parent_unchanged())
+                || replace_stamp(&entry.target).as_ref()!=Some(&staged.stamp)
+                || !destination_free(restore)
+                || rename_without_replace(&entry.target,restore).is_err(){
+                unresolved+=1;continue
+            }
+            // If the name changed in the validation/rename gap, restore the
+            // actual file to its name if free, and leave the older backup for
+            // manual review. Never silently discard the competing object.
+            if (plan.moving&&!entry.source_parent_unchanged())||replace_stamp(restore).as_ref()!=Some(&staged.stamp){
+                if !plan.moving||entry.source_parent_unchanged(){let _=rename_without_replace(restore,&entry.target);}
+                unresolved+=1;continue
+            }
+            staged.installed=false;
+        }
+        if staged.saved_old{
+            if replace_stamp(&staged.previous).as_ref()!=entry.target_stamp.as_ref()
+                || rename_without_replace(&staged.previous,&entry.target).is_err(){
+                unresolved+=1;continue
+            }
+            staged.saved_old=false;
+            if replace_stamp(&entry.target).as_ref()!=entry.target_stamp.as_ref(){unresolved+=1;}
+        }
+    }
+    unresolved
+}
+// Full linear checkpoint at phase boundaries. Local guards protect each
+// mutation; the checkpoint also detects unrelated branch changes.
+fn installed_entry_unchanged(entry:&ReplaceEntry,staged:&StagedEntry)->bool{
+    staged.installed&&replace_stamp(&entry.target).as_ref()==Some(&staged.stamp)
+        &&entry.target_stamp.as_ref().is_none_or(|old|staged.saved_old&&replace_stamp(&staged.previous).as_ref()==Some(old))
+}
+fn installed_batch_unchanged(plan:&ReplacePlan,batch:&StagedBatch)->bool{
+    batch.entries.len()==plan.entries.len()
+        &&plan.folder.as_ref().is_none_or(|f|f.create_dirs.len()==batch.created_dirs.len())
+        &&batch.directories_unchanged(plan)
+        &&plan.entries.iter().zip(&batch.entries).all(|(entry,staged)|installed_entry_unchanged(entry,staged))
+}
+// After successful file renames, source cleanup is a separate, nonrecursive
+// phase. Never roll back into a source tree after removing its directories.
+// Retain the cut transaction on skips, races or permission errors.
+fn finish_folder_move(plan:&ReplacePlan,batch:&StagedBatch)->Result<(),String>{
+    let folder=plan.folder.as_ref().ok_or("Missing folder move plan")?;
+    let recovery=||batch.recovery.display().to_string();
+    let destinations_ok=||installed_batch_unchanged(plan,batch);
+    if !destinations_ok()||!folder.source_remainder_matches(&plan.entries){
+        return Err(format!("Files moved, but the source remainder or destination changed. No source folders removed; inspect recovery plan: {}",recovery()))
+    }
+    let root=&folder.source_dirs.first().ok_or("Missing source root")?.path;
+    let mut failed=0;
+    // Parents precede children in the scan, so reverse order is deepest
+    // first within each subtree. Nonempty folders (e.g. skipped files)
+    // stay at the source; never recursively delete anything.
+    for dir in folder.source_dirs.iter().rev(){
+        let relative=dir.path.strip_prefix(root).map_err(|_|"Invalid source directory in move plan")?;
+        let target=if relative.as_os_str().is_empty(){folder.target.clone()}else{folder.target.join(relative)};
+        if !batch.destination_branch_unchanged(plan,&target,false){
+            return Err(format!("Destination branch changed during source cleanup. Inspect recovery plan: {}",recovery()))
+        }
+        if !folder.source_branch_unchanged(&dir.path){failed+=1;continue}
+        match merge_names(&dir.path){
+            Some(names) if !names.is_empty()=>{},
+            Some(_) if remove_verified_empty_dir(&dir.path,&dir.identity)=>{},
+            _=>failed+=1,
+        }
+    }
+    if failed!=0||folder.skipped!=0||!destination_free(root)||!destinations_ok(){
+        return Err(format!("Moved {} file(s); {} skipped by choice. Source folders or files remain or require review. Recovery plan: {}",plan.entries.len(),folder.skipped,recovery()))
+    }
+    Ok(())
+}
+fn replace_files(plan:&ReplacePlan,p:&Progress)->Result<PathBuf,String>{
+    let mut batch=stage_replacement(plan,p)?;
+    if !p.wait_copy()||!plan.unchanged()||!batch.directories_unchanged(plan)||!p.begin_finalize(){
+        return Err(format!("Replacement cancelled or files changed. Original files untouched by WinRust; recovery plan: {}",batch.recovery.display()))
+    }
+    // All copies or the whole rename plan are prepared before cancellation
+    // is disabled. No cancellation can interrupt the critical rename sequence.
+    if let Err(e)=create_merge_dirs(plan,&mut batch){
+        let unresolved=rollback_created(plan,&mut batch);
+        return Err(format!("{e}. {unresolved} new folder(s) need review. Recovery plan: {}",batch.recovery.display()))
+    }
+    for i in 0..plan.entries.len(){
+        *p.current.lock().unwrap()=plan.entries[i].source.display().to_string();
+        if let Err(e)=install_staged(plan,&mut batch,i){
+            let unresolved=rollback_staged(plan,&mut batch)+rollback_created(plan,&mut batch);
+            p.files.store(0,Relaxed);
+            return Err(format!("{e}. {}. Recovery files: {}",
+                if unresolved==0{"Completed changes rolled back".into()}else{format!("{unresolved} item(s) require manual recovery")},
+                batch.recovery.display()))
+        }
+        p.files.fetch_add(1,Relaxed);
+    }
+    if !installed_batch_unchanged(plan,&batch){
+        // Original sources/old destinations are still recoverable. Avoid
+        // reporting success if an unrelated destination changed late.
+        let unresolved=rollback_staged(plan,&mut batch)+rollback_created(plan,&mut batch);
+        p.files.store(0,Relaxed);
+        return Err(format!("Destination changed after installation. {unresolved} item(s) require review. Recovery: {}",batch.recovery.display()))
+    }
+    // A competing process may recreate a source name after its move.
+    // Do not report a fully completed cut (and clear its clipboard) then.
+    if plan.moving && plan.entries.iter().any(|e|!e.source_parent_unchanged()||!destination_free(&e.source)){
+        return Err(format!("Move installed, but a source location changed or was recreated. Verify the files; recovery plan: {}",batch.recovery.display()))
+    }
+    if plan.moving&&plan.folder.is_some(){
+        finish_folder_move(plan,&batch)?;
+    }
+    if !plan.moving&&plan.folder.is_some()&&(plan.folder.as_ref().is_some_and(|f|!f.source_unchanged())||plan.entries.iter().any(|e|!e.source_unchanged())){
+        return Err(format!("Reviewed folder snapshot installed, but source folder contents changed; inspect for files not copied or updated. Recovery plan: {}",batch.recovery.display()))
+    }
+    Ok(batch.previous_dir)
+}
+
+/// The first native cross-volume conflict replacement is intentionally
+/// bounded to one verified source directory of files or one folder tree on a fixed volume.
+/// Reuse the Copy plan for staging/install/rollback; never ask the same-
+/// volume rename path to move a staged copy back across volumes.
+struct CrossVolumePlan{
+    copy:ReplacePlan,
+    source_parent:PathBuf,
+    source_id:QueueDir,
+}
+impl CrossVolumePlan{
+    fn new(from:&[PathBuf],to:&Path)->Option<Self>{
+        let mut copy=ReplacePlan::new(from,to,false)?;
+        let source_parent=from.first()?.parent()?.to_owned();
+        let source_id=queue_dir(&source_parent)?;
+        if source_id.volume==copy.parent.volume{return None}
+        for entry in &mut copy.entries{
+            let dir=queue_dir(entry.source.parent()?)?;
+            if dir!=source_id||entry.source_stamp.volume!=source_id.volume{return None}
+            entry.source_parent=Some(dir);
+        }
+        let plan=Self{copy,source_parent,source_id};
+        if !plan.unchanged(){return None}
+        Some(plan)
+    }
+    fn for_folder(source:&Path,to:&Path,p:&Progress)->Option<Self>{
+        // Reuse the copy-only merge scan and choices, because destination
+        // installation copies across volumes. Original source files are
+        // retained by same-volume rename into a sibling recovery directory.
+        let copy=ReplacePlan::for_merge_operation(source,to,false,p)?;
+        let source_parent=source.parent()?.to_owned();
+        let source_id=queue_dir(&source_parent)?;
+        if source_id.volume==copy.parent.volume{return None}
+        let folder=copy.folder.as_ref()?;
+        if folder.source_dirs.is_empty()
+            ||folder.source_dirs.iter().any(|d|d.identity.volume!=source_id.volume)
+            ||copy.entries.iter().any(|e|e.source_stamp.volume!=source_id.volume
+                ||e.source_parent.as_ref().is_none_or(|d|d.volume!=source_id.volume)){
+            return None
+        }
+        let plan=Self{copy,source_parent,source_id};
+        if !plan.unchanged(){return None}
+        Some(plan)
+    }
+    fn source_parent_unchanged(&self)->bool{
+        queue_dir(&self.source_parent).as_ref()==Some(&self.source_id)
+    }
+    fn unchanged(&self)->bool{
+        self.source_parent_unchanged()&&self.copy.unchanged()
+    }
+}
+struct CrossSourceRecovery{
+    folder:PathBuf,
+    identity:QueueDir,
+    slots:Vec<PathBuf>,
+    moved:Vec<bool>,
+}
+impl CrossSourceRecovery{
+    fn unchanged(&self,plan:&CrossVolumePlan)->bool{
+        plan.source_parent_unchanged()&&queue_dir(&self.folder).as_ref()==Some(&self.identity)
+    }
+}
+fn reserve_source_recovery(plan:&CrossVolumePlan)->Result<CrossSourceRecovery,String>{
+    if !plan.unchanged(){return Err("Source or destination changed before source recovery preparation.".into())}
+    for n in 1..=10_000{
+        if !plan.source_parent_unchanged()||!plan.copy.base_parent_unchanged(){
+            return Err("Source or destination parent changed before recovery preparation.".into())
+        }
+        let name=if n==1{"WinRust cross-volume source backup".to_owned()}else{format!("WinRust cross-volume source backup ({n})")};
+        let folder=plan.source_parent.join(name);
+        match fs::create_dir(&folder){
+            Ok(())=>{
+                let identity=queue_dir(&folder).filter(|d|d.volume==plan.source_id.volume)
+                    .ok_or_else(||format!("Cannot verify source recovery folder: {}",folder.display()))?;
+                let slots=(0..plan.copy.entries.len()).map(|i|folder.join(format!("{:04}.file",i+1))).collect();
+                let recovery=CrossSourceRecovery{folder,identity,slots,moved:vec![false;plan.copy.entries.len()]};
+                if !recovery.unchanged(plan){return Err("Source recovery folder changed.".into())}
+                return Ok(recovery)
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(format!("Cannot reserve source recovery: {e}")),
+        }
+    }
+    Err("No available source recovery folder name.".into())
+}
+/// Before installing any destination or moving any original source, compare
+/// the primary data streams, flush the staged copy and guard against writes
+/// during comparison. Alternate streams/security metadata are not claimed
+/// as verified; the source object remains in recovery for that reason too.
+fn verify_cross_copy(entry:&ReplaceEntry,staged:&StagedEntry,p:&Progress)->Result<(),String>{
+    use std::{io::Read,os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    if !p.wait_copy()||!entry.unchanged()||replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp){
+        return Err("Cross-volume verification cancelled or an item changed.".into())
+    }
+    *p.current.lock().unwrap()=format!("Verifying {}",entry.source.display());
+    let mut source=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&entry.source)
+        .map_err(|e|format!("Cannot lock source for verification: {e}"))?;
+    let mut dest=fs::OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ).open(&staged.incoming)
+        .map_err(|e|format!("Cannot lock staged copy for verification: {e}"))?;
+    dest.sync_all().map_err(|e|format!("Cannot flush staged copy: {e}"))?;
+    let mut a=vec![0u8;256*1024];
+    let mut b=vec![0u8;256*1024];
+    let mut left=entry.source_stamp.size;
+    while left>0{
+        if !p.wait_copy(){return Err("Cross-volume verification cancelled.".into())}
+        let n=left.min(a.len() as u64) as usize;
+        source.read_exact(&mut a[..n]).map_err(|e|format!("Cannot verify source: {e}"))?;
+        dest.read_exact(&mut b[..n]).map_err(|e|format!("Cannot verify staged file: {e}"))?;
+        if a[..n]!=b[..n]{return Err(format!("Staged file differs from source: {}",entry.source.display()))}
+        left-=n as u64;
+    }
+    if source.read(&mut a[..1]).map_err(|e|e.to_string())?!=0||dest.read(&mut b[..1]).map_err(|e|e.to_string())?!=0{
+        return Err("File length changed during verification.".into())
+    }
+    drop(source);drop(dest);
+    if !p.wait_copy()||!entry.unchanged()||replace_stamp(&staged.incoming).as_ref()!=Some(&staged.stamp){
+        return Err("File changed after verification or operation cancelled.".into())
+    }
+    Ok(())
+}
+fn write_cross_map_contents(out:&mut impl std::io::Write,plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&CrossSourceRecovery)->std::io::Result<()>{
+        writeln!(out,"WinRust cross-volume move with retained originals. Planned locations, NOT a record of completed changes.")?;
+        writeln!(out,"The source recovery files are ORIGINAL file objects. Source volume space is not freed. The destination copies were checked for primary stream bytes; other streams and metadata are not independently verified.")?;
+        writeln!(out,"Do not delete recovery files before checking actual data. Restore only into a free name.")?;
+        writeln!(out,"Destination recovery: {}\nSource recovery: {}\n",batch.recovery.display(),recovery.folder.display())?;
+        if let Some(folder)=&plan.copy.folder{
+            writeln!(out,"Folder merge: only after original files are retained and verified, remove verified empty source directories. Restore missing original directories manually before restoring files.")?;
+            writeln!(out,"Skipped files retained in place: {}",folder.skipped)?;
+            for dir in &folder.source_dirs{writeln!(out,"Original source directory: {}",dir.path.display())?;}
+            for path in &folder.create_dirs{writeln!(out,"Planned new destination directory: {}",path.display())?;}
+            writeln!(out)?;
+        }
+        for (i,entry) in plan.copy.entries.iter().enumerate(){
+            writeln!(out,"Original source: {}\nRetained original: {}\nDestination: {}\nPrevious destination: {}\nStaged copy: {}\n",
+                entry.source.display(),recovery.slots[i].display(),entry.target.display(),
+                if entry.target_stamp.is_some(){batch.entries[i].previous.display().to_string()}else{"(none at confirmation)".into()},
+                batch.entries[i].incoming.display())?;
+        }
+    Ok(())
+}
+fn write_cross_recovery_map(plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&CrossSourceRecovery)->Result<(),String>{
+    use std::io::Write;
+    for folder in [&batch.recovery,&recovery.folder]{
+        if !batch.directories_unchanged(&plan.copy)||!recovery.unchanged(plan)||!plan.unchanged(){
+            return Err("A recovery location or reviewed item changed before finalization.".into())
+        }
+        let path=folder.join("Cross-volume move plan.txt");
+        let file=fs::OpenOptions::new().write(true).create_new(true).open(&path)
+            .map_err(|e|format!("Cannot create {}: {e}",path.display()))?;
+        let mut out=std::io::BufWriter::with_capacity(128*1024,file);
+        write_cross_map_contents(&mut out,plan,batch,recovery)
+            .and_then(|_|out.flush()).and_then(|_|out.get_ref().sync_all())
+            .map_err(|e|format!("Cannot flush {}: {e}",path.display()))?;
+    }
+    Ok(())
+}
+fn cross_destinations_installed(plan:&CrossVolumePlan,batch:&StagedBatch)->bool{
+    installed_batch_unchanged(&plan.copy,batch)
+}
+fn quarantine_cross_source(plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&mut CrossSourceRecovery,i:usize)->Result<(),String>{
+    let entry=&plan.copy.entries[i];
+    if !batch.entry_branch_unchanged(&plan.copy,entry,false)
+        ||!installed_entry_unchanged(entry,&batch.entries[i])||!recovery.unchanged(plan)
+        ||!plan.copy.source_branch_unchanged(entry)
+        ||!entry.source_unchanged()||!destination_free(&recovery.slots[i]){
+        return Err(format!("Source or destination changed before retaining original: {}",entry.source.display()))
+    }
+    // A same-volume no-overwrite rename only. Never delete original data.
+    rename_without_replace(&entry.source,&recovery.slots[i])
+        .map_err(|e|format!("Cannot preserve original {}: {e}",entry.source.display()))?;
+    recovery.moved[i]=true;
+    if replace_stamp(&recovery.slots[i]).as_ref()!=Some(&entry.source_stamp)||!destination_free(&entry.source){
+        return Err(format!("Original or source name changed during retention: {}",entry.source.display()))
+    }
+    Ok(())
+}
+fn rollback_cross_sources(plan:&CrossVolumePlan,recovery:&mut CrossSourceRecovery)->usize{
+    let mut unresolved=0;
+    for i in (0..recovery.moved.len()).rev(){
+        if !recovery.moved[i]{continue}
+        let entry=&plan.copy.entries[i];
+        if !recovery.unchanged(plan)||!entry.source_parent_unchanged()||!plan.copy.source_branch_unchanged(entry)
+            ||replace_stamp(&recovery.slots[i]).as_ref()!=Some(&entry.source_stamp)
+            ||!destination_free(&entry.source)
+            ||rename_without_replace(&recovery.slots[i],&entry.source).is_err(){
+            unresolved+=1;continue
+        }
+        recovery.moved[i]=false;
+        if !entry.source_unchanged(){unresolved+=1}
+    }
+    unresolved
+}
+fn cross_move_failure(plan:&CrossVolumePlan,batch:&mut StagedBatch,recovery:&mut CrossSourceRecovery,reason:&str)->String{
+    let unresolved=rollback_cross_sources(plan,recovery);
+    // Do not remove any installed copy while an original is unverified or
+    // cannot be returned to its exact source name. Both volumes retain data.
+    let result=if unresolved==0&&plan.copy.entries.iter().all(ReplaceEntry::source_unchanged){
+        let dest_unresolved=rollback_staged(&plan.copy,batch)+rollback_created(&plan.copy,batch);
+        if dest_unresolved==0{"Completed changes rolled back.".into()}else{format!("{dest_unresolved} destination item(s) require review.")}
+    }else{
+        format!("Source restoration uncertain ({unresolved} unresolved rename(s)); installed destination copies kept for review.")
+    };
+    format!("{reason}. {result} Destination recovery: {}. Source recovery: {}",batch.recovery.display(),recovery.folder.display())
+}
+// After files are installed and their original objects retained, directory
+// cleanup is a separate nonrecursive step. Once a source directory has
+// been removed, never attempt rollback into that missing tree.
+fn finish_cross_folder(plan:&CrossVolumePlan,batch:&StagedBatch,recovery:&CrossSourceRecovery)->Result<(),String>{
+    let folder=plan.copy.folder.as_ref().ok_or("Missing cross-volume folder plan")?;
+    let locations=||format!("Destination recovery: {}. Source recovery: {}",batch.recovery.display(),recovery.folder.display());
+    // Source file parent directories will disappear during cleanup. Verify
+    // the retained originals by their recovery slots, not via missing paths.
+    let retained_ok=||cross_destinations_installed(plan,batch)&&recovery.unchanged(plan)
+        &&plan.copy.entries.iter().enumerate().all(|(i,entry)|
+            recovery.moved[i]&&replace_stamp(&recovery.slots[i]).as_ref()==Some(&entry.source_stamp));
+    if !retained_ok()||!folder.source_remainder_matches(&plan.copy.entries){
+        return Err(format!("Copies installed and originals retained, but folder contents changed. No original directories removed. {}",locations()))
+    }
+    let root=&folder.source_dirs.first().ok_or("Missing source root")?.path;
+    let mut failed=0;
+    for dir in folder.source_dirs.iter().rev(){
+        let relative=dir.path.strip_prefix(root).map_err(|_|"Invalid source directory in cross-volume plan")?;
+        let target=if relative.as_os_str().is_empty(){folder.target.clone()}else{folder.target.join(relative)};
+        if !recovery.unchanged(plan)||!batch.destination_branch_unchanged(&plan.copy,&target,false){
+            return Err(format!("Destination branch or original recovery changed during source folder cleanup. {}",locations()))
+        }
+        if !folder.source_branch_unchanged(&dir.path){failed+=1;continue}
+        match merge_names(&dir.path){
+            Some(names) if !names.is_empty()=>{},
+            Some(_) if remove_verified_empty_dir(&dir.path,&dir.identity)=>{},
+            _=>failed+=1,
+        }
+    }
+    if failed!=0||folder.skipped!=0||!destination_free(root)||!retained_ok(){
+        return Err(format!("Moved {} file(s); {} skipped by choice. Source folder remains or requires review. Original data retained; source space not freed. {}",plan.copy.entries.len(),folder.skipped,locations()))
+    }
+    Ok(())
+}
+fn replace_cross_volume(plan:&CrossVolumePlan,p:&Progress)->Result<(PathBuf,PathBuf),String>{
+    let mut batch=stage_replacement(&plan.copy,p)?;
+    for (entry,staged) in plan.copy.entries.iter().zip(&batch.entries){
+        if !batch.entry_branch_unchanged(&plan.copy,entry,true)||!plan.copy.source_branch_unchanged(entry){
+            return Err(format!("Destination or source branch changed: {}",batch.recovery.display()))
+        }
+        verify_cross_copy(entry,staged,p)
+            .map_err(|e|format!("{e}. Originals untouched by WinRust. Destination recovery: {}",batch.recovery.display()))?;
+    }
+    if !p.wait_copy()||!plan.unchanged(){
+        return Err(format!("Operation cancelled or files changed. Originals untouched by WinRust. Destination recovery: {}",batch.recovery.display()))
+    }
+    let mut recovery=reserve_source_recovery(plan)
+        .map_err(|e|format!("{e}. Originals untouched by WinRust. Destination recovery: {}",batch.recovery.display()))?;
+    write_cross_recovery_map(plan,&batch,&recovery)
+        .map_err(|e|format!("{e}. Originals untouched by WinRust. Recovery: {} and {}",batch.recovery.display(),recovery.folder.display()))?;
+    if !plan.unchanged()||!batch.directories_unchanged(&plan.copy)||!recovery.unchanged(plan)||!p.begin_finalize(){
+        return Err(format!("Operation cancelled or items changed before finalization. Originals untouched by WinRust. Recovery: {} and {}",batch.recovery.display(),recovery.folder.display()))
+    }
+    if let Err(e)=create_merge_dirs(&plan.copy,&mut batch){
+        return Err(cross_move_failure(plan,&mut batch,&mut recovery,&e))
+    }
+    for i in 0..plan.copy.entries.len(){
+        *p.current.lock().unwrap()=format!("Installing {}",plan.copy.entries[i].target.display());
+        if let Err(e)=install_staged(&plan.copy,&mut batch,i){
+            return Err(cross_move_failure(plan,&mut batch,&mut recovery,&e))
+        }
+    }
+    if !cross_destinations_installed(plan,&batch)||!recovery.unchanged(plan){
+        return Err(cross_move_failure(plan,&mut batch,&mut recovery,"Destination changed before retaining originals"))
+    }
+    for i in 0..plan.copy.entries.len(){
+        *p.current.lock().unwrap()=format!("Retaining original {}",plan.copy.entries[i].source.display());
+        if let Err(e)=quarantine_cross_source(plan,&batch,&mut recovery,i){
+            p.files.store(0,Relaxed);
+            return Err(cross_move_failure(plan,&mut batch,&mut recovery,&e))
+        }
+        p.files.fetch_add(1,Relaxed);
+    }
+    if !cross_destinations_installed(plan,&batch)||!recovery.unchanged(plan)||plan.copy.entries.iter().enumerate().any(|(i,entry)|
+        !entry.source_parent_unchanged()||!destination_free(&entry.source)||replace_stamp(&recovery.slots[i]).as_ref()!=Some(&entry.source_stamp)){
+        p.files.store(0,Relaxed);
+        return Err(cross_move_failure(plan,&mut batch,&mut recovery,"Source or destination changed after cross-volume move"))
+    }
+    if let Some(folder)=&plan.copy.folder{
+        // No source-directory deletion has happened yet, so this exact
+        // remainder check can still trigger a normal reverse rollback.
+        if !folder.source_remainder_matches(&plan.copy.entries){
+            p.files.store(0,Relaxed);
+            return Err(cross_move_failure(plan,&mut batch,&mut recovery,"Source folder remainder changed before cleanup"))
+        }
+        finish_cross_folder(plan,&batch,&recovery)?;
+    }
+    Ok((batch.recovery,recovery.folder))
+}
+
+/// All filesystem moves and copies use the same job/popup. Plain writable
+/// destinations get WinRust conflict choices before anything is copied.
+/// Protected or non-filesystem operations retain system confirmation.
 pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, moving: bool, cut_seq: Option<u32>) -> bool {
     if from.is_empty() { return false; }
     let what = if moving { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制") }.to_string();
     let cut = cut_seq.filter(|_| moving).map(|seq| (from.clone(),seq));
-    spawn_with_cut(h, what, cut, move |p| {
+    // Only already-resolved local file copies are eligible to wait. The
+    // clipboard's virtual namespace, directory trees, cuts and deletes remain
+    // immediate-only. Revalidate before a queued copy touches the destination.
+    let guard=if !moving&&busy(){QueueGuard::capture(&from,&to)}else{None};
+    let queueable=guard.is_some();
+    schedule(h,what,cut,queueable,move |p| {
+        if let Some(guard)=guard{
+            if !guard.unchanged(&to){return Err("Queued copy skipped: source or destination changed while waiting.".into())}
+        }
         *p.route.lock().unwrap()=format!("{} → {}",from.first().and_then(|p|p.parent()).map_or(String::new(),|p|p.display().to_string()),to.display());
         if p.cancelled() { return Err("Cancelled".into()); }
-        let fast = can_fast_copy(&from, &to)
-            && !(moving && from.iter().all(|src| same_volume(src, &to)))
-            && !clashes(&from, &to) && writable(&to);
-        if fast {
+        let native = can_fast_copy(&from, &to) && writable(&to);
+        let same_drive = moving && from.iter().all(|src| same_volume(src, &to));
+        let can_copy = if native { nonconflicting(&from,&to) } else { Vec::new() };
+        let conflict_count = if native { from.len()-can_copy.len() } else { 0 };
+        if conflict_count>0 {
+            use crate::transfer_popup::ConflictChoice;
+            let replacement=ReplacePlan::new(&from,&to,moving).filter(|plan|plan.conflicts()==conflict_count);
+            let cross=if moving&&replacement.is_none(){CrossVolumePlan::new(&from,&to).filter(|p|p.copy.conflicts()==conflict_count)}else{None};
+            let merge=if from.len()==1{ReplacePlan::for_merge_operation(&from[0],&to,moving,p)}else{None};
+            let cross_merge=if moving&&from.len()==1&&merge.is_none(){CrossVolumePlan::for_folder(&from[0],&to,p)}else{None};
+            let action=if let Some(mut plan)=merge{
+                use crate::transfer_popup::MergeChoice;
+                let folder=plan.folder.as_ref().unwrap();
+                match crate::transfer_popup::ask_merge(p.clone(),folder.target.clone(),plan.entries.len(),folder.create_dirs.len(),plan.merge_conflicts(),plan.moving,false){
+                    MergeChoice::Merge(choices)=>{
+                        if p.cancelled()||!plan.select_merge(&choices){
+                            return Err("Folder merge cancelled or reviewed files changed. No items changed.".into())
+                        }
+                        if !plan.moving&&plan.entries.is_empty()&&plan.folder.as_ref().is_some_and(|f|f.create_dirs.is_empty()){
+                            crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,"No changes needed; existing files kept.".to_string());
+                            return Ok(())
+                        }
+                        p.pausable.store(!plan.moving,Relaxed);
+                        let backup=replace_files(&plan,p)?;
+                        crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("{} folder merge completed. Recovery: {}",if plan.moving{"Move"}else{"Copy"},backup.parent().unwrap_or(&backup).display()));
+                        return Ok(())
+                    }
+                    MergeChoice::KeepBoth=>ConflictChoice::KeepBoth,
+                    MergeChoice::SystemReview=>ConflictChoice::SystemReview,
+                    MergeChoice::Cancel=>ConflictChoice::Cancel,
+                }
+            }else if let Some(mut plan)=cross_merge{
+                use crate::transfer_popup::MergeChoice;
+                let folder=plan.copy.folder.as_ref().unwrap();
+                match crate::transfer_popup::ask_merge(p.clone(),folder.target.clone(),plan.copy.entries.len(),folder.create_dirs.len(),plan.copy.merge_conflicts(),true,true){
+                    MergeChoice::Merge(choices)=>{
+                        if p.cancelled()||!plan.copy.select_merge(&choices){
+                            return Err("Folder merge cancelled or reviewed files changed. No items changed.".into())
+                        }
+                        p.pausable.store(true,Relaxed);
+                        let (dest,src)=replace_cross_volume(&plan,p)?;
+                        crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("Folder move completed. Originals retained (space not freed): {}. Previous destination: {}",src.display(),dest.display()));
+                        return Ok(())
+                    }
+                    MergeChoice::KeepBoth=>ConflictChoice::KeepBoth,
+                    MergeChoice::SystemReview=>ConflictChoice::SystemReview,
+                    MergeChoice::Cancel=>ConflictChoice::Cancel,
+                }
+            }else{crate::transfer_popup::ask_conflict(p.clone(),conflict_count,from.len(),to.clone(),replacement.is_some()||cross.is_some(),cross.is_some())};
+            if action==ConflictChoice::ReplaceBackup {
+                if let Some(plan)=cross{
+                    p.pausable.store(true,Relaxed);
+                    let (dest,src)=replace_cross_volume(&plan,p)?;
+                    crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("Move completed. Original source retained (space not freed): {}. Previous destination: {}",src.display(),dest.display()));
+                    return Ok(())
+                }
+                let plan=replacement.ok_or("Native replacement is unavailable for this selection.")?;
+                p.pausable.store(!plan.moving,Relaxed);
+                let backup=replace_files(&plan,p)?;
+                crate::fm::live::post_boxed(h,crate::fm::live::MSG_SAY,format!("{} completed. Previous files: {}",if plan.moving{"Move"}else{"Copy"},backup.display()));
+                return Ok(())
+            }
+            if p.cancelled() || action==ConflictChoice::Cancel {return Err("File operation cancelled; no items changed.".into())}
+            if action!=ConflictChoice::SystemReview {
+                let keep=action==ConflictChoice::KeepBoth;
+                let selected=if keep {from.as_slice()} else {can_copy.as_slice()};
+                if !selected.is_empty() {
+                    p.pausable.store(true,Relaxed);
+                    if same_drive {move_resolved(selected,&to,keep,p)?;}
+                    else {
+                        let adaptive=adaptive_copy();
+                        copy_with_policy(selected,&to,moving,p,adaptive,keep)?;
+                    }
+                }
+                // Retain the exact cut transaction on partial moves.
+                if moving && selected.len()!=from.len() {
+                    return Err(format!("Moved {} item(s); {} skipped and retained at the source.",selected.len(),from.len()-selected.len()));
+                }
+                return Ok(());
+            }
+        }
+        if native && !same_drive && conflict_count==0 {
             p.pausable.store(true,Relaxed);
-            copy_now(&from, &to, moving, p)
+            copy_with_policy(&from,&to,moving,p,adaptive_copy(),false)
         } else {
             p.system_assisted.store(true,Relaxed);
             crate::sh::transfer_with_progress(h, &from, &to, moving, p.clone()).map_err(|e| e.to_string())?;
@@ -432,20 +1665,20 @@ pub fn transfer_virtual(h: isize, to: PathBuf, seq: u32) -> bool {
     })
 }
 
+fn adaptive_copy()->bool{
+    std::env::var("WINRUST_TRANSFER_ENGINE").map_or_else(|_|winrust_common::style::ADAPTIVE_TRANSFER.get(),|s|s.eq_ignore_ascii_case("adaptive"))
+}
 fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Result<(), String> {
-    let adaptive=std::env::var("WINRUST_TRANSFER_ENGINE").map_or_else(|_|winrust_common::style::ADAPTIVE_TRANSFER.get(),|s|s.eq_ignore_ascii_case("adaptive"));
-    copy_with_mode(from,to,then_delete,p,adaptive)
+    copy_with_mode(from,to,then_delete,p,adaptive_copy())
 }
 fn copy_with_mode(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress, adaptive:bool) -> Result<(), String> {
+    copy_with_policy(from,to,then_delete,p,adaptive,true)
+}
+fn copy_with_policy(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress, adaptive:bool,keep_both:bool) -> Result<(), String> {
     let mut entries = vec![];
     let mut links = vec![];
     let seek=from.iter().any(|p|drive_slot(p).is_none()||seek_penalty(p))||drive_slot(to).is_none()||seek_penalty(to);
-    let mut roots=Vec::new();
-    for src in from {
-        let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?.to_string_lossy().into_owned();
-        let top = free_name(to, &name, src.is_dir());
-        roots.push((src.clone(),PathBuf::from(top.file_name().unwrap())));
-    }
+    let roots=plan_roots(from,to,keep_both)?;
     if adaptive && !seek {
         let (found, skipped)=winrust_transfer::scan(&roots,winrust_transfer::worker_count(false,16,0),||p.wait_copy()).map_err(|e|e.to_string())?;
         entries=found;links=skipped;
@@ -472,8 +1705,11 @@ fn copy_with_mode(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress, 
     p.total_files.store(entries.iter().filter(|e| e.2.is_some()).count() as u64, Relaxed);
     p.total_bytes.store(entries.iter().filter_map(|e| e.2).sum(), Relaxed);
     for (_, rel, size) in &entries {
+        if !p.wait_copy(){return Err(t!("Отменено", "Cancelled", ja: "キャンセルされました", pt: "Cancelado", zh: "已取消").to_string());}
         if size.is_none() {
-            fs::create_dir_all(to.join(rel)).map_err(|e| format!("{}: {e}", to.join(rel).display()))?;
+            // Both scanners emit parents before children. create_dir is
+            // intentional: create_dir_all would silently merge a late collision.
+            fs::create_dir(to.join(rel)).map_err(|e| format!("{}: {e}", to.join(rel).display()))?;
         }
     }
     let mut files: Vec<&Entry> = entries.iter().filter(|e| e.2.is_some()).collect();
@@ -730,6 +1966,1040 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_names_are_reserved_before_any_copy() {
+        let d=tmp("reserved-roots");
+        for sub in ["a","b","dst"] {fs::create_dir(d.join(sub)).unwrap();}
+        fs::write(d.join("a/x.txt"),b"first").unwrap();
+        fs::write(d.join("b/X.txt"),b"second").unwrap();
+        let from=vec![d.join("a/x.txt"),d.join("b/X.txt")];
+        let dst=d.join("dst");
+        assert_eq!(nonconflicting(&from,&dst),vec![from[0].clone()]);
+        assert!(plan_roots(&from,&dst,false).is_err());
+        let roots=plan_roots(&from,&dst,true).unwrap();
+        assert_eq!(roots[0].1,PathBuf::from("x.txt"));
+        assert_eq!(roots[1].1,PathBuf::from("X (2).txt"));
+        copy_with_policy(&from,&dst,false,&Progress::new(String::new()),true,true).unwrap();
+        assert_eq!(fs::read(dst.join("x.txt")).unwrap(),b"first");
+        assert_eq!(fs::read(dst.join("X (2).txt")).unwrap(),b"second");
+        assert!(plan_roots(&from,&dst,false).is_err(), "late arrivals are not replaced");
+        let _=fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resolved_move_keeps_existing_file_and_moves_to_new_name() {
+        let d=tmp("resolved-move");
+        fs::create_dir(d.join("out")).unwrap();
+        fs::write(d.join("x.txt"),b"source").unwrap();
+        fs::write(d.join("out/x.txt"),b"existing").unwrap();
+        let src=d.join("x.txt");let to=d.join("out");
+        move_resolved(std::slice::from_ref(&src),&to,true,&Progress::new(String::new())).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(to.join("x.txt")).unwrap(),b"existing");
+        assert_eq!(fs::read(to.join("x (2).txt")).unwrap(),b"source");
+        let _=fs::remove_dir_all(&d);
+    }
+
+
+    #[test]
+    fn native_replace_preserves_original_and_source() {
+        let d=tmp("native-replace");
+        fs::create_dir(d.join("out")).unwrap();
+        let src=d.join("x.txt");let dst=d.join("out/x.txt");
+        fs::write(&src,b"new").unwrap();fs::write(&dst,b"old").unwrap();
+        let plan=ReplacePlan::new(std::slice::from_ref(&src),&d.join("out"),false).unwrap();
+        let backup=replace_files(&plan,&Progress::new("Copy".into())).unwrap();
+        assert_eq!(fs::read(&src).unwrap(),b"new");
+        assert_eq!(fs::read(&dst).unwrap(),b"new");
+        assert_eq!(fs::read(backup.join("x.txt")).unwrap(),b"old");
+        let _=fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn replace_rejects_same_file_late_change_and_cancel() {
+        let d=tmp("replace-guards");fs::create_dir(d.join("out")).unwrap();
+        let src=d.join("x.txt");let dst=d.join("out/x.txt");
+        fs::write(&src,b"new").unwrap();fs::write(&dst,b"old").unwrap();
+        assert!(ReplacePlan::new(std::slice::from_ref(&src),&d,false).is_none());
+        assert!(ReplacePlan::new(std::slice::from_ref(&src),&d,true).is_none());
+        let plan=ReplacePlan::new(std::slice::from_ref(&src),&d.join("out"),false).unwrap();
+        let p=Progress::new("Copy".into());p.request_cancel();
+        assert!(replace_files(&plan,&p).is_err());assert_eq!(fs::read(&dst).unwrap(),b"old");
+        fs::write(&dst,b"changed content").unwrap();
+        assert!(replace_files(&plan,&Progress::new("Copy".into())).is_err());
+        assert_eq!(fs::read(&dst).unwrap(),b"changed content");
+        assert_eq!(fs::read(&src).unwrap(),b"new");
+        let _=fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn cut_replace_moves_original_objects_and_preserves_previous_files(){
+        let d=tmp("cut-replace");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt"),d.join("b.txt")];
+        fs::write(&from[0],b"new a").unwrap();fs::write(&from[1],b"new b").unwrap();
+        fs::write(out.join("a.txt"),b"old a").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        assert_eq!(plan.conflicts(),1);
+        assert!(plan.moving);
+        let p=Progress::new("Move".into());
+        let previous=replace_files(&plan,&p).unwrap();
+        assert!(from.iter().all(|path|destination_free(path)));
+        for entry in &plan.entries{
+            assert_eq!(replace_stamp(&entry.target).as_ref(),Some(&entry.source_stamp));
+        }
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"new a");
+        assert_eq!(fs::read(out.join("b.txt")).unwrap(),b"new b");
+        assert_eq!(fs::read(previous.join("a.txt")).unwrap(),b"old a");
+        assert!(!previous.join("b.txt").exists());
+        let note=fs::read_to_string(previous.parent().unwrap().join("Recovery plan.txt")).unwrap();
+        assert!(note.contains("Planned locations")&&note.contains("direct rename"));
+        assert_eq!(p.total_bytes.load(Relaxed),0);
+        assert_eq!(p.bytes.load(Relaxed),0);
+        assert_eq!(p.fraction(),Some(1.0));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cut_replace_cancel_or_source_folder_change_preserves_files(){
+        let d=tmp("cut-replace-cancel");
+        let origin=d.join("origin");let out=d.join("out");
+        fs::create_dir(&origin).unwrap();fs::create_dir(&out).unwrap();
+        let from=[origin.join("a.txt")];
+        fs::write(&from[0],b"source").unwrap();fs::write(out.join("a.txt"),b"old").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        let p=Progress::new("Move".into());p.request_cancel();
+        assert!(replace_files(&plan,&p).is_err());
+        assert_eq!(fs::read(&from[0]).unwrap(),b"source");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old");
+        fs::rename(&origin,d.join("original-folder")).unwrap();fs::create_dir(&origin).unwrap();
+        fs::write(&from[0],b"replacement source").unwrap();
+        assert!(replace_files(&plan,&Progress::new("Move".into())).is_err());
+        assert_eq!(fs::read(&from[0]).unwrap(),b"replacement source");
+        assert_eq!(fs::read(d.join("original-folder/a.txt")).unwrap(),b"source");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cut_replace_rolls_back_without_touching_late_destination(){
+        let d=tmp("cut-replace-rollback");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt"),d.join("b.txt")];
+        fs::write(&from[0],b"source a").unwrap();fs::write(&from[1],b"source b").unwrap();
+        fs::write(out.join("a.txt"),b"old a").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        let mut batch=stage_replacement(&plan,&Progress::new("Move".into())).unwrap();
+        assert_eq!(fs::read(&from[0]).unwrap(),b"source a");
+        install_staged(&plan,&mut batch,0).unwrap();
+        fs::write(out.join("b.txt"),b"late").unwrap();
+        assert!(install_staged(&plan,&mut batch,1).is_err());
+        assert_eq!(rollback_staged(&plan,&mut batch),0);
+        assert_eq!(fs::read(&from[0]).unwrap(),b"source a");
+        assert_eq!(fs::read(&from[1]).unwrap(),b"source b");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old a");
+        assert_eq!(fs::read(out.join("b.txt")).unwrap(),b"late");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cut_replace_rollback_never_overwrites_recreated_source(){
+        let d=tmp("cut-replace-recreated");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt")];
+        fs::write(&from[0],b"source").unwrap();fs::write(out.join("a.txt"),b"old").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        let mut batch=stage_replacement(&plan,&Progress::new("Move".into())).unwrap();
+        install_staged(&plan,&mut batch,0).unwrap();
+        fs::write(&from[0],b"competing source").unwrap();
+        assert_eq!(rollback_staged(&plan,&mut batch),1);
+        assert_eq!(fs::read(&from[0]).unwrap(),b"competing source");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"source");
+        assert_eq!(fs::read(batch.previous_dir.join("a.txt")).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cut_replace_source_lock_restores_previous_destination(){
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let d=tmp("cut-replace-lock");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt")];
+        fs::write(&from[0],b"source").unwrap();fs::write(out.join("a.txt"),b"old").unwrap();
+        let plan=ReplacePlan::new(&from,&out,true).unwrap();
+        let lock=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&from[0]).unwrap();
+        assert!(replace_files(&plan,&Progress::new("Move".into())).is_err());
+        assert_eq!(fs::read(&from[0]).unwrap(),b"source");
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old");
+        drop(lock);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    // Run the actual staging, install, quarantine and recovery protocol
+    // on a single Windows test volume. The production constructor separately
+    // requires distinct actual volume serials and one shared source parent.
+    fn cross_protocol_fixture(from:&[PathBuf],to:&Path)->CrossVolumePlan{
+        let mut copy=ReplacePlan::new(from,to,false).unwrap();
+        let source_parent=from[0].parent().unwrap().to_owned();
+        let source_id=queue_dir(&source_parent).unwrap();
+        for e in &mut copy.entries{e.source_parent=Some(queue_dir(e.source.parent().unwrap()).unwrap());}
+        CrossVolumePlan{copy,source_parent,source_id}
+    }
+
+    // Exercise the folder protocol using one real test volume, while the
+    // production constructor refuses a move unless volume serials differ.
+    fn cross_folder_protocol_fixture(source:&Path,to:&Path,p:&Progress)->CrossVolumePlan{
+        let copy=ReplacePlan::for_merge_operation(source,to,false,p).unwrap();
+        let source_parent=source.parent().unwrap().to_owned();
+        let source_id=queue_dir(&source_parent).unwrap();
+        CrossVolumePlan{copy,source_parent,source_id}
+    }
+
+    #[test]
+    fn large_folder_merge_copies_over_a_thousand_files_with_nested_conflicts(){
+        let d=tmp("large-merge");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(&dst).unwrap();
+        // 1,024 files in 128 directories, including 64 existing folders.
+        // Exercise real staged copy + installation above both former limits.
+        for dir in 0..128{
+            let name=format!("dir-{dir:03}");
+            fs::create_dir_all(src.join(&name)).unwrap();
+            if dir%2==0{
+                fs::create_dir_all(dst.join(&name)).unwrap();
+                fs::write(dst.join(&name).join("item-0"),b"previous").unwrap();
+            }
+            for file in 0..8{
+                fs::write(src.join(&name).join(format!("item-{file}")),format!("{dir}:{file}")).unwrap();
+            }
+        }
+        let p=Progress::new("Copy".into());
+        let mut plan=ReplacePlan::for_merge_operation(&src,&out,false,&p).unwrap();
+        assert_eq!(plan.entries.len(),1024);
+        assert_eq!(plan.folder.as_ref().unwrap().source_dirs.len(),129);
+        assert_eq!(plan.conflicts(),64);
+        assert!(plan.select_merge(&vec![true;64]));
+        let backup=replace_files(&plan,&p).unwrap();
+        assert_eq!(p.files.load(Relaxed),1024);
+        for (i,e) in plan.entries.iter().enumerate(){
+            assert_eq!(fs::read(&e.source).unwrap(),fs::read(&e.target).unwrap());
+            if e.target_stamp.is_some(){assert_eq!(fs::read(backup.join(format!("{:04}.file",i+1))).unwrap(),b"previous");}
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn large_cross_folder_protocol_moves_more_than_old_limit(){
+        let d=tmp("large-cross-merge");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(&dst).unwrap();
+        for i in 0..160{
+            fs::create_dir_all(src.join(format!("sub-{}",i%10))).unwrap();
+            fs::write(src.join(format!("sub-{}",i%10)).join(format!("item-{i}")),format!("data {i}")).unwrap();
+        }
+        fs::create_dir_all(dst.join("sub-0")).unwrap();
+        fs::write(dst.join("sub-0/item-0"),b"previous").unwrap();
+        let p=Progress::new("Move".into());
+        let mut plan=cross_folder_protocol_fixture(&src,&out,&p);
+        assert_eq!(plan.copy.entries.len(),160);
+        assert!(plan.copy.select_merge(&[true]));
+        let (dest,source)=replace_cross_volume(&plan,&p).unwrap();
+        assert!(destination_free(&src));
+        assert_eq!(p.files.load(Relaxed),160);
+        for (i,e) in plan.copy.entries.iter().enumerate(){
+            let slot=format!("{:04}.file",i+1);
+            assert_eq!(replace_stamp(&source.join(&slot)).as_ref(),Some(&e.source_stamp));
+            assert_eq!(fs::read(source.join(&slot)).unwrap(),fs::read(&e.target).unwrap());
+            if e.target_stamp.is_some(){assert_eq!(fs::read(dest.join("previous").join(slot)).unwrap(),b"previous");}
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn indexed_destination_guard_rejects_changed_branch_without_harming_others(){
+        let d=tmp("indexed-branch-guard");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for root in [&src,&dst]{for name in ["a","b"]{fs::create_dir_all(root.join(name)).unwrap();}}
+        for name in ["a","b"]{
+            fs::write(src.join(name).join("x"),b"new").unwrap();
+            fs::write(dst.join(name).join("x"),b"old").unwrap();
+        }
+        let p=Progress::new("Copy".into());
+        let plan=ReplacePlan::for_merge_operation(&src,&out,false,&p).unwrap();
+        let mut batch=stage_replacement(&plan,&p).unwrap();
+        let a=plan.entries.iter().position(|e|e.target==dst.join("a/x")).unwrap();
+        let b=plan.entries.iter().position(|e|e.target==dst.join("b/x")).unwrap();
+        fs::rename(dst.join("b"),dst.join("renamed-b")).unwrap();
+        fs::create_dir(dst.join("b")).unwrap();
+        fs::write(dst.join("b/x"),b"late arrival").unwrap();
+        assert!(batch.entry_branch_unchanged(&plan,&plan.entries[a],false));
+        assert!(!batch.entry_branch_unchanged(&plan,&plan.entries[b],false));
+        assert!(!batch.directories_unchanged(&plan));
+        install_staged(&plan,&mut batch,a).unwrap();
+        assert!(install_staged(&plan,&mut batch,b).is_err());
+        assert!(!installed_batch_unchanged(&plan,&batch));
+        assert_eq!(rollback_staged(&plan,&mut batch),0);
+        assert_eq!(fs::read(dst.join("a/x")).unwrap(),b"old");
+        assert_eq!(fs::read(dst.join("renamed-b/x")).unwrap(),b"old");
+        assert_eq!(fs::read(dst.join("b/x")).unwrap(),b"late arrival");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn indexed_source_guard_checks_ancestors_even_if_direct_parent_survives(){
+        let d=tmp("indexed-source-ancestor");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("a/sub")).unwrap();fs::create_dir_all(dst.join("a/sub")).unwrap();
+        fs::write(src.join("a/sub/x"),b"new").unwrap();fs::write(dst.join("a/sub/x"),b"old").unwrap();
+        let p=Progress::new("Copy".into());
+        let plan=ReplacePlan::for_merge_operation(&src,&out,false,&p).unwrap();
+        let mut batch=stage_replacement(&plan,&p).unwrap();
+        fs::rename(src.join("a"),src.join("old-a")).unwrap();
+        fs::create_dir(src.join("a")).unwrap();
+        fs::rename(src.join("old-a/sub"),src.join("a/sub")).unwrap();
+        assert!(plan.entries[0].source_parent_unchanged());
+        assert!(!plan.source_branch_unchanged(&plan.entries[0]));
+        assert!(install_staged(&plan,&mut batch,0).is_err());
+        assert_eq!(fs::read(dst.join("a/sub/x")).unwrap(),b"old");
+        assert_eq!(fs::read(src.join("a/sub/x")).unwrap(),b"new");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn final_linear_checkpoint_detects_previously_installed_file_modified(){
+        let d=tmp("indexed-final-check");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        for name in ["a","b"]{fs::write(src.join(name),b"new").unwrap();fs::write(dst.join(name),b"old").unwrap();}
+        let p=Progress::new("Copy".into());
+        let plan=ReplacePlan::for_merge_operation(&src,&out,false,&p).unwrap();
+        let mut batch=stage_replacement(&plan,&p).unwrap();
+        for i in 0..2{install_staged(&plan,&mut batch,i).unwrap();}
+        assert!(installed_batch_unchanged(&plan,&batch));
+        fs::write(dst.join("a"),b"late edit").unwrap();
+        assert!(!installed_batch_unchanged(&plan,&batch));
+        assert_eq!(rollback_staged(&plan,&mut batch),1);
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"late edit");
+        assert_eq!(fs::read(dst.join("b")).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_preserves_nested_originals_and_old_destinations(){
+        let d=tmp("cross-folder-full");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for root in [&src,&dst]{for name in ["a","b"]{fs::create_dir_all(root.join(name)).unwrap();}}
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::write(src.join("a/x"),b"new a").unwrap();fs::write(dst.join("a/x"),b"old a").unwrap();
+        fs::write(src.join("b/x"),b"new b").unwrap();fs::write(dst.join("b/x"),b"old b").unwrap();
+        fs::write(src.join("unique"),b"unique").unwrap();fs::write(dst.join("unrelated"),b"keep").unwrap();
+        let p=Progress::new("Move".into());
+        assert!(CrossVolumePlan::for_folder(&src,&out,&p).is_none());
+        let mut plan=cross_folder_protocol_fixture(&src,&out,&p);
+        assert!(plan.copy.select_merge(&[true,true]));
+        let (dest_recovery,source_recovery)=replace_cross_volume(&plan,&p).unwrap();
+        assert!(destination_free(&src));assert!(dst.join("empty").is_dir());
+        assert_eq!(fs::read(dst.join("unrelated")).unwrap(),b"keep");
+        for (i,entry) in plan.copy.entries.iter().enumerate(){
+            let slot=format!("{:04}.file",i+1);
+            let original=source_recovery.join(&slot);
+            assert_eq!(replace_stamp(&original).as_ref(),Some(&entry.source_stamp));
+            assert_eq!(fs::read(&original).unwrap(),fs::read(&entry.target).unwrap());
+            if entry.target_stamp.is_some(){
+                assert_eq!(replace_stamp(&dest_recovery.join("previous").join(&slot)).as_ref(),entry.target_stamp.as_ref());
+            }
+        }
+        assert_eq!(fs::read(dst.join("a/x")).unwrap(),b"new a");
+        assert_eq!(fs::read(dst.join("b/x")).unwrap(),b"new b");
+        assert_eq!(p.files.load(Relaxed),3);
+        let map=fs::read(dest_recovery.join("Cross-volume move plan.txt")).unwrap();
+        assert_eq!(map,fs::read(source_recovery.join("Cross-volume move plan.txt")).unwrap());
+        assert!(String::from_utf8(map).unwrap().contains("Original source directory:"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_keeps_skipped_file_in_source_and_reports_partial(){
+        let d=tmp("cross-folder-skip");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for root in [&src,&dst]{for name in ["a","b"]{fs::create_dir_all(root.join(name)).unwrap();}}
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::write(src.join("a/x"),b"new a").unwrap();fs::write(dst.join("a/x"),b"old a").unwrap();
+        fs::write(src.join("b/x"),b"new b").unwrap();fs::write(dst.join("b/x"),b"old b").unwrap();
+        let p=Progress::new("Move".into());
+        let mut plan=cross_folder_protocol_fixture(&src,&out,&p);
+        let choices:Vec<_>=plan.copy.merge_conflicts().iter().map(|c|Path::new(&c.relative)==Path::new("a/x")).collect();
+        assert_eq!(choices.iter().filter(|&&v|v).count(),1);
+        assert!(plan.copy.select_merge(&choices));
+        let err=replace_cross_volume(&plan,&p).unwrap_err();
+        assert!(err.contains("1 skipped by choice"),"{err}");
+        assert_eq!(fs::read(src.join("b/x")).unwrap(),b"new b");
+        assert_eq!(fs::read(dst.join("b/x")).unwrap(),b"old b");
+        assert_eq!(fs::read(dst.join("a/x")).unwrap(),b"new a");
+        assert!(destination_free(&src.join("a")));assert!(destination_free(&src.join("empty")));
+        assert!(dst.join("empty").is_dir()&&src.is_dir());
+        let source_backup=src.parent().unwrap().join("WinRust cross-volume source backup");
+        assert_eq!(fs::read(source_backup.join("0001.file")).unwrap(),b"new a");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_moves_empty_trees_without_changing_existing_directory(){
+        let d=tmp("cross-folder-empty");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("existing")).unwrap();fs::create_dir_all(src.join("new/nested")).unwrap();
+        fs::create_dir_all(dst.join("existing")).unwrap();
+        let id=queue_dir(&dst.join("existing")).unwrap();
+        let p=Progress::new("Move".into());
+        let mut plan=cross_folder_protocol_fixture(&src,&out,&p);
+        assert!(plan.copy.entries.is_empty());assert!(plan.copy.select_merge(&[]));
+        replace_cross_volume(&plan,&p).unwrap();
+        assert!(destination_free(&src));assert!(dst.join("new/nested").is_dir());
+        assert_eq!(queue_dir(&dst.join("existing")).as_ref(),Some(&id));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_rollback_only_removes_empty_new_destination_directories(){
+        let d=tmp("cross-folder-rollback");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(src.join("new")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        fs::write(src.join("new/y"),b"incoming").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=cross_folder_protocol_fixture(&src,&out,&p);
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        write_cross_recovery_map(&plan,&batch,&recovery).unwrap();
+        create_merge_dirs(&plan.copy,&mut batch).unwrap();
+        let x=plan.copy.entries.iter().position(|e|e.target==dst.join("x")).unwrap();
+        let y=plan.copy.entries.iter().position(|e|e.target==dst.join("new/y")).unwrap();
+        install_staged(&plan.copy,&mut batch,x).unwrap();
+        fs::write(dst.join("new/y"),b"late").unwrap();
+        let err=install_staged(&plan.copy,&mut batch,y).unwrap_err();
+        let message=cross_move_failure(&plan,&mut batch,&mut recovery,&err);
+        assert!(message.contains("1 destination item(s) require review"),"{message}");
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert_eq!(fs::read(src.join("x")).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("new/y")).unwrap(),b"late");
+        assert_eq!(fs::read(src.join("new/y")).unwrap(),b"incoming");
+        assert!(destination_free(&dst.join("empty"))&&src.join("empty").is_dir());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_late_source_stops_empty_directory_cleanup(){
+        let d=tmp("cross-folder-late");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=cross_folder_protocol_fixture(&src,&out,&p);
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        create_merge_dirs(&plan.copy,&mut batch).unwrap();
+        install_staged(&plan.copy,&mut batch,0).unwrap();
+        quarantine_cross_source(&plan,&batch,&mut recovery,0).unwrap();
+        fs::write(src.join("arrival"),b"late").unwrap();
+        assert!(finish_cross_folder(&plan,&batch,&recovery).is_err());
+        assert!(src.join("empty").is_dir());
+        assert_eq!(fs::read(src.join("arrival")).unwrap(),b"late");
+        assert_eq!(fs::read(&recovery.slots[0]).unwrap(),b"new");
+        let message=cross_move_failure(&plan,&mut batch,&mut recovery,"late arrival");
+        assert!(message.contains("Completed changes rolled back"));
+        assert_eq!(fs::read(src.join("x")).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert_eq!(fs::read(src.join("arrival")).unwrap(),b"late");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_recreated_nested_source_retains_installed_copies(){
+        let d=tmp("cross-folder-source-recreated");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("sub")).unwrap();fs::create_dir_all(dst.join("sub")).unwrap();
+        fs::write(src.join("sub/x"),b"new").unwrap();fs::write(dst.join("sub/x"),b"old").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=cross_folder_protocol_fixture(&src,&out,&p);
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        create_merge_dirs(&plan.copy,&mut batch).unwrap();
+        install_staged(&plan.copy,&mut batch,0).unwrap();
+        quarantine_cross_source(&plan,&batch,&mut recovery,0).unwrap();
+        fs::write(src.join("sub/x"),b"arrival").unwrap();
+        let message=cross_move_failure(&plan,&mut batch,&mut recovery,"source recreated");
+        assert!(message.contains("installed destination copies kept"),"{message}");
+        assert_eq!(fs::read(src.join("sub/x")).unwrap(),b"arrival");
+        assert_eq!(fs::read(dst.join("sub/x")).unwrap(),b"new");
+        assert_eq!(fs::read(&recovery.slots[0]).unwrap(),b"new");
+        assert_eq!(fs::read(&batch.entries[0].previous).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_folder_merge_cancel_before_copy_leaves_both_trees_untouched(){
+        let d=tmp("cross-folder-cancel");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=cross_folder_protocol_fixture(&src,&out,&p);
+        p.cancel.store(true,Relaxed);
+        assert!(replace_cross_volume(&plan,&p).is_err());
+        assert_eq!(fs::read(src.join("x")).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert!(src.join("empty").is_dir()&&destination_free(&dst.join("empty")));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_move_protocol_preserves_originals_and_previous_destination(){
+        let d=tmp("cross-full");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a"),src.join("b")];
+        fs::write(&from[0],b"new a").unwrap();fs::write(&from[1],b"new b").unwrap();
+        fs::write(dst.join("a"),b"old a").unwrap();fs::write(dst.join("unrelated"),b"keep").unwrap();
+        assert!(CrossVolumePlan::new(&from,&dst).is_none(),"same volume must use direct rename");
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let (destination,source)=replace_cross_volume(&plan,&p).unwrap();
+        for (i,entry) in plan.copy.entries.iter().enumerate(){
+            assert!(destination_free(&entry.source));
+            let slot=source.join(format!("{:04}.file",i+1));
+            assert_eq!(replace_stamp(&slot).as_ref(),Some(&entry.source_stamp));
+            assert_eq!(fs::read(&slot).unwrap(),fs::read(&entry.target).unwrap());
+        }
+        assert_eq!(fs::read(destination.join("previous/a")).unwrap(),b"old a");
+        assert_eq!(fs::read(dst.join("unrelated")).unwrap(),b"keep");
+        assert_eq!(p.total_files.load(Relaxed),2);assert_eq!(p.files.load(Relaxed),2);
+        assert_eq!(p.total_bytes.load(Relaxed),10);assert_eq!(p.bytes.load(Relaxed),10);
+        let map=fs::read(destination.join("Cross-volume move plan.txt")).unwrap();
+        assert_eq!(map,fs::read(source.join("Cross-volume move plan.txt")).unwrap());
+        assert!(String::from_utf8(map).unwrap().contains("Source volume space is not freed"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_verification_detects_equal_length_corruption(){
+        let d=tmp("cross-corrupt");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a")];
+        fs::write(&from[0],b"good").unwrap();fs::write(dst.join("a"),b"old").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        fs::write(&batch.entries[0].incoming,b"evil").unwrap();
+        // Even if the recorded staging stamp agrees, bytes must agree.
+        batch.entries[0].stamp=replace_stamp(&batch.entries[0].incoming).unwrap();
+        assert!(verify_cross_copy(&plan.copy.entries[0],&batch.entries[0],&p).unwrap_err().contains("differs"));
+        assert_eq!(fs::read(&from[0]).unwrap(),b"good");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_cancelled_verification_does_not_move_original(){
+        let d=tmp("cross-cancel");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a")];
+        fs::write(&from[0],b"new").unwrap();fs::write(dst.join("a"),b"old").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let batch=stage_replacement(&plan.copy,&p).unwrap();
+        p.cancel.store(true,Relaxed);
+        assert!(verify_cross_copy(&plan.copy.entries[0],&batch.entries[0],&p).is_err());
+        assert!(replace_cross_volume(&plan,&p).is_err());
+        assert_eq!(fs::read(&from[0]).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"old");
+        assert_eq!(fs::read_dir(&src).unwrap().count(),1);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_late_recovery_slot_rolls_back_both_volumes(){
+        let d=tmp("cross-rollback");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a"),src.join("b")];
+        fs::write(&from[0],b"new a").unwrap();fs::write(&from[1],b"new b").unwrap();
+        fs::write(dst.join("a"),b"old a").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        write_cross_recovery_map(&plan,&batch,&recovery).unwrap();
+        for i in 0..2{install_staged(&plan.copy,&mut batch,i).unwrap();}
+        quarantine_cross_source(&plan,&batch,&mut recovery,0).unwrap();
+        fs::write(&recovery.slots[1],b"arrival").unwrap();
+        let e=quarantine_cross_source(&plan,&batch,&mut recovery,1).unwrap_err();
+        let result=cross_move_failure(&plan,&mut batch,&mut recovery,&e);
+        assert!(result.contains("Completed changes rolled back"));
+        assert_eq!(replace_stamp(&from[0]).as_ref(),Some(&plan.copy.entries[0].source_stamp));
+        assert_eq!(fs::read(&from[1]).unwrap(),b"new b");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"old a");
+        assert!(destination_free(&dst.join("b")));
+        assert_eq!(fs::read(&recovery.slots[1]).unwrap(),b"arrival");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_recreated_source_keeps_installed_copies_and_original_backup(){
+        let d=tmp("cross-recreated-source");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a"),src.join("b")];
+        fs::write(&from[0],b"new a").unwrap();fs::write(&from[1],b"new b").unwrap();
+        fs::write(dst.join("a"),b"old a").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        for i in 0..2{install_staged(&plan.copy,&mut batch,i).unwrap();}
+        quarantine_cross_source(&plan,&batch,&mut recovery,0).unwrap();
+        fs::write(&from[0],b"new arrival").unwrap();
+        let message=cross_move_failure(&plan,&mut batch,&mut recovery,"late arrival");
+        assert!(message.contains("installed destination copies kept"));
+        assert_eq!(fs::read(&from[0]).unwrap(),b"new arrival");
+        assert_eq!(fs::read(&recovery.slots[0]).unwrap(),b"new a");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"new a");
+        assert_eq!(fs::read(dst.join("b")).unwrap(),b"new b");
+        assert_eq!(fs::read(&batch.entries[0].previous).unwrap(),b"old a");
+        assert_eq!(fs::read(&from[1]).unwrap(),b"new b");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_changed_destination_stops_source_quarantine(){
+        let d=tmp("cross-destination-changed");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a")];
+        fs::write(&from[0],b"new").unwrap();fs::write(dst.join("a"),b"old").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let p=Progress::new("Move".into());
+        let mut batch=stage_replacement(&plan.copy,&p).unwrap();
+        let mut recovery=reserve_source_recovery(&plan).unwrap();
+        install_staged(&plan.copy,&mut batch,0).unwrap();
+        fs::write(dst.join("a"),b"changed by another process").unwrap();
+        assert!(quarantine_cross_source(&plan,&batch,&mut recovery,0).is_err());
+        let result=cross_move_failure(&plan,&mut batch,&mut recovery,"late destination");
+        assert!(result.contains("destination item(s) require review"));
+        assert_eq!(fs::read(&from[0]).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("a")).unwrap(),b"changed by another process");
+        assert_eq!(fs::read(&batch.entries[0].previous).unwrap(),b"old");
+        assert!(destination_free(&recovery.slots[0]));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cross_volume_recovery_folder_is_reserved_without_overwriting(){
+        let d=tmp("cross-reserve");
+        let src=d.join("src");let dst=d.join("dst");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(&dst).unwrap();
+        let from=vec![src.join("a")];
+        fs::write(&from[0],b"new").unwrap();fs::write(dst.join("a"),b"old").unwrap();
+        let existing=src.join("WinRust cross-volume source backup");
+        fs::create_dir(&existing).unwrap();fs::write(existing.join("keep"),b"keep").unwrap();
+        let plan=cross_protocol_fixture(&from,&dst);
+        let recovery=reserve_source_recovery(&plan).unwrap();
+        assert_eq!(recovery.folder,src.join("WinRust cross-volume source backup (2)"));
+        assert_eq!(fs::read(existing.join("keep")).unwrap(),b"keep");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_move_merge_preserves_file_identity_and_removes_empty_source_tree(){
+        let d=tmp("move-merge-full");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("sub/empty")).unwrap();fs::create_dir_all(dst.join("sub")).unwrap();
+        fs::write(src.join("sub/x"),b"new").unwrap();fs::write(dst.join("sub/x"),b"old").unwrap();
+        fs::write(src.join("y"),b"unique").unwrap();fs::write(dst.join("unrelated"),b"keep").unwrap();
+        let stamp=replace_stamp(&src.join("sub/x")).unwrap();
+        let p=Progress::new("Move".into());
+        let mut plan=ReplacePlan::for_merge_operation(&src,&out,true,&p).unwrap();
+        assert!(plan.select_merge(&[true]));
+        let index=plan.entries.iter().position(|e|e.target==dst.join("sub/x")).unwrap();
+        let backup=replace_files(&plan,&p).unwrap();
+        assert!(destination_free(&src));
+        assert!(dst.join("sub/empty").is_dir());
+        assert_eq!(replace_stamp(&dst.join("sub/x")).as_ref(),Some(&stamp));
+        assert_eq!(fs::read(dst.join("y")).unwrap(),b"unique");
+        assert_eq!(fs::read(dst.join("unrelated")).unwrap(),b"keep");
+        assert_eq!(fs::read(backup.join(format!("{:04}.file",index+1))).unwrap(),b"old");
+        assert_eq!(p.files.load(Relaxed),2);
+        assert_eq!(p.bytes.load(Relaxed),0);assert_eq!(p.total_bytes.load(Relaxed),0);
+        let note=fs::read_to_string(backup.parent().unwrap().join("Recovery plan.txt")).unwrap();
+        assert!(note.contains("Original source directory:"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_move_merge_keeps_skipped_sources_and_reports_partial(){
+        let d=tmp("move-merge-skip");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("skip"),b"incoming").unwrap();fs::write(dst.join("skip"),b"existing").unwrap();
+        fs::write(src.join("new"),b"new").unwrap();
+        let p=Progress::new("Move".into());
+        let mut plan=ReplacePlan::for_merge_operation(&src,&out,true,&p).unwrap();
+        assert!(plan.select_merge(&[false]));
+        let err=replace_files(&plan,&p).unwrap_err();
+        assert!(err.contains("1 skipped by choice"));
+        assert_eq!(fs::read(src.join("skip")).unwrap(),b"incoming");
+        assert_eq!(fs::read(dst.join("skip")).unwrap(),b"existing");
+        assert!(destination_free(&src.join("new")));
+        assert_eq!(fs::read(dst.join("new")).unwrap(),b"new");
+        assert!(destination_free(&src.join("empty")));assert!(dst.join("empty").is_dir());
+        assert!(src.is_dir());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_move_merge_handles_empty_matching_trees(){
+        let d=tmp("move-merge-empty");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("sub")).unwrap();fs::create_dir_all(dst.join("sub")).unwrap();
+        let dest_id=queue_dir(&dst.join("sub")).unwrap();
+        let p=Progress::new("Move".into());
+        let mut plan=ReplacePlan::for_merge_operation(&src,&out,true,&p).unwrap();
+        assert!(plan.entries.is_empty());assert!(plan.select_merge(&[]));
+        replace_files(&plan,&p).unwrap();
+        assert!(destination_free(&src));
+        assert_eq!(queue_dir(&dst.join("sub")).as_ref(),Some(&dest_id));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_move_merge_late_source_stops_cleanup(){
+        let d=tmp("move-merge-arrival");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=ReplacePlan::for_merge_operation(&src,&out,true,&p).unwrap();
+        let mut batch=stage_replacement(&plan,&p).unwrap();
+        create_merge_dirs(&plan,&mut batch).unwrap();
+        install_staged(&plan,&mut batch,0).unwrap();
+        fs::write(src.join("arrival"),b"unreviewed").unwrap();
+        assert!(finish_folder_move(&plan,&batch).is_err());
+        assert!(src.join("empty").is_dir());
+        assert_eq!(fs::read(src.join("arrival")).unwrap(),b"unreviewed");
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"new");
+        assert_eq!(fs::read(&batch.entries[0].previous).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_move_merge_changed_destination_stops_source_cleanup(){
+        let d=tmp("move-merge-destination-changed");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=ReplacePlan::for_merge_operation(&src,&out,true,&p).unwrap();
+        let mut batch=stage_replacement(&plan,&p).unwrap();
+        create_merge_dirs(&plan,&mut batch).unwrap();
+        install_staged(&plan,&mut batch,0).unwrap();
+        fs::write(dst.join("x"),b"changed by another application").unwrap();
+        assert!(finish_folder_move(&plan,&batch).is_err());
+        assert!(src.join("empty").is_dir());
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"changed by another application");
+        assert_eq!(fs::read(&batch.entries[0].previous).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_move_merge_rolls_back_renames_without_removing_late_arrival(){
+        let d=tmp("move-merge-rollback");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for name in ["empty","new"]{fs::create_dir_all(src.join(name)).unwrap();}
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        fs::write(src.join("new/y"),b"incoming").unwrap();
+        let stamp=replace_stamp(&src.join("x")).unwrap();
+        let p=Progress::new("Move".into());
+        let plan=ReplacePlan::for_merge_operation(&src,&out,true,&p).unwrap();
+        let mut batch=stage_replacement(&plan,&p).unwrap();
+        create_merge_dirs(&plan,&mut batch).unwrap();
+        let x=plan.entries.iter().position(|e|e.target==dst.join("x")).unwrap();
+        let y=plan.entries.iter().position(|e|e.target==dst.join("new/y")).unwrap();
+        install_staged(&plan,&mut batch,x).unwrap();
+        fs::write(dst.join("new/y"),b"late").unwrap();
+        assert!(install_staged(&plan,&mut batch,y).is_err());
+        assert_eq!(rollback_staged(&plan,&mut batch),0);
+        assert_eq!(rollback_created(&plan,&mut batch),1);
+        assert_eq!(replace_stamp(&src.join("x")).as_ref(),Some(&stamp));
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert_eq!(fs::read(src.join("new/y")).unwrap(),b"incoming");
+        assert_eq!(fs::read(dst.join("new/y")).unwrap(),b"late");
+        assert!(!dst.join("empty").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn verified_directory_cleanup_refuses_replacement_and_nonempty_directory(){
+        let d=tmp("move-merge-dir-guard");
+        let original=d.join("original");let renamed=d.join("renamed");
+        fs::create_dir(&original).unwrap();
+        let id=queue_dir(&original).unwrap();
+        fs::rename(&original,&renamed).unwrap();
+        fs::create_dir(&original).unwrap();
+        assert!(!remove_verified_empty_dir(&original,&id));
+        assert!(original.is_dir()&&renamed.is_dir());
+        let current=queue_dir(&original).unwrap();
+        fs::write(original.join("keep"),b"keep").unwrap();
+        assert!(!remove_verified_empty_dir(&original,&current));
+        assert_eq!(fs::read(original.join("keep")).unwrap(),b"keep");
+        fs::remove_file(original.join("keep")).unwrap();
+        assert!(remove_verified_empty_dir(&original,&current));
+        assert!(destination_free(&original));
+        assert!(renamed.is_dir());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_move_merge_cancel_before_rename_preserves_both_trees(){
+        let d=tmp("move-merge-cancel");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Move".into());
+        let plan=ReplacePlan::for_merge_operation(&src,&out,true,&p).unwrap();
+        p.cancel.store(true,Relaxed);
+        assert!(replace_files(&plan,&p).is_err());
+        assert_eq!(fs::read(src.join("x")).unwrap(),b"new");
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert!(src.join("empty").is_dir()&&!dst.join("empty").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_replaces_only_selected_and_keeps_nested_names_distinct(){
+        let d=tmp("merge-select");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for root in [&src,&dst]{for name in ["a","b"]{fs::create_dir_all(root.join(name)).unwrap();}}
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::create_dir_all(src.join("newdir")).unwrap();
+        fs::write(src.join("a/same.txt"),b"new a").unwrap();
+        fs::write(src.join("b/same.txt"),b"new b").unwrap();
+        fs::write(dst.join("a/same.txt"),b"old a").unwrap();
+        fs::write(dst.join("b/same.txt"),b"old b").unwrap();
+        fs::write(src.join("new.txt"),b"new root").unwrap();
+        fs::write(src.join("newdir/leaf.txt"),b"new leaf").unwrap();
+        fs::write(dst.join("unrelated"),b"other").unwrap();
+        let p=Progress::new("Copy".into());
+        let mut plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        let conflicts=plan.merge_conflicts();
+        assert_eq!(conflicts.len(),2);
+        assert_eq!(plan.folder.as_ref().unwrap().create_dirs.len(),2);
+        let choices:Vec<_>=conflicts.iter().map(|c|Path::new(&c.relative)==Path::new("a/same.txt")).collect();
+        assert_eq!(choices.iter().filter(|&&x|x).count(),1);
+        assert!(plan.select_merge(&choices));
+        let index=plan.entries.iter().position(|e|e.target==dst.join("a/same.txt")).unwrap();
+        let backup=replace_files(&plan,&p).unwrap();
+        assert_eq!(p.files.load(Relaxed),3);
+        assert_eq!(fs::read(backup.join(format!("{:04}.file",index+1))).unwrap(),b"old a");
+        assert_eq!(fs::read(dst.join("a/same.txt")).unwrap(),b"new a");
+        assert_eq!(fs::read(dst.join("b/same.txt")).unwrap(),b"old b");
+        assert_eq!(fs::read(dst.join("new.txt")).unwrap(),b"new root");
+        assert_eq!(fs::read(dst.join("newdir/leaf.txt")).unwrap(),b"new leaf");
+        assert_eq!(fs::read(dst.join("unrelated")).unwrap(),b"other");
+        assert!(dst.join("empty").is_dir());
+        assert_eq!(fs::read(src.join("b/same.txt")).unwrap(),b"new b");
+        let note=fs::read_to_string(backup.parent().unwrap().join("Recovery plan.txt")).unwrap();
+        assert!(note.contains(&dst.join("a").join("same.txt").display().to_string()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_backs_up_duplicate_leaf_names_separately(){
+        let d=tmp("merge-dupe");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for root in [&src,&dst]{for name in ["a","b"]{fs::create_dir_all(root.join(name)).unwrap();}}
+        for name in ["a","b"]{
+            fs::write(src.join(name).join("same"),format!("new {name}")).unwrap();
+            fs::write(dst.join(name).join("same"),format!("old {name}")).unwrap();
+        }
+        let p=Progress::new("Copy".into());
+        let mut plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        assert!(plan.select_merge(&[true,true]));
+        let backup=replace_files(&plan,&p).unwrap();
+        for (i,entry) in plan.entries.iter().enumerate(){
+            let name=entry.target.parent().unwrap().file_name().unwrap().to_string_lossy();
+            assert_eq!(fs::read_to_string(backup.join(format!("{:04}.file",i+1))).unwrap(),format!("old {name}"));
+            assert_eq!(fs::read_to_string(&entry.target).unwrap(),format!("new {name}"));
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_refuses_type_collision_and_overlapping_roots(){
+        let d=tmp("merge-reject");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(&src).unwrap();fs::create_dir_all(dst.join("x")).unwrap();
+        fs::write(src.join("x"),b"file").unwrap();
+        let p=Progress::new("Copy".into());
+        assert!(ReplacePlan::for_merge(&src,&out,&p).is_none());
+        assert!(ReplacePlan::for_merge(&src,src.parent().unwrap(),&p).is_none());
+        assert!(dst.join("x").is_dir());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_refuses_late_source_and_destination_directory(){
+        let d=tmp("merge-late");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("future")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Copy".into());
+        let plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        fs::write(src.join("late"),b"late source").unwrap();
+        assert!(replace_files(&plan,&p).is_err());
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        let plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        fs::create_dir(dst.join("future")).unwrap();
+        fs::write(dst.join("future/arrival"),b"late destination").unwrap();
+        assert!(replace_files(&plan,&p).is_err());
+        assert_eq!(fs::read(dst.join("future/arrival")).unwrap(),b"late destination");
+        assert!(!dst.join("late").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_rolls_back_files_and_only_empty_created_dirs(){
+        let d=tmp("merge-rollback");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        for name in ["empty","new"]{fs::create_dir_all(src.join(name)).unwrap();}
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        fs::write(src.join("new/y"),b"incoming").unwrap();
+        let p=Progress::new("Copy".into());
+        let plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        let mut batch=stage_replacement(&plan,&p).unwrap();
+        create_merge_dirs(&plan,&mut batch).unwrap();
+        let x=plan.entries.iter().position(|e|e.target==dst.join("x")).unwrap();
+        let y=plan.entries.iter().position(|e|e.target==dst.join("new/y")).unwrap();
+        install_staged(&plan,&mut batch,x).unwrap();
+        fs::write(dst.join("new/y"),b"late").unwrap();
+        assert!(install_staged(&plan,&mut batch,y).is_err());
+        assert_eq!(rollback_staged(&plan,&mut batch),0);
+        assert_eq!(rollback_created(&plan,&mut batch),1);
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert_eq!(fs::read(dst.join("new/y")).unwrap(),b"late");
+        assert!(!dst.join("empty").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn folder_merge_cancel_leaves_existing_and_source_untouched(){
+        let d=tmp("merge-cancel");
+        let src=d.join("src/Tree");let out=d.join("out");let dst=out.join("Tree");
+        fs::create_dir_all(src.join("empty")).unwrap();fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("x"),b"new").unwrap();fs::write(dst.join("x"),b"old").unwrap();
+        let p=Progress::new("Copy".into());
+        let plan=ReplacePlan::for_merge(&src,&out,&p).unwrap();
+        p.cancel.store(true,Relaxed);
+        assert!(replace_files(&plan,&p).is_err());
+        assert_eq!(fs::read(dst.join("x")).unwrap(),b"old");
+        assert_eq!(fs::read(src.join("x")).unwrap(),b"new");
+        assert!(!dst.join("empty").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn batch_replace_stages_all_conflicts_and_new_names(){
+        let d=tmp("replace-batch");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let names=["one.txt","two.txt","three.txt"];
+        let from:Vec<_>=names.iter().map(|n|d.join(n)).collect();
+        for (i,path) in from.iter().enumerate(){fs::write(path,format!("new {i}")).unwrap();}
+        fs::write(out.join(names[0]),b"old one").unwrap();
+        fs::write(out.join(names[1]),b"old two").unwrap();
+        let plan=ReplacePlan::new(&from,&out,false).unwrap();
+        assert_eq!(plan.conflicts(),2);
+        let progress=Progress::new("Copy".into());
+        let previous=replace_files(&plan,&progress).unwrap();
+        assert_eq!(progress.files.load(Relaxed),3);
+        assert_eq!(fs::read(previous.join(names[0])).unwrap(),b"old one");
+        assert_eq!(fs::read(previous.join(names[1])).unwrap(),b"old two");
+        assert!(!previous.join(names[2]).exists());
+        for (i,path) in from.iter().enumerate(){
+            assert_eq!(fs::read_to_string(path).unwrap(),format!("new {i}"));
+            assert_eq!(fs::read_to_string(out.join(names[i])).unwrap(),format!("new {i}"));
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn batch_replacement_reserves_recovery_outside_all_planned_names(){
+        let d=tmp("replace-batch-recovery");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt"),d.join("WinRust replacement backup"),d.join("WinRust replacement backup (2)")];
+        for path in &from{fs::write(path,b"new").unwrap();}
+        fs::write(out.join("a.txt"),b"old").unwrap();
+        let plan=ReplacePlan::new(&from,&out,false).unwrap();
+        let previous=replace_files(&plan,&Progress::new("Copy".into())).unwrap();
+        assert_eq!(previous.parent().unwrap(),out.join("WinRust replacement backup (3)"));
+        assert_eq!(fs::read(out.join("WinRust replacement backup")).unwrap(),b"new");
+        assert_eq!(fs::read(out.join("WinRust replacement backup (2)")).unwrap(),b"new");
+        assert_eq!(fs::read(previous.join("a.txt")).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn batch_replace_refuses_duplicate_and_folder_names(){
+        let d=tmp("replace-batch-reject");
+        let a=d.join("a");let b=d.join("b");let out=d.join("out");
+        for p in [&a,&b,&out]{fs::create_dir(p).unwrap();}
+        fs::write(a.join("x.txt"),b"a").unwrap();fs::write(b.join("X.txt"),b"b").unwrap();
+        fs::write(out.join("x.txt"),b"old").unwrap();
+        assert!(ReplacePlan::new(&[a.join("x.txt"),b.join("X.txt")],&out,false).is_none());
+        assert!(ReplacePlan::new(&[a.join("x.txt"),b],&out,false).is_none());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn batch_replace_rolls_back_completed_item_without_touching_late_arrival(){
+        let d=tmp("replace-batch-rollback");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let from=[d.join("a.txt"),d.join("b.txt")];
+        fs::write(&from[0],b"new a").unwrap();fs::write(&from[1],b"new b").unwrap();
+        fs::write(out.join("a.txt"),b"old a").unwrap();
+        let plan=ReplacePlan::new(&from,&out,false).unwrap();
+        let p=Progress::new("Copy".into());
+        let mut batch=stage_replacement(&plan,&p).unwrap();
+        install_staged(&plan,&mut batch,0).unwrap();
+        fs::write(out.join("b.txt"),b"late arrival").unwrap();
+        assert!(install_staged(&plan,&mut batch,1).is_err());
+        assert_eq!(rollback_staged(&plan,&mut batch),0);
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"old a");
+        assert_eq!(fs::read(out.join("b.txt")).unwrap(),b"late arrival");
+        assert_eq!(fs::read(batch.incoming_dir.join("a.txt")).unwrap(),b"new a");
+        assert_eq!(fs::read(batch.incoming_dir.join("b.txt")).unwrap(),b"new b");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn batch_rollback_preserves_externally_changed_installed_file_and_backup(){
+        let d=tmp("replace-batch-external");
+        let out=d.join("out");fs::create_dir(&out).unwrap();
+        let source=d.join("a.txt");fs::write(&source,b"new").unwrap();
+        fs::write(out.join("a.txt"),b"old").unwrap();
+        let plan=ReplacePlan::new(&[source],&out,false).unwrap();
+        let mut batch=stage_replacement(&plan,&Progress::new("Copy".into())).unwrap();
+        install_staged(&plan,&mut batch,0).unwrap();
+        fs::write(out.join("a.txt"),b"externally changed").unwrap();
+        assert_eq!(rollback_staged(&plan,&mut batch),1);
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(),b"externally changed");
+        assert_eq!(fs::read(batch.previous_dir.join("a.txt")).unwrap(),b"old");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn copies_a_tree_and_moves_it() {
         let d = tmp("copy");
         tree(&d);
@@ -745,6 +3015,7 @@ mod tests {
         copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(String::new())).unwrap();
         assert!(d.join("dst/src (2)/a/two.bin").is_file() && !d.join("src").exists());
         assert!(!can_fast_copy(&[d.join("dst")], &d.join("dst/src")), "into itself");
+        assert!(!can_fast_copy(&[d.join("dst")], &d.join("DST/SRC")), "case aliases are not safe copy destinations");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1155,5 +3426,73 @@ mod shell_transfer_tests {
         assert!(crate::sh::transfer_with_progress(0,std::slice::from_ref(&cancelled),&dst,true,p).is_err());
         assert!(cancelled.exists());
         assert!(!dst.join("cancelled.txt").exists());
+    }
+}
+
+
+#[cfg(test)]
+mod queue_tests{
+    use super::*;
+    fn spec(label:&str)->JobSpec{JobSpec{owner:0,what:label.into(),cut:None,work:Box::new(|_|Ok(())),queued:false}}
+    #[test]
+    fn scheduler_serializes_only_explicitly_safe_jobs(){
+        let mut q=Scheduler::default();
+        assert!(matches!(q.admit(spec("first"),false),Admission::Start(_)));
+        assert!(matches!(q.admit(spec("delete"),false),Admission::Rejected));
+        assert!(matches!(q.admit(spec("second"),true),Admission::Queued(1)));
+        assert!(matches!(q.admit(spec("third"),true),Admission::Queued(2)));
+        let mut cut=spec("cut");
+        cut.cut=Some((vec![],1));
+        assert!(matches!(q.admit(cut,true),Admission::Rejected));
+        let next=q.complete().unwrap();assert_eq!(next.what,"second");assert!(next.queued&&q.running);
+        assert_eq!(q.complete().unwrap().what,"third");assert!(q.running);
+        assert!(q.complete().is_none());assert!(!q.running);
+    }
+    #[test]
+    fn scheduler_lists_waiting_labels_in_run_order(){
+        let mut q=Scheduler::default();
+        assert!(q.labels(3).is_empty());
+        assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
+        assert!(q.labels(3).is_empty());
+        for name in ["one","two","three"]{assert!(matches!(q.admit(spec(name),true),Admission::Queued(_)));}
+        assert_eq!(q.labels(2),vec!["one","two"]);
+        assert_eq!(q.labels(9),vec!["one","two","three"]);
+        assert_eq!(q.complete().unwrap().what,"one");
+        assert_eq!(q.labels(9),vec!["two","three"]);
+    }
+    #[test]
+    fn scheduler_drops_only_the_next_waiting_job(){
+        let mut q=Scheduler::default();
+        assert!(q.drop_first().is_none());
+        assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
+        assert!(q.drop_first().is_none()&&q.running);
+        for name in ["one","two"]{assert!(matches!(q.admit(spec(name),true),Admission::Queued(_)));}
+        assert_eq!(q.drop_first().unwrap().what,"one");
+        assert_eq!(q.labels(9),vec!["two"]);assert!(q.running);
+        assert_eq!(q.complete().unwrap().what,"two");
+    }
+    #[test]
+    fn scheduler_caps_and_can_clear_waiting_copies(){
+        let mut q=Scheduler::default();
+        assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
+        for i in 1..=QUEUE_LIMIT{assert!(matches!(q.admit(spec("copy"),true),Admission::Queued(n) if n==i));}
+        assert!(matches!(q.admit(spec("excess"),true),Admission::Rejected));
+        q.pending.clear();assert!(q.running);
+        assert!(q.complete().is_none());assert!(!q.running);
+    }
+    #[test]
+    fn queued_copy_rejects_changed_file_or_directory(){
+        let root=std::env::temp_dir().join(format!("wr-queue-guard-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let dest=root.join("dest");fs::create_dir_all(&dest).unwrap();
+        let source=root.join("source.txt");fs::write(&source,b"old").unwrap();
+        let guard=QueueGuard::capture(std::slice::from_ref(&source),&dest).unwrap();
+        assert!(guard.unchanged(&dest));
+        fs::write(&source,b"changed content").unwrap();assert!(!guard.unchanged(&dest));
+        let guard=QueueGuard::capture(std::slice::from_ref(&source),&dest).unwrap();
+        fs::rename(&dest,root.join("previous")).unwrap();fs::create_dir(&dest).unwrap();
+        assert!(!guard.unchanged(&dest));
+        assert!(QueueGuard::capture(std::slice::from_ref(&dest),&dest).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 }

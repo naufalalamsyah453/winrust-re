@@ -21,7 +21,7 @@ use winrust_common::style::{self, Side, pal};
 use super::anim::{self, CubicBezier, EASE, EXIT, SNAP, SPRING};
 use super::gfx::{Align, Canvas, Font, Gfx, Picture, Rect, Rgba};
 use super::icons;
-use super::menu::{DANGER, Item as BarItem};
+use super::menu::DANGER;
 use super::panel::{Along, Button, Content, Cx, Dir, Entry, Exit, Frame, Id, Look, Mods, Origin, Place, Pose, Rise, Shadow};
 use super::search_panel as find;
 use super::taskview::{self, Desk};
@@ -218,9 +218,19 @@ struct Drag {
     over: Option<Drop>,
 }
 
+/// A power choice is data until the user deliberately selects its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerAction {
+    Lock,
+    Sleep,
+    Restart,
+    Shutdown,
+}
+
 /// A choice of the launcher's own menu.
 #[derive(Clone)]
 enum Act {
+    Power(PowerAction),
     Open(App),
     Admin(App),
     Reveal(App),
@@ -277,6 +287,7 @@ impl MenuRow {
 /// What the menu was opened on: it is built again from this after a tick, with the new ticks in it.
 #[derive(Clone)]
 enum MenuOf {
+    Power,
     App(App, Option<usize>),
     /// An app found by the search box: the flat menu of the search (as administrator, the file's place, the pin, the tabs).
     Hit(App),

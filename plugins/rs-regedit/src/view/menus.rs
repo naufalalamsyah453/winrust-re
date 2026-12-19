@@ -57,11 +57,7 @@ impl View {
                 self.refresh();
                 toast(cx, texts::refreshed());
             }
-            C_IMPORT => {
-                if let Some(f) = shell::open_reg(cx.hwnd) {
-                    self.ask_import(&f);
-                }
-            }
+            C_IMPORT => self.open_import(cx),
             C_EXPORT => self.export(cx),
             C_BAKS => self.dlg = Some(Dlg::Backups),
             C_MODIFY => {

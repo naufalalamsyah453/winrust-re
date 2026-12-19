@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use winrust_common::{reg,wide};
 use winrust_ui::{anim::now_ms,core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},field,field_model::{Ev,TextField},look},window::{Options,run as run_window,quit}};
 type Rows=Vec<(String,String)>;
-const TABS:[&str;5]=["Computer name","Hardware","Advanced","System protection","Remote"];
+const TABS:[&str;5]=["Computer name","Hardware","Advanced","System protection","Remote access"];
+const NAV:[&str;5]=["Computer","Hardware","Advanced","Protection","Remote"];
+const TAB_HELP:[&str;5]=["Identify this PC and change its name.","Review the devices and hardware in this PC.","Review performance settings and edit environment variables.","Review restore policy and request a restore point.","Review settings for connecting to this PC from another device."];
 const KEYS:[&str;5]=["computer","hardware","advanced","protection","remote"];
 const TAB:Id=40; const CLOSE:Id=10;const COPY:Id=11;const REFRESH:Id=12;const ADMIN:Id=13;
 const ACTION:Id=14;const ENV:Id=15;const BACK:Id=16;const USER:Id=17;const SYSTEM:Id=18;
@@ -18,6 +20,9 @@ fn row(k:&str,v:impl Into<String>)->(String,String){(k.into(),v.into())}
 fn text(k:&str,n:&str)->String{reg::get_text(k,n).unwrap_or("Unavailable".into())}
 fn dword(k:&str,n:&str)->String{reg::get_dword(k,n).map_or("Not configured".into(),|v|v.to_string())}
 fn flag(k:&str,n:&str,on:u32)->String{reg::get_dword(k,n).map_or("Not configured".into(),|v|if v==on{"Enabled".into()}else{"Disabled".into()})}
+fn restriction(value:Option<u32>)->String{
+    match value{Some(1)=>"Blocked by policy".into(),Some(0)=>"Not blocked by this policy".into(),None=>"No policy value".into(),Some(n)=>format!("Unknown policy value ({n})")}
+}
 fn multi(k:&str,n:&str)->String{
     reg::values(k).into_iter().find(|(name,_,_)|name.eq_ignore_ascii_case(n)).map(|(_,ty,b)|{
         if ty==7{let w:Vec<u16>=b.chunks_exact(2).map(|c|u16::from_le_bytes([c[0],c[1]])).collect();String::from_utf16_lossy(&w).split('\0').filter(|s|!s.is_empty()).collect::<Vec<_>>().join("; ")}
@@ -102,9 +107,9 @@ impl SystemProps{
         self.rows=match self.tab{
             0=>{let a=crate::sysx::about_info();vec![row("Computer name",computer()),row("Membership",membership()),row("Pending name",a.pc_pending.unwrap_or("No pending rename".into())),row("Windows edition",text(NT,"ProductName")),row("Version",text(NT,"DisplayVersion")),row("OS build",a.build),row("System type",a.sys_type)]},
             1=>{let a=crate::sysx::about_info();vec![row("Processor",a.cpu),row("Installed memory",a.ram),row("System type",a.sys_type),row("Graphics adapters",a.gpus.join(", ")),row("WinRust version",a.winrust)]},
-            2=>vec![row("Visual effects mode",match reg::get_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects","VisualFXSetting"){Some(1)=>"Best appearance",Some(2)=>"Best performance",Some(3)=>"Custom",_=>"Windows chooses / not configured"}),row("Paging files",multi(MM,"PagingFiles")),row("Processor scheduling",dword(r"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl","Win32PrioritySeparation")),row("Crash dump setting",dword(r"HKLM\SYSTEM\CurrentControlSet\Control\CrashControl","CrashDumpEnabled")),row("User profile",std::env::var("USERPROFILE").unwrap_or_default()),row("Environment","Edit user or system variables below.")],
-            3=>vec![row("System drive",std::env::var("SystemDrive").unwrap_or_default()),row("Restore disabled by policy",flag(r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore","DisableSR",1)),row("Configuration disabled by policy",flag(r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore","DisableConfig",1)),row("Restore point frequency (minutes)",dword(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore","SystemRestorePointCreationFrequency")),row("Protection status","Per-volume status and existing restore points are not enumerated.")],
-            _=>vec![row("Remote Desktop setting",flag(TS,"fDenyTSConnections",0)),row("Network Level Authentication",flag(&format!(r"{TS}\WinStations\RDP-Tcp"),"UserAuthentication",1)),row("RDP port",dword(&format!(r"{TS}\WinStations\RDP-Tcp"),"PortNumber")),row("Remote Assistance setting",flag(&format!(r"{TS}\Remote Assistance"),"fAllowToGetHelp",1)),row("Windows edition",text(NT,"ProductName")),row("Note","These registry settings do not prove firewall reachability or edition support.")],
+            2=>vec![row("Visual effects mode",match reg::get_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects","VisualFXSetting"){Some(1)=>"Best appearance",Some(2)=>"Best performance",Some(3)=>"Custom",_=>"Windows chooses / not configured"}),row("Paging files",multi(MM,"PagingFiles")),row("Processor scheduling (raw)",dword(r"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl","Win32PrioritySeparation")),row("Crash dump setting (raw)",dword(r"HKLM\SYSTEM\CurrentControlSet\Control\CrashControl","CrashDumpEnabled")),row("User profile",std::env::var("USERPROFILE").unwrap_or_default()),row("Environment","Edit user or system variables below.")],
+            3=>vec![row("System drive",std::env::var("SystemDrive").unwrap_or_default()),row("System Restore policy",restriction(reg::get_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore","DisableSR"))),row("Protection settings policy",restriction(reg::get_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore","DisableConfig"))),row("Restore interval (min)",dword(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore","SystemRestorePointCreationFrequency")),row("Volume protection","Not checked; restore points not listed.")],
+            _=>vec![row("Allow Remote Desktop",flag(TS,"fDenyTSConnections",0)),row("Sign-in before session (NLA)",flag(&format!(r"{TS}\WinStations\RDP-Tcp"),"UserAuthentication",1)),row("RDP port",dword(&format!(r"{TS}\WinStations\RDP-Tcp"),"PortNumber")),row("Allow Remote Assistance",flag(&format!(r"{TS}\Remote Assistance"),"fAllowToGetHelp",1)),row("Windows edition",text(NT,"ProductName")),row("Note","These registry settings do not prove firewall reachability or edition support.")],
         };
         if self.env{self.vars=vars(self.system);self.page=self.page.min(self.vars.len().div_ceil(PAGE).max(1)-1)}
     }
@@ -116,9 +121,10 @@ impl SystemProps{
     }
     fn paint_env(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>,w:f32,h:f32){
         button(c,f,BACK,Rect::new(20.0,60.0,88.0,32.0),"Back",Kind::Quiet);
-        c.text_fit("Environment variables",Rect::new(120.0,60.0,w-140.0,32.0),Font::new(20.0,600),look::T1,Align::Start);
+        c.text_fit("Environment variables",Rect::new(120.0,52.0,w-140.0,28.0),Font::new(20.0,600),look::T1,Align::Start);
+        c.text_fit(if self.system{"Applies to all users; administrator access required."}else{"Applies to your Windows account."},Rect::new(120.0,80.0,w-140.0,20.0),Font::new(12.0,400),look::T2,Align::Start);
         button(c,f,USER,Rect::new(20.0,102.0,150.0,32.0),"Current user",if !self.system{Kind::Accent}else{Kind::Quiet});
-        button(c,f,SYSTEM,Rect::new(178.0,102.0,150.0,32.0),"System",if self.system{Kind::Accent}else{Kind::Quiet});
+        button(c,f,SYSTEM,Rect::new(178.0,102.0,150.0,32.0),"All users",if self.system{Kind::Accent}else{Kind::Quiet});
         if self.system&&!winrust_common::proc::elevated(){button(c,f,ADMIN,Rect::new(w-166.0,102.0,146.0,32.0),"Run as admin",Kind::Quiet);}
         c.fill(Rect::new(16.0,148.0,w-32.0,196.0),12.0,look::CARD);
         for(i,v)in self.vars.iter().skip(self.page*PAGE).take(PAGE).enumerate(){
@@ -131,12 +137,14 @@ impl SystemProps{
         button(c,f,PREV,Rect::new(20.0,350.0,80.0,28.0),"Previous",Kind::Quiet);
         button(c,f,NEXT,Rect::new(w-100.0,350.0,80.0,28.0),"Next",Kind::Quiet);
         c.text_fit(&format!("{} / {}",self.page+1,pages),Rect::new(110.0,350.0,w-220.0,28.0),look::BODY,look::T2,Align::Center);
-        field::field(c,f,NAME,Rect::new(20.0,390.0,w-40.0,34.0),&mut self.name,"Variable name");
-        field::field(c,f,VALUE,Rect::new(20.0,432.0,w-40.0,34.0),&mut self.value,"Variable value");
-        button(c,f,TYPE,Rect::new(20.0,478.0,160.0,32.0),if self.expand{"REG_EXPAND_SZ"}else{"REG_SZ"},Kind::Quiet);
+        c.text_fit("Name",Rect::new(20.0,390.0,90.0,34.0),look::BODY,look::T2,Align::Start);
+        field::field(c,f,NAME,Rect::new(110.0,390.0,w-130.0,34.0),&mut self.name,"Variable name");
+        c.text_fit("Value",Rect::new(20.0,432.0,90.0,34.0),look::BODY,look::T2,Align::Start);
+        field::field(c,f,VALUE,Rect::new(110.0,432.0,w-130.0,34.0),&mut self.value,"Variable value");
+        button(c,f,TYPE,Rect::new(20.0,478.0,160.0,32.0),if self.expand{"Expand %variables%"}else{"Literal text"},Kind::Quiet);
         button(c,f,DELETE,Rect::new(188.0,478.0,140.0,32.0),if self.delete_confirm.is_some(){"Confirm delete"}else{"Delete"},Kind::Quiet);
         button(c,f,SAVE,Rect::new(w-120.0,478.0,100.0,32.0),"Save",Kind::Accent);
-        c.text_fit("Changes may require a new sign-in.",Rect::new(20.0,h-47.0,w-140.0,30.0),Font::new(12.0,400),look::T2,Align::Start);
+        c.text_fit("Select a variable above to edit. Changes may require sign-in again.",Rect::new(20.0,h-47.0,w-140.0,30.0),Font::new(12.0,400),look::T2,Align::Start);
         button(c,f,CLOSE,Rect::new(w-112.0,h-48.0,92.0,32.0),"Close",Kind::Quiet);
     }
 }
@@ -151,9 +159,10 @@ impl App for SystemProps{
         let head=Rect::new(0.0,0.0,w,46.0);c.fill(head,0.0,look::MENU_SOLID);
         c.text_fit("System Properties",Rect::new(20.0,0.0,w-40.0,46.0),look::BODY,look::T1,Align::Start);
         if self.env{self.paint_env(c,f,w,h);return}
-        c.text_fit(TABS[self.tab],Rect::new(20.0,54.0,w-40.0,38.0),Font::new(22.0,600),look::T1,Align::Start);
+        c.text_fit(TABS[self.tab],Rect::new(20.0,48.0,w-40.0,28.0),Font::new(22.0,600),look::T1,Align::Start);
+        c.text_fit(TAB_HELP[self.tab],Rect::new(20.0,76.0,w-40.0,21.0),look::BODY,look::T2,Align::Start);
         let tw=(w-40.0)/5.0;
-        for(i,n)in TABS.iter().enumerate(){button(c,f,TAB+i as Id,Rect::new(20.0+i as f32*tw,98.0,tw-4.0,34.0),n,if self.tab==i{Kind::Accent}else{Kind::Quiet});}
+        for(i,n)in NAV.iter().enumerate(){button(c,f,TAB+i as Id,Rect::new(20.0+i as f32*tw,98.0,tw-4.0,34.0),n,if self.tab==i{Kind::Accent}else{Kind::Quiet});}
         c.fill(Rect::new(16.0,144.0,w-32.0,292.0),12.0,look::CARD);
         for(i,(k,v))in self.rows.iter().enumerate(){
             let y=152.0+i as f32*39.0;let kw=(w*0.35).min(218.0);
@@ -164,11 +173,12 @@ impl App for SystemProps{
             0=>{
                 field::field(c,f,NAME,Rect::new(20.0,448.0,w-202.0,34.0),&mut self.rename,"Computer name");
                 button(c,f,ACTION,Rect::new(w-174.0,448.0,154.0,34.0),"Rename computer",Kind::Accent);
+                if !winrust_common::proc::elevated(){c.text_fit("Administrator access is required to rename this PC.",Rect::new(20.0,485.0,w-40.0,24.0),Font::new(12.0,400),look::T2,Align::Start);}
             }
             1=>{button(c,f,ACTION,Rect::new(20.0,448.0,158.0,34.0),"Device Manager",Kind::Accent);}
             2=>{button(c,f,ENV,Rect::new(20.0,448.0,206.0,34.0),"Environment variables",Kind::Accent);}
-            3=>{if !self.restoring{button(c,f,ACTION,Rect::new(20.0,448.0,186.0,34.0),"Create restore point",Kind::Accent);}else{c.text_fit("Requesting restore point…",Rect::new(20.0,448.0,w-40.0,34.0),look::BODY,look::T2,Align::Start);}}
-            _=>{}
+            3=>{if !self.restoring{button(c,f,ACTION,Rect::new(20.0,448.0,186.0,34.0),"Create restore point",Kind::Accent);if !winrust_common::proc::elevated(){c.text_fit("Administrator access is required.",Rect::new(218.0,448.0,w-238.0,34.0),Font::new(12.0,400),look::T2,Align::Start);}}else{c.text_fit("Requesting restore point…",Rect::new(20.0,448.0,w-40.0,34.0),look::BODY,look::T2,Align::Start);}}
+            _=>{c.text_fit("Remote settings shown here are read-only.",Rect::new(20.0,448.0,w-40.0,34.0),look::BODY,look::T2,Align::Start);}
         }
         button(c,f,COPY,Rect::new(20.0,h-48.0,110.0,32.0),"Copy details",Kind::Quiet);
         button(c,f,REFRESH,Rect::new(138.0,h-48.0,92.0,32.0),"Refresh",Kind::Quiet);
@@ -226,3 +236,12 @@ impl App for SystemProps{
 }
 pub fn run(key:&str){let code=run_window(Box::new(SystemProps::new(key)),Options{class:"WinRustSystemProperties",size:(720.0,590.0),icon:1,place_file:None});quit(code as u32);}
 #[cfg(test)]mod tests{use super::*;#[test]fn env_names_validated(){assert!(valid_var("JAVA_HOME"));assert!(!valid_var(""));assert!(!valid_var("A=B"));assert!(!valid_var("a\\b"));}}
+
+#[cfg(test)]
+#[test]
+fn restore_restriction_labels_do_not_claim_protection_enabled(){
+    assert_eq!(restriction(Some(1)),"Blocked by policy");
+    assert_eq!(restriction(Some(0)),"Not blocked by this policy");
+    assert_eq!(restriction(None),"No policy value");
+    assert_eq!(restriction(Some(2)),"Unknown policy value (2)");
+}

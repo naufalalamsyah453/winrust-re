@@ -14,22 +14,7 @@ use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, ReplaceFileW};
 use winrust_common::wide_os;
 
-/// Files up to this size are opened.
-pub const LIMIT: u64 = 50 << 20;
-
-/// What a file looked like when it was read or written; another one means another program changed it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    pub size: u64,
-    /// The last write, in Windows' units of 100 ns.
-    pub time: u64,
-}
-
-impl Stamp {
-    pub fn of(p: &Path) -> Option<Stamp> {
-        std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| Stamp { size: m.file_size(), time: m.last_write_time() })
-    }
-}
+pub use winrust_common::guarded_save::{LIMIT, SaveTarget, Stamp};
 
 #[derive(Debug)]
 pub enum OpenError {
@@ -185,15 +170,21 @@ fn replace(target: &Path, tmp: &Path, fail: Fail) -> bool {
 fn in_place(target: &Path, data: &[u8], fail: bool) -> io::Result<()> {
     let old = std::fs::read(target)?;
     let mut f = OpenOptions::new().write(true).open(target)?;
-    // the room is taken before a byte is changed: a full disk is found out here
+    write_existing(&mut f,&old,data,fail)
+}
+
+/// Writes to the already-open object; reports an incomplete rollback with
+/// the original write failure instead of falsely claiming it succeeded.
+fn write_existing(f:&mut File,old:&[u8],data:&[u8],fail:bool)->io::Result<()>{
     if data.len() > old.len() {
         f.set_len(data.len() as u64).inspect_err(|_| {
             let _ = f.set_len(old.len() as u64);
         })?;
     }
-    let done = write_all(&mut f, data, fail).and_then(|()| f.set_len(data.len() as u64)).and_then(|()| f.sync_all());
+    let done = write_all(f, data, fail).and_then(|()| f.set_len(data.len() as u64)).and_then(|()| f.sync_all());
     if let Err(e) = done {
-        let _ = f.rewind().and_then(|()| f.write_all(&old)).and_then(|()| f.set_len(old.len() as u64)).and_then(|()| f.sync_all());
+        let rollback=f.rewind().and_then(|()| f.write_all(old)).and_then(|()| f.set_len(old.len() as u64)).and_then(|()| f.sync_all());
+        if let Err(r)=rollback{return Err(io::Error::other(format!("Write failed ({e}); rollback failed ({r}).")))}
         return Err(e);
     }
     Ok(())
@@ -229,6 +220,36 @@ pub mod tests {
         unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide_os(p).as_ptr(), set) };
     }
 
+    #[test]
+    fn native_save_refuses_late_arrival_and_changed_target() {
+        let t=Tmp::new("guarded-save");
+        let path=t.0.join("a.txt");
+        let new=SaveTarget::capture(&path).unwrap();
+        assert!(matches!(new,SaveTarget::New(_)));
+        std::fs::write(&path,b"late").unwrap();
+        assert!(new.write(&path,b"new").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"late");
+        let original=SaveTarget::capture(&path).unwrap();
+        std::fs::write(&path,b"changed").unwrap();
+        assert!(original.write(&path,b"new").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"changed");
+        let expected=SaveTarget::capture(&path).unwrap();
+        std::fs::rename(&path,t.0.join("old.txt")).unwrap();
+        std::fs::write(&path,b"changed").unwrap();
+        assert!(expected.write(&path,b"new").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"changed");
+        let target=SaveTarget::capture(&path).unwrap();
+        target.write(&path,b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),b"new");
+        let path=t.0.join("new.txt");
+        SaveTarget::capture(&path).unwrap().write(&path,b"hello").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),b"hello");
+        let dir=t.0.join("destination");std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("new.txt");let target=SaveTarget::capture(&path).unwrap();
+        std::fs::rename(&dir,t.0.join("old-destination")).unwrap();std::fs::create_dir(&dir).unwrap();
+        assert!(target.write(&path,b"hello").is_err());assert!(!path.exists());
+    }
+    
     #[test]
     fn a_save_keeps_the_files_attributes_streams_and_creation_time() {
         let t = Tmp::new("keeps");

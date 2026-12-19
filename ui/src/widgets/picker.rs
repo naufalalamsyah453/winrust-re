@@ -1,0 +1,444 @@
+//! Shared themed filesystem picker, drawn in the caller's existing window.
+//! No shell namespace hooks, process-wide association changes or file writes.
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf, Prefix},
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+use crate::{
+    anim::now_ms,
+    frame::{Button, Cx, Frame, Id, Mods},
+    gfx::{Align, Canvas, Font, Rect},
+    widgets::{button::{button, Kind}, field, field_model::{Ev, TextField}, look},
+};
+
+const ADDRESS: Id = 230;
+const NAME: Id = 232;
+const GO: Id = 234;
+const HOME: Id = 235;
+const UP: Id = 236;
+const FILTER: Id = 237;
+const PREV: Id = 238;
+const NEXT: Id = 239;
+const ACCEPT: Id = 240;
+const CANCEL: Id = 241;
+const SYSTEM: Id = 242;
+const FIRST: Id = 250;
+const MAX_ENTRIES: usize = 8192;
+const MAX_SELECTION: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Open, Save, Folder }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Choice {
+    Cancel,
+    System,
+    Open(Vec<PathBuf>),
+    Save(PathBuf),
+    Folder(PathBuf),
+}
+
+#[derive(Debug)]
+struct Entry { name: std::ffi::OsString, dir: bool }
+
+struct Listing { dir: PathBuf, entries: Vec<Entry>, truncated: bool }
+
+/// Only normal drive paths are handled in the native browser. UNC, device
+/// namespaces and drive-relative paths stay in the explicit system fallback.
+fn drive_path(path: &Path) -> bool {
+    path.is_absolute() && matches!(path.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+/// No path separators, alternate streams, trailing ambiguous characters or
+/// DOS device aliases in an editable filename. Existing unusual Unicode
+/// names can be selected directly from the directory listing.
+fn valid_leaf(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(['.', ' '])
+        || name.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) { return false; }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        && !["COM", "LPT"].iter().any(|p| stem.strip_prefix(*p).is_some_and(|s|
+            matches!(s, "1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")))
+}
+fn leaf(name: &str, default_ext: Option<&str>) -> Option<PathBuf> {
+    if !valid_leaf(name) { return None; }
+    let mut path = PathBuf::from(name);
+    if let Some(ext) = default_ext.filter(|_| path.extension().is_none()) { path.set_extension(ext); }
+    Some(path)
+}
+#[cfg(test)]
+fn text_file(name: &std::ffi::OsStr) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+}
+fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| drive_path(p))
+        .or_else(|| std::env::current_dir().ok().filter(|p| drive_path(p)))
+        .unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+fn read_listing(dir: PathBuf) -> io::Result<Listing> {
+    if !drive_path(&dir) { return Err(io::Error::other("Use the system dialog for network or virtual locations.")); }
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for (n, item) in fs::read_dir(&dir)?.enumerate() {
+        if n == MAX_ENTRIES { truncated = true; break; }
+        let Ok(item) = item else { truncated=true; continue };
+        let Ok(ty) = item.file_type() else { truncated=true; continue };
+        if ty.is_dir() || ty.is_file() {
+            entries.push(Entry { name: item.file_name(), dir: ty.is_dir() });
+        }
+    }
+    entries.sort_by_cached_key(|e| (!e.dir, e.name.to_string_lossy().to_lowercase()));
+    Ok(Listing { dir, entries, truncated })
+}
+
+pub struct Picker {
+    mode: Mode,
+    dir: PathBuf,
+    address: TextField,
+    name: TextField,
+    entries: Vec<Entry>,
+    visible: Vec<usize>,
+    chosen: Vec<usize>,
+    txt: bool,
+    filter_name: &'static str,
+    title: &'static str,
+    default_ext: &'static str,
+    extensions: &'static [&'static str],
+    multiple: bool,
+    page: usize,
+    rows: usize,
+    pending: Option<Receiver<io::Result<Listing>>>,
+    ready: bool,
+    truncated: bool,
+    error: String,
+}
+impl Picker {
+    pub fn new(mode: Mode, near: Option<&Path>, suggested: Option<&Path>, cx: &mut Cx) -> Self {
+        let dir = near.and_then(Path::parent).filter(|p| drive_path(p)).map(Path::to_owned).unwrap_or_else(home);
+        let mut name = TextField::new();
+        let txt = mode == Mode::Save && suggested.is_none_or(|p| p.extension().is_none_or(|e| e.eq_ignore_ascii_case("txt")));
+        if let Some(n) = suggested.and_then(Path::file_name) { name.set_text(&n.to_string_lossy()); }
+        let mut s = Self { mode, dir: dir.clone(), address: TextField::new(), name,
+            entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
+            filter_name: "Text (*.txt)", title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }, default_ext: "txt", extensions: &["txt"], multiple: true,
+            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new() };
+        s.navigate(dir, cx);
+        cx.focus(if mode == Mode::Save { NAME } else { ADDRESS });
+        s
+    }
+    pub fn open_images(near:Option<&Path>,extensions:&'static [&'static str],cx:&mut Cx)->Self{
+        Self::open_filtered(near, "Open picture", "Pictures", extensions, cx)
+    }
+    pub fn open_filtered(near: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], cx: &mut Cx) -> Self {
+        let mut s = Self::new(Mode::Open, near, None, cx);
+        s.title=title; s.filter_name=label; s.extensions=extensions; s.txt=true; s.multiple=false; s.refilter(); s
+    }
+    pub fn save_filtered(near: Option<&Path>, suggested: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], default_ext: &'static str, cx: &mut Cx) -> Self {
+        let mut s = Self::new(Mode::Save, near, suggested, cx);
+        s.title=title; s.filter_name=label; s.extensions=extensions; s.default_ext=default_ext; s.txt=true; s.multiple=false; s.refilter(); s
+    }
+    pub fn mode(&self)->Mode{self.mode}
+    pub fn title(&self) -> &'static str { self.title }
+    fn navigate(&mut self, dir: PathBuf, cx: &mut Cx) {
+        if self.pending.is_some() { return; } // one bounded background scan at a time
+        if !drive_path(&dir) {
+            self.error = "Use the system dialog for network or virtual locations.".into();
+            cx.invalidate(); return;
+        }
+        self.address.set_text(&dir.to_string_lossy());
+        self.ready = false;
+        self.chosen.clear(); self.entries.clear(); self.visible.clear(); self.page = 0;
+        self.error.clear(); self.truncated = false;
+        if self.mode == Mode::Open { self.name.set_text(""); }
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new().name("winrust-picker".into()).spawn(move || { let _ = tx.send(read_listing(dir)); }) {
+            Ok(_) => { self.pending = Some(rx); cx.wake_in(50); }
+            Err(e) => { self.error = format!("Could not start folder scan: {e}"); }
+        }
+        cx.invalidate();
+    }
+    /// Caller keeps the wake timer armed until the scan has finished.
+    pub fn loading(&self) -> bool { self.pending.is_some() }
+    pub fn poll(&mut self, cx: &mut Cx) {
+        let Some(rx) = &self.pending else { return };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("Folder scan stopped.")),
+        };
+        self.pending = None;
+        match result {
+            Ok(list) => {
+                self.dir = list.dir;
+                self.address.set_text(&self.dir.to_string_lossy());
+                self.entries = list.entries; self.truncated = list.truncated; self.ready = true;
+                self.refilter();
+            }
+            Err(e) => self.error = format!("Cannot read this folder: {e}"),
+        }
+        cx.invalidate();
+    }
+    fn refilter(&mut self) {
+        self.visible = self.entries.iter().enumerate().filter_map(|(i, e)|
+            (e.dir || (self.mode != Mode::Folder && (!self.txt || Path::new(&e.name).extension().is_some_and(|ext|self.extensions.iter().any(|n|ext.eq_ignore_ascii_case(*n)))))).then_some(i)).collect();
+        self.chosen.clear();
+        self.page = 0;
+    }
+    fn pages(&self) -> usize { self.visible.len().div_ceil(self.rows.max(1)).max(1) }
+    fn select(&mut self, i: usize, ctrl: bool, cx: &mut Cx) {
+        let Some(e) = self.entries.get(i) else { return };
+        if e.dir {
+            let dir = self.dir.join(&e.name);
+            self.navigate(dir, cx);
+            return;
+        }
+        if self.mode == Mode::Folder { return; }
+        if self.mode == Mode::Open && self.multiple && ctrl {
+            if let Some(at) = self.chosen.iter().position(|&n| n == i) { self.chosen.remove(at); }
+            else if self.chosen.len() < MAX_SELECTION { self.chosen.push(i); }
+            else { self.error = format!("Select at most {MAX_SELECTION} files."); return; }
+        } else { self.chosen = vec![i]; }
+        if self.chosen.len() == 1 { self.name.set_text(&self.entries[self.chosen[0]].name.to_string_lossy()); }
+        else { self.name.set_text(""); }
+        self.error.clear();
+    }
+    fn accept(&mut self) -> Option<Choice> {
+        if !self.ready { self.error = "Choose a readable folder first.".into(); return None; }
+        if self.address.text.as_str() != self.dir.to_string_lossy().as_ref() {
+            self.error = "Use Go to navigate to the folder before confirming.".into(); return None;
+        }
+        if self.mode == Mode::Folder { return Some(Choice::Folder(self.dir.clone())); }
+        if !self.chosen.is_empty() {
+            let paths: Vec<_> = self.chosen.iter().map(|&i| self.dir.join(&self.entries[i].name)).collect();
+            return Some(match self.mode {
+                Mode::Open => Choice::Open(paths),
+                Mode::Save => Choice::Save(paths[0].clone()),
+                Mode::Folder => unreachable!(),
+            });
+        }
+        let Some(name) = leaf(&self.name.text, (self.mode == Mode::Save && self.txt).then_some(self.default_ext)) else {
+            self.error = "Enter a valid file name (not a path).".into(); return None;
+        };
+        let path = self.dir.join(name);
+        if self.mode == Mode::Open && !fs::symlink_metadata(&path).is_ok_and(|m|m.is_file()) {
+            self.error = "Choose an existing file.".into(); return None;
+        }
+        Some(match self.mode {
+            Mode::Open => Choice::Open(vec![path]),
+            Mode::Save => Choice::Save(path),
+            Mode::Folder => unreachable!(),
+        })
+    }
+    fn field(&mut self, id: Id) -> Option<&mut TextField> {
+        match id { ADDRESS => Some(&mut self.address), NAME if self.mode != Mode::Folder => Some(&mut self.name), _ => None }
+    }
+    pub fn down(&mut self, id: Id, x: f32, cx: &mut Cx) {
+        if let Some(f) = self.field(id) { f.mouse_down(x, cx.mods.shift, now_ms()); cx.invalidate(); }
+    }
+    pub fn drag(&mut self, id: Id, x: f32, cx: &mut Cx) {
+        if let Some(f) = self.field(id) { f.mouse_drag(x, now_ms()); cx.invalidate(); }
+    }
+    pub fn release(&mut self, id: Id) { if let Some(f) = self.field(id) { f.mouse_up(); } }
+    pub fn text(&mut self, value: &str, cx: &mut Cx) {
+        if let Some(id) = cx.focus {
+            if let Some(f) = self.field(id) { field::text(f, value, now_ms()); }
+            if id == NAME { self.chosen.clear(); }
+        }
+        cx.invalidate();
+    }
+    pub fn click(&mut self, id: Id, b: Button, cx: &mut Cx) -> Option<Choice> {
+        if b != Button::Left { return None; }
+        let result = match id {
+            CANCEL => Some(Choice::Cancel),
+            SYSTEM => Some(Choice::System),
+            GO => { self.navigate(PathBuf::from(self.address.text.trim()), cx); None }
+            HOME => { self.navigate(home(), cx); None }
+            UP => { if let Some(p) = self.dir.parent().map(Path::to_owned) { self.navigate(p, cx); } None }
+            FILTER if self.mode != Mode::Folder => { self.txt = !self.txt; self.refilter(); None }
+            PREV => { self.page = self.page.saturating_sub(1); None }
+            NEXT => { self.page = (self.page + 1).min(self.pages() - 1); None }
+            ACCEPT => self.accept(),
+            i if i >= FIRST && (i - FIRST) < self.rows as Id => {
+                if let Some(&n) = self.visible.get(self.page * self.rows + (i - FIRST) as usize) {
+                    self.select(n, cx.mods.ctrl, cx);
+                }
+                None
+            }
+            _ => None,
+        };
+        cx.invalidate();
+        result
+    }
+    pub fn key(&mut self, vk: u32, mods: Mods, cx: &mut Cx) -> (bool, Option<Choice>) {
+        if vk == 0x1b { return (true, Some(Choice::Cancel)); }
+        if let Some(id) = cx.focus {
+            if let Some(f) = self.field(id) {
+                let ev = field::key(f, cx, vk, mods, now_ms());
+                if ev == Ev::Edited && id == NAME { self.chosen.clear(); }
+                cx.invalidate();
+                if ev == Ev::Enter {
+                    return (true, self.click(if id == ADDRESS { GO } else { ACCEPT }, Button::Left, cx));
+                }
+                return (ev.used(), None);
+            }
+        }
+        // Tab and Enter/Space on buttons use the host's normal focus order.
+        (false, None)
+    }
+    pub fn wheel(&mut self, dy: f32, cx: &mut Cx) {
+        if dy > 0.0 { self.page = self.page.saturating_sub(1); }
+        if dy < 0.0 { self.page = (self.page + 1).min(self.pages() - 1); }
+        cx.invalidate();
+    }
+    /// Draws only into this application's content area. The caller retains its
+    /// own caption; no duplicate window, transparent snapshot or shell hook.
+    pub fn draw(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, area: Rect) {
+        let (x, y, w, h) = (area.x, area.y, area.w, area.h);
+        c.fill(area, 0.0, look::WELL);
+        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-32.0,30.0), Font::new(20.0,600),look::T1,Align::Start);
+        button(c,f,HOME,Rect::new(x+12.0,y+40.0,62.0,30.0),"Home",Kind::Quiet);
+        button(c,f,UP,Rect::new(x+80.0,y+40.0,46.0,30.0),"Up",Kind::Quiet);
+        field::field(c,f,ADDRESS,Rect::new(x+132.0,y+40.0,w-202.0,30.0),&mut self.address,"Folder path");
+        button(c,f,GO,Rect::new(x+w-64.0,y+40.0,52.0,30.0),"Go",Kind::Quiet);
+        let row_top = y+78.0;
+        let foot = y+h-103.0;
+        self.rows = (((foot-row_top-28.0)/26.0).floor().max(1.0) as usize).min(50);
+        self.page = self.page.min(self.pages()-1);
+        let list = Rect::new(x+12.0,row_top,w-24.0,foot-row_top);
+        c.fill(list,8.0,look::CARD);
+        if self.loading() || !self.ready || self.visible.is_empty() {
+            let message = if self.loading() { "Reading folder…" } else if !self.ready { "Folder unavailable" } else { "No matching files" };
+            c.text_fit(message,Rect::new(x+22.0,row_top,w-44.0,26.0),look::BODY,look::T2,Align::Start);
+        }
+        for (n, &i) in self.visible.iter().skip(self.page*self.rows).take(self.rows).enumerate() {
+            let e = &self.entries[i];
+            let r = Rect::new(x+16.0,row_top+n as f32*26.0,w-32.0,25.0);
+            let hot = f.focusable(FIRST+n as Id,r);
+            f.hand();
+            let selected = self.chosen.contains(&i);
+            c.fill(r,6.0,if selected { look::accent().alpha(0.20) } else { look::T1.alpha(0.055*hot.hover) });
+            if hot.focus || selected { c.ring(r,6.0,1.0,look::accent()); }
+            let glyph = if e.dir { "M3 5h7l2 3h9v12H3z" } else { "M6 3h8l4 4v14H6zM14 3v5h4" };
+            c.icon(glyph,(r.x+16.0,r.cy()),16.0,1.6,look::T2,0.0);
+            c.text_fit(&e.name.to_string_lossy(),Rect::new(r.x+32.0,r.y,r.w-44.0,r.h),look::BODY,look::T1,Align::Start);
+        }
+        let py=foot-27.0;
+        if self.page > 0 { button(c,f,PREV,Rect::new(x+16.0,py,74.0,24.0),"Previous",Kind::Quiet); }
+        if self.page+1 < self.pages() { button(c,f,NEXT,Rect::new(x+w-88.0,py,72.0,24.0),"Next",Kind::Quiet); }
+        let detail=if self.truncated { " · limited list" } else { "" };
+        c.text_fit(&format!("{} / {} · {} selected{detail}",self.page+1,self.pages(),self.chosen.len()),Rect::new(x+92.0,py,w-184.0,24.0),Font::new(11.0,400),look::T2,Align::Center);
+        if self.mode != Mode::Folder {
+            field::field(c,f,NAME,Rect::new(x+12.0,foot+5.0,w-160.0,30.0),&mut self.name,"File name");
+            button(c,f,FILTER,Rect::new(x+w-142.0,foot+5.0,130.0,30.0),if self.txt {self.filter_name}else{"All files"},Kind::Quiet);
+        } else {
+            c.text_fit(&self.dir.to_string_lossy(),Rect::new(x+12.0,foot+5.0,w-24.0,30.0),look::BODY,look::T2,Align::Start);
+        }
+        let message=if !self.error.is_empty(){&self.error}else if self.mode==Mode::Open && self.multiple {"Ctrl-click to select multiple files."}else{""};
+        c.text_fit(message,Rect::new(x+12.0,foot+36.0,w-24.0,24.0),Font::new(11.0,400),if self.error.is_empty(){look::T2}else{look::RED},Align::Start);
+        button(c,f,SYSTEM,Rect::new(x+12.0,y+h-39.0,134.0,30.0),if self.mode==Mode::Folder{"System (pick file)"}else{"System dialog…"},Kind::Quiet);
+        button(c,f,CANCEL,Rect::new(x+w-198.0,y+h-39.0,80.0,30.0),"Cancel",Kind::Quiet);
+        button(c,f,ACCEPT,Rect::new(x+w-110.0,y+h-39.0,98.0,30.0),match self.mode {Mode::Open=>"Open",Mode::Save=>"Save",Mode::Folder=>"Select"},Kind::Accent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strict_paths_and_leaf_names() {
+        assert!(drive_path(Path::new(r"C:\Users")));
+        assert!(!drive_path(Path::new(r"C:relative")));
+        assert!(!drive_path(Path::new(r"\\server\share")));
+        assert!(!drive_path(Path::new(r"\\.\PhysicalDrive0")));
+        for n in ["", ".", "..", "x:y", "a\\b", "a/b", "a.", "a ", "NUL.txt", "COM1", "LPT².txt", "CON .txt"] {
+            assert!(!valid_leaf(n), "{n}");
+        }
+        assert_eq!(leaf("Hello",Some("txt")),Some(PathBuf::from("Hello.txt")));
+        assert_eq!(leaf("Makefile",None),Some(PathBuf::from("Makefile")));
+        assert_eq!(leaf("hello.log",Some("txt")),Some(PathBuf::from("hello.log")));
+        assert_eq!(leaf("backup",Some("reg")),Some(PathBuf::from("backup.reg")));
+    }
+    #[test]
+    fn listing_directories_before_files_and_preserves_unicode() {
+        let dir=std::env::temp_dir().join(format!("wr-picker-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Folder")).unwrap();
+        fs::write(dir.join("日本語.txt"),b"x").unwrap();
+        fs::write(dir.join("data.bin"),b"x").unwrap();
+        let list=read_listing(dir.clone()).unwrap();
+        assert_eq!(list.entries.len(),3);
+        assert!(list.entries[0].dir);
+        assert!(list.entries.iter().any(|e| e.name=="日本語.txt"));
+        assert!(text_file(std::ffi::OsStr::new("example.TXT")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn image_open_filters_supported_extensions_and_stays_single_selection() {
+        let dir=std::env::temp_dir().join(format!("wr-picker-image-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();
+        for n in ["a.JPG","b.png","c.txt"]{fs::write(dir.join(n),b"x").unwrap();}
+        let near=dir.join("a.JPG");
+        let mut cx=Cx::default();
+        let mut p=Picker::open_images(Some(&near),&["jpg","png"],&mut cx);
+        for _ in 0..200{
+            p.poll(&mut cx);
+            if !p.loading(){break}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(p.ready);
+        assert_eq!(p.visible.len(),2);
+        p.select(0,false,&mut cx);p.select(1,true,&mut cx);
+        assert_eq!(p.accept(),Some(Choice::Open(vec![dir.join("b.png")])));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn registry_picker_filters_and_defaults_to_reg_extension() {
+        let dir=std::env::temp_dir().join(format!("wr-picker-registry-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for n in ["a.REG","b.txt"] { fs::write(dir.join(n),b"x").unwrap(); }
+        let near=dir.join("a.REG");
+        let mut cx=Cx::default();
+        let mut p=Picker::save_filtered(Some(&near),Some(Path::new("backup")),"Export","Registry files",&["reg"],"reg",&mut cx);
+        for _ in 0..200 {
+            p.poll(&mut cx);
+            if !p.loading(){break}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(p.ready);
+        assert_eq!(p.title(),"Export");
+        assert_eq!(p.visible.len(),1);
+        assert_eq!(p.accept(),Some(Choice::Save(dir.join("backup.reg"))));
+        assert_eq!(p.click(CANCEL,Button::Left,&mut cx),Some(Choice::Cancel));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn folder_and_multi_open_return_only_selected_paths() {
+        let dir=std::env::temp_dir().join(format!("wr-picker-modes-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"),b"a").unwrap();
+        fs::write(dir.join("b.txt"),b"b").unwrap();
+        let mut cx=Cx::default();
+        let near=dir.join("old.txt");
+        let wait=|picker:&mut Picker,cx:&mut Cx|{
+            for _ in 0..200 {
+                picker.poll(cx);
+                if !picker.loading(){return}
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("directory listing timed out")
+        };
+        let mut open=Picker::new(Mode::Open,Some(&near),None,&mut cx);
+        wait(&mut open,&mut cx);
+        open.select(0,false,&mut cx);open.select(1,true,&mut cx);
+        assert_eq!(open.accept(),Some(Choice::Open(vec![dir.join("a.txt"),dir.join("b.txt")])));
+        let mut folder=Picker::new(Mode::Folder,Some(&near),None,&mut cx);
+        wait(&mut folder,&mut cx);
+        assert_eq!(folder.accept(),Some(Choice::Folder(dir.clone())));
+        assert_eq!(folder.click(CANCEL,Button::Left,&mut cx),Some(Choice::Cancel));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+}

@@ -528,6 +528,14 @@ impl StartPanel {
     pub(super) fn menu_rect(&self, m: &Menu) -> Rect {
         let h = 12.0 + m.rows.iter().map(MenuRow::height).sum::<f32>();
         let a = self.lay.area;
+        if matches!(&m.of, MenuOf::Power) {
+            // Anchor to the real footer button, not the cursor or a separate taskbar window.
+            let power = self.foot_rects()[2];
+            let w = MENU_W.min((a.w - 16.0).max(1.0));
+            let x = (power.x + power.w - w).min(a.x + a.w - w - 8.0).max(a.x + 8.0);
+            let y = (power.y - h - 6.0).min(a.y + a.h - h - 8.0).max(a.y + 8.0);
+            return Rect::new(x.round(), y.round(), w, h);
+        }
         let x = m.at.0.min(a.x + a.w - MENU_W - 8.0).max(a.x + 8.0);
         let y = m.at.1.min(a.y + a.h - h - 8.0).max(a.y + 8.0);
         Rect::new(x.round(), y.round(), MENU_W, h)

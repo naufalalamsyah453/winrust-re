@@ -112,9 +112,10 @@ pub enum Do {
     /// A `\\server\share` typed in the address box that is not open: Windows asks for the login, on a worker (it waits for the server
     /// and the box). The window gets `MSG_NET` with a `Box<(PathBuf, bool)>`: the path and whether it is a folder now.
     NetConnect(PathBuf),
-    /// Windows' own "Map Network Drive" dialog, on a worker (it stays open as long as the user likes); the sidebar lists the drives
+    /// WinRust's Map Network Drive dialog, on a worker; the sidebar lists the drives
     /// again when it closes (`MSG_PLACES`).
     MapDrive,
+    DisconnectDrive(PathBuf),
     /// "Run as administrator".
     RunAs(PathBuf),
     Clip { paths: Vec<PathBuf>, cut: bool },
@@ -142,6 +143,7 @@ pub enum Do {
     Eject(PathBuf),
     JobCancel,
     JobShow,
+    RecoveryManager(PathBuf),
     /// The folder shown changed: other programs that ask the shell what this window shows are told, and the folder is watched.
     Navigated(PathBuf),
     /// Nothing is watched (This PC, search results).

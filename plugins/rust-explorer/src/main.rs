@@ -10,7 +10,7 @@
 // shortcuts: folders are listed with FindFirstFileExW (listing.rs), the Size of a folder is filled in by a worker (read_dir, no cache),
 // icons are drawn from the design's set (the shell's own only for exe/lnk/ico/url/scr), thumbnails: one background thread, no disk cache,
 // search blocks the UI while it waits for the service (no async), the service pipe is admin-only so run as admin,
-// tabs remember only the folder (no selection/scroll), eject of a USB drive is only drawn.
+// tabs remember only the folder (no selection/scroll); safe eject is limited to uniquely identified removable-media disks.
 // upgrade: each of those one at a time; then register as the folder-open handler.
 // rust-explorer --render <png> state=<name> | --render-all <dir> | --bench | --selftest: the window on a made-up machine (no real folder,
 //   never the desktop), see src/fm/demo.rs and src/fm/check.rs.
@@ -33,6 +33,8 @@ mod listing; // a folder listed in one pass with FindFirstFileExW (large fetch)
 mod longpath; // the \\?\ form of a path past MAX_PATH, for the Win32 calls that take a plain path
 mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod transfer_popup;
+mod eject;
+mod network_map;
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod shellmenu; // the bar's menu for files and folders: the shell's items offered to it, what it chooses run here
