@@ -522,8 +522,12 @@ impl App for Fm {
                 if let Some(d)=drive.filter(|d|d.kind==super::look::DriveKind::Net){
                     self.be.run(self.hwnd,Do::DisconnectDrive(d.root.clone()));
                     cx.toast("Checking network drive mapping…",None);
-                } else if let Some(d) = drive.filter(|d|d.removable).map(|d| d.root.clone()) {
-                    self.be.run(self.hwnd, Do::Eject(d));
+                } else if let Some(d) = drive.filter(|d|d.removable) {
+                    let Some(stamp)=d.removal.clone() else {
+                        cx.toast("The removable volume could not be identified. Refresh the drive list.",None);
+                        return;
+                    };
+                    self.be.run(self.hwnd, Do::Eject(d.root.clone(),stamp));
                     cx.toast(winrust_common::t!("Проверка устройства перед безопасным извлечением…", "Checking device for safe removal…", ja: "安全な取り外しのためにデバイスを確認しています…", pt: "Verificando dispositivo para remoção segura…", zh: "正在检查设备是否可安全移除…"), None);
                 }
             }

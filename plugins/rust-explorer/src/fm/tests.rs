@@ -1203,7 +1203,8 @@ fn eject_is_asked_of_the_machine_and_the_user_is_told_what_happens() {
     let mut t = T::new("folder");
     let k = t.fm.places.drives.iter().position(|d| d.removable).unwrap();
     t.click(ID_EJECT + k as Id, Button::Left);
-    assert_eq!(t.calls(), [r#"Eject("E:\\")"#]);
+    let d=&t.fm.places.drives[k];
+    assert_eq!(t.calls(), [format!("{:?}",super::backend::Do::Eject(d.root.clone(),d.removal.clone().unwrap()))]);
     assert_eq!(t.toasts.len(), 1);
     // This is a pending notification, never a premature success.
     assert_eq!(t.toasts[0], "Проверка устройства перед безопасным извлечением…");
@@ -1212,6 +1213,16 @@ fn eject_is_asked_of_the_machine_and_the_user_is_told_what_happens() {
     t.fm.message(super::live::MSG_SAY,Box::into_raw(Box::new(veto.clone())) as usize,0,&mut cx);
     t.settle(cx);
     assert_eq!(t.toasts.last(),Some(&veto));
+}
+
+#[test]
+fn eject_refuses_an_unidentified_removable_volume(){
+    let mut t=T::new("folder");
+    let k=t.fm.places.drives.iter().position(|d|d.removable).unwrap();
+    t.fm.places.drives[k].removal=None;
+    t.click(ID_EJECT+k as Id,Button::Left);
+    assert!(t.calls().is_empty());
+    assert_eq!(t.toasts.len(),1);
 }
 
 #[test]

@@ -86,16 +86,16 @@ pub(crate) struct QueueEntry{pub(crate) ticket:i32,pub(crate) kind:QueueKind,pub
 // Keep the ticket range distinct from the popup’s fixed control IDs.
 pub(crate) const QUEUE_TICKET_BASE:i32=1000;
 #[derive(Default)]
-struct Scheduler{running:bool,recovery:bool,pending:VecDeque<JobSpec>,last_ticket:i32}
+struct Scheduler{running:bool,exclusive:bool,pending:VecDeque<JobSpec>,last_ticket:i32}
 enum Admission{Start(JobSpec),Queued(usize),Rejected}
 const QUEUE_LIMIT:usize=16;
 impl Scheduler{
-    fn reserve_recovery(&mut self)->bool{
-        if self.running||self.recovery{return false}
-        self.recovery=true;true
+    fn reserve_exclusive(&mut self)->bool{
+        if self.running||self.exclusive||!self.pending.is_empty(){return false}
+        self.exclusive=true;true
     }
     fn admit(&mut self,mut job:JobSpec,queueable:bool)->Admission{
-        if self.recovery{return Admission::Rejected}
+        if self.exclusive{return Admission::Rejected}
         if !self.running{self.running=true;return Admission::Start(job)}
         let eligible=matches!((job.queue_route.as_ref().map(|(kind,_,_)|*kind),job.cut.is_some()),(Some(QueueKind::Copy),false)|(Some(QueueKind::Recycle),false)|(Some(QueueKind::Cut),true));
         if !queueable||!eligible||self.pending.len()>=QUEUE_LIMIT{return Admission::Rejected}
@@ -117,18 +117,18 @@ impl Scheduler{
         Some(QueueEntry{ticket:j.ticket,kind:*kind,source:source.clone(),destination:destination.clone()})
     }).collect()}
 }
-static SCHEDULER:Mutex<Scheduler>=Mutex::new(Scheduler{running:false,recovery:false,pending:VecDeque::new(),last_ticket:0});
-// Recovery works on retained objects outside the transfer queue. Reserve the
-// same admission gate so neither kind of operation can race the other.
-struct RecoverySlot;
-impl RecoverySlot{
-    fn acquire()->Option<Self>{
-        let reserved=SCHEDULER.lock().unwrap().reserve_recovery();
+static SCHEDULER:Mutex<Scheduler>=Mutex::new(Scheduler{running:false,exclusive:false,pending:VecDeque::new(),last_ticket:0});
+// Recovery and device removal operate outside the transfer queue. Reserve
+// the same admission gate for their entire operation, including worker start.
+pub(crate) struct ExclusiveSlot;
+impl ExclusiveSlot{
+    pub(crate) fn acquire()->Option<Self>{
+        let reserved=SCHEDULER.lock().unwrap().reserve_exclusive();
         if reserved{Some(Self)}else{None}
     }
 }
-impl Drop for RecoverySlot{
-    fn drop(&mut self){SCHEDULER.lock().unwrap().recovery=false;}
+impl Drop for ExclusiveSlot{
+    fn drop(&mut self){SCHEDULER.lock().unwrap().exclusive=false;}
 }
 pub(crate) fn queued_count()->usize{SCHEDULER.lock().unwrap().pending.len()}
 /// Removes only the exact waiting transfer displayed in the popup.
@@ -175,7 +175,7 @@ pub fn show_progress() {
 }
 
 pub fn busy() -> bool {
-    let s=SCHEDULER.lock().unwrap();s.running||s.recovery
+    let s=SCHEDULER.lock().unwrap();s.running||s.exclusive
 }
 
 /// Asks the running job to stop: a copy stops inside the file it is on (what was copied before stays, a move deletes nothing), a pack
@@ -3848,18 +3848,26 @@ mod queue_tests{
     use super::*;
     fn spec(label:&str)->JobSpec{JobSpec{owner:0,what:label.into(),cut:None,work:Box::new(|_|Ok(())),queued:false,ticket:0,queue_route:Some((QueueKind::Copy,label.into(),"destination".into()))}}
     #[test]
-    fn recovery_reservation_excludes_all_transfer_admission(){
+    fn exclusive_reservation_excludes_transfer_recovery_and_device_removal(){
         let mut q=Scheduler::default();
-        assert!(q.reserve_recovery());
-        assert!(!q.reserve_recovery());
+        assert!(q.reserve_exclusive());
+        assert!(!q.reserve_exclusive());
         assert!(matches!(q.admit(spec("copy"),true),Admission::Rejected));
         assert!(matches!(q.admit(spec("delete"),false),Admission::Rejected));
         assert!(q.pending.is_empty());
-        q.recovery=false;
+        q.exclusive=false;
         assert!(matches!(q.admit(spec("copy"),true),Admission::Start(_)));
-        assert!(!q.reserve_recovery());
+        assert!(!q.reserve_exclusive());
         assert!(q.complete().is_none());
-        assert!(q.reserve_recovery());
+        assert!(q.reserve_exclusive());
+        q.exclusive=false;
+        assert!(matches!(q.admit(spec("active"),false),Admission::Start(_)));
+        assert!(matches!(q.admit(spec("waiting"),true),Admission::Queued(1)));
+        assert!(!q.reserve_exclusive());
+        assert!(q.complete().is_some());
+        assert!(!q.reserve_exclusive());
+        assert!(q.complete().is_none());
+        assert!(q.reserve_exclusive());
     }
     #[test]
     fn scheduler_serializes_only_explicitly_safe_jobs(){

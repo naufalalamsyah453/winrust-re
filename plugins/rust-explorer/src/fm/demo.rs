@@ -126,10 +126,10 @@ pub fn bin_list() -> Vec<BinItem> {
 fn drive_list() -> Vec<DriveInfo> {
     let g = |x: f64| (x * GIB) as u64;
     vec![
-        DriveInfo { root: p(r"C:\"), label: "Local Disk (C:)".into(), kind: DriveKind::Ssd, fs: "NTFS".into(), total: g(953.0), free: g(349.0), removable: false },
-        DriveInfo { root: p(r"D:\"), label: "Data (D:)".into(), kind: DriveKind::Hdd, fs: "NTFS".into(), total: g(1863.0), free: g(1142.0), removable: false },
-        DriveInfo { root: p(r"E:\"), label: "USB Drive (E:)".into(), kind: DriveKind::Usb, fs: "exFAT".into(), total: g(58.0), free: g(41.0), removable: true },
-        DriveInfo { root: p(r"Z:\"), label: "Network Drive (Z:)".into(), kind: DriveKind::Net, fs: "SMB share".into(), total: g(2048.0), free: g(61.0), removable: false },
+        DriveInfo { root: p(r"C:\"), label: "Local Disk (C:)".into(), kind: DriveKind::Ssd, fs: "NTFS".into(), total: g(953.0), free: g(349.0), removable: false, removal: None },
+        DriveInfo { root: p(r"D:\"), label: "Data (D:)".into(), kind: DriveKind::Hdd, fs: "NTFS".into(), total: g(1863.0), free: g(1142.0), removable: false, removal: None },
+        DriveInfo { root: p(r"E:\"), label: "USB Drive (E:)".into(), kind: DriveKind::Usb, fs: "exFAT".into(), total: g(58.0), free: g(41.0), removable: true, removal: Some(crate::eject::RemovalStamp::demo('E')) },
+        DriveInfo { root: p(r"Z:\"), label: "Network Drive (Z:)".into(), kind: DriveKind::Net, fs: "SMB share".into(), total: g(2048.0), free: g(61.0), removable: false, removal: None },
     ]
 }
 

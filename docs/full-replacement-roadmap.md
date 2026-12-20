@@ -8,7 +8,10 @@ acceptance was complete; that is a release decision, not an acceptance sign-off,
 and every P0 checkbox below stays open. The unfinished and unaccepted P0 items
 are carried into **v0.8.36** (list in README, "v0.8.35 release decision and
 carry-over to v0.8.36"). Do not merge to main or replace the signed latest
-release again before the v0.8.36 gates pass. P1–P3 are planned follow-up
+release again before planned P0 implementation, automated Windows CI and
+limitation review pass. Owner decision (20 Dec 2026): the owner performs all
+manual Windows/VM/device/network acceptance after v0.8.36 publication; manual
+results are not release blockers and remain explicitly unverified. P1–P3 are planned follow-up
 milestones. The signed updater version remains numeric; a descriptive release
 title is separate from the version. A draft PR may run Windows tests; the
 release job is restricted to main.
@@ -109,9 +112,15 @@ writing, explicit Apply/Delete only. Read exact bounded registry string data,
 refuse unreadable/unsupported/malformed values or missing scope keys, and
 recheck type and bytes immediately before mutation (not atomic CAS). Native
 admin requirement retained. Ignore nonprimary clicks in properties and shared
-review dialogs; support text drag selection. Four environment review tests and
-one rendered host regression; CI and real-Windows acceptance pending. Next:
-inspect CI, continue remaining P0 coverage.
+review dialogs; support text drag selection. Four environment review tests and one rendered host regression passed Windows CI
+[50580485255](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50580485255)
+(169 Settings tests); publish skipped. Safe-removal follow-up freezes the drive-list
+volume GUID/disk number, checks visible local disk identities and Windows disk
+twice, rejects stale/missing stamps and unknown or same-device other drive letters.
+Reserve the shared scheduler slot from request admission through worker exit,
+including spawn failure, so Explorer transfers/recovery/eject cannot race.
+Three new tests plus extended scheduler/route regressions; CI pending. Next:
+inspect CI, continue fixed USB/multi-volume consent and remaining P0 code.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1088,8 +1097,16 @@ Run one CI at a time; preserve the acceptance matrix below.
 - [ ] Safe removal: first increment uses Configuration Manager with an exact
   removable-disk match, refuses the Windows disk, multi-letter devices and
   active transfers, displays PnP rejection; never force removal or disable
-  devices. Fixed USB disks and multi-volume selection are still missing.
-  Requires real USB device and veto/in-use tests.
+  devices. Follow-up: capture removable volume GUID and disk number at drive-list
+  enumeration, refuse a stale/unidentified selection, repeat system disk and
+  visible drive-letter topology checks, reject unknown local disks and other
+  visible volumes on the same disk. Exclusive shared admission slot prevents
+  transfers/recovery/another eject while Windows processes removal; release on
+  all worker exits and spawn failure. Checks still only cover visible drive letters;
+  they are not atomic with PnP or external processes. Fixed USB disks, mount-only
+  volumes and multi-volume selection/review remain unimplemented. Three new
+  regressions plus strengthened scheduler/route tests; Windows CI pending.
+  Owner runs physical USB and veto/in-use tests after release.
 - [ ] Open/save/select-folder dialog integrations for supported applications.
   Shared themed filesystem picker (Open, Save, Folder modes) is introduced;
   Notepad Open and Save As now use it in their own window with bounded directory
@@ -1200,16 +1217,19 @@ Run one CI at a time; preserve the acceptance matrix below.
 - [ ] Optional media backend, expanded archive handling.
 - [ ] Font viewer/settings, lightweight image editor.
 
-## Gates before v0.8.36 release (carried over from v0.8.35)
-- [ ] Complete all P0 implementation groups, the cross-cutting usability gate and manual acceptance matrix; P1–P3 remain follow-up work.
-- [ ] Windows CI builds and tests all crates, no publishing during development.
-- [ ] Manual clean Windows 11 VM install/upgrade/uninstall/rollback and reboot.
-- [ ] Real device/network and accessibility checks where required.
-- [ ] Verify existing v0.8.34 features with no regression; test default/fallback.
-- [ ] Review each P0 checkbox and update known limitations accurately; do not mark unverified gates as passed.
-- [ ] Only then merge to main and allow signed release.
+## Gates before v0.8.36 release (owner decision, 20 Dec 2026)
+- [ ] Finish planned P0 implementation groups and cross-cutting usability code; P1–P3 remain follow-up work.
+- [ ] Windows CI builds and tests all crates, including automated default/fallback regressions; no publishing during development.
+- [ ] Review remaining limitations and keep all unverified manual items open.
+- [ ] Only then prepare numeric v0.8.36, merge to main, publish and verify the signed release asset.
 
 ## Manual P0 regression matrix (not yet signed off)
+
+The owner explicitly deferred manual Windows validation until after v0.8.36
+publication. The tests below are not pre-release gates and are not considered passed.
+- [ ] Manual clean Windows 10/11 VM install/upgrade/uninstall/rollback and reboot.
+- [ ] Physical device/network/accessibility and desktop v0.8.34/v0.8.35 regression checks.
+- [ ] Run the manual scenario matrix and record actual results.
 
 Run on a disposable Windows 11 environment, with scratch files and throwaway
 test shares. Do not use real personal data for conflict, move or delete tests.

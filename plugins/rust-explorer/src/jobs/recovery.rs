@@ -762,7 +762,7 @@ impl Manager{
     }
     fn start_work(&mut self,review:Review){
         if self.working{return}
-        let Some(slot)=super::RecoverySlot::acquire()else{self.status="A file operation is running. Try again.".into();return};
+        let Some(slot)=super::ExclusiveSlot::acquire()else{self.status="A file operation is running. Try again.".into();return};
         let action=review.action;
         let owner=self.owner;let hwnd=self.hwnd;let result=self.result.clone();
         self.working=true;self.status=match action{
@@ -798,7 +798,7 @@ impl Manager{
     }
     fn start_export(&mut self,plan:ExportPlan){
         if self.working{return}
-        let Some(slot)=super::RecoverySlot::acquire()else{self.status="A file operation is running. Try again.".into();return};
+        let Some(slot)=super::ExclusiveSlot::acquire()else{self.status="A file operation is running. Try again.".into();return};
         let owner=self.owner;let hwnd=self.hwnd;let result=self.result.clone();
         let cancel=self.export_cancel.clone();let progress=self.export_progress.clone();
         let total=plan.items.len();

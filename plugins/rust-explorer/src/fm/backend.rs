@@ -51,6 +51,7 @@ pub struct DriveInfo {
     pub total: u64,
     pub free: u64,
     pub removable: bool,
+    pub(crate) removal: Option<crate::eject::RemovalStamp>,
 }
 
 impl DriveInfo {
@@ -140,7 +141,7 @@ pub enum Do {
     Sizes { dir: PathBuf, names: Vec<String> },
     /// A picture of the file (its thumbnail, or its icon) from a worker.
     Thumb { path: PathBuf, icon: bool, size: i32 },
-    Eject(PathBuf),
+    Eject(PathBuf, crate::eject::RemovalStamp),
     JobCancel,
     JobShow,
     RecoveryManager(PathBuf),

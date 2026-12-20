@@ -389,18 +389,10 @@ pub fn run(owner: isize, d: Do) {
         Do::Thumb { path, icon, size } => {
             let _ = thumbs_tx(owner).send(ThumbReq { era: crate::GEN.load(std::sync::atomic::Ordering::Relaxed), path, icon, size });
         }
-        Do::Eject(root) => {
-            use std::sync::atomic::{AtomicBool,Ordering::Relaxed};
-            static EJECTING:AtomicBool=AtomicBool::new(false);
-            if EJECTING.swap(true,Relaxed) {
-                post_boxed(owner,MSG_SAY,"A safe-removal request is already running.".to_owned());
-            } else if crate::jobs::busy(){
-                EJECTING.store(false,Relaxed);
-                post_boxed(owner,MSG_SAY,"Wait for the file operation to finish before removing a device.".to_owned());
-            } else {
+        Do::Eject(root,reviewed) => {
+            if let Some(slot)=crate::jobs::ExclusiveSlot::acquire(){
                 let worker=std::thread::Builder::new().name("safe-removal".into()).spawn(move||{
-                    let result=crate::eject::safely_remove(&root);
-                    EJECTING.store(false,Relaxed);
+                    let result=crate::eject::safely_remove(&root,&reviewed,&slot);
                     match result{
                         Ok(())=>{
                             crate::jobs::clear_seek_cache();
@@ -409,11 +401,11 @@ pub fn run(owner: isize, d: Do) {
                         }
                         Err(err)=>{post_boxed(owner,MSG_SAY,err);}
                     }
+                    // The slot is released on all exits, including a failed spawn.
                 });
-                if worker.is_err(){
-                    EJECTING.store(false,Relaxed);
-                    post_boxed(owner,MSG_SAY,"Could not start safe removal.".to_owned());
-                }
+                if worker.is_err(){post_boxed(owner,MSG_SAY,"Could not start safe removal.".to_owned());}
+            }else{
+                post_boxed(owner,MSG_SAY,"A file operation or safe-removal request is active. Try again when it completes.".to_owned());
             }
         }
         Do::JobCancel => crate::jobs::cancel(),
@@ -570,6 +562,7 @@ fn drives() -> Vec<DriveInfo> {
                     total: 0,
                     free: 0,
                     removable: false,
+                    removal: None,
                 });
                 continue;
             }
@@ -591,6 +584,7 @@ fn drives() -> Vec<DriveInfo> {
             } else {
                 t!("Локальный диск", "Local Disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘").into()
             };
+            let removal=if removable{crate::eject::capture(std::path::Path::new(&root))}else{None};
             out.push(DriveInfo {
                 root: PathBuf::from(root),
                 label: format!("{base} ({letter}:)"),
@@ -599,6 +593,7 @@ fn drives() -> Vec<DriveInfo> {
                 total: if cap { total } else { 0 },
                 free: if cap { free } else { 0 },
                 removable,
+                removal,
             });
         }
     }
