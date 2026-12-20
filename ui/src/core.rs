@@ -409,7 +409,7 @@ impl Core {
     }
 
     /// The button went up; the window action a click on one of the window's own buttons asks for.
-    pub fn up(&mut self, _b: Button, x: f32, y: f32, now: u64) -> Option<Act> {
+    pub fn up(&mut self, b: Button, x: f32, y: f32, now: u64) -> Option<Act> {
         self.input_at = None;
         let (pid, pb) = self.press.take()?;
         let over = self.mo.hits.at(x, y).map(|h| h.id);
@@ -428,6 +428,12 @@ impl Core {
             _ => {}
         }
         if Overlays::owns(pid) {
+            // Review dialogs require an intentional primary-button click.
+            // Keep right-click menu/toast behavior unchanged.
+            if self.ov.modal() && !self.ov.menu_open() && (pb != Button::Left || b != Button::Left) {
+                self.redraw = true;
+                return None;
+            }
             if let Some((tag, choice)) = self.ov.click(pid, now) {
                 self.command(tag, choice, now);
             }

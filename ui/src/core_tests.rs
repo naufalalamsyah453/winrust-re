@@ -374,3 +374,29 @@ fn a_stand_request_reaches_the_host_in_order_and_a_copydata_payload_reaches_the_
     assert_eq!(r.log.borrow().copied, vec![(7, b"a\0b".to_vec()), (8, b"x".to_vec())], "only what could be looked at was handed over");
     assert!(r.core.take_redraw(), "what the app asked for while it took it is done");
 }
+
+#[test]
+fn nonprimary_mouse_buttons_cannot_confirm_a_review_dialog() {
+    use crate::widgets::overlay::Dialog;
+    let mut r=Rig::new();
+    let mut dialog=Dialog::new("Review", "Confirm?", &["Cancel", "Apply"]);
+    dialog.danger=true;
+    r.core.ov.open_dialog(91,dialog,r.t);
+    r.t+=500;
+    r.frame();
+    let id=r.core.hits().all().iter().filter(|h| Overlays::owns(h.id)&&h.r.w<400.0)
+        .max_by(|a,b|a.r.x.total_cmp(&b.r.x)).expect("primary dialog button").id;
+    let (x,y)=r.centre(id);
+    r.core.pointer_move(x,y,r.t);
+    r.core.down(Button::Right,x,y,r.t);
+    r.core.up(Button::Right,x,y,r.t);
+    assert!(r.core.ov.modal()&&r.log.borrow().commands.is_empty());
+    r.frame();
+    r.core.down(Button::Left,x,y,r.t);
+    r.core.up(Button::Right,x,y,r.t);
+    assert!(r.core.ov.modal()&&r.log.borrow().commands.is_empty());
+    r.frame();
+    r.click(id);
+    assert_eq!(r.log.borrow().commands,vec![(91,1)]);
+    assert!(!r.core.ov.modal());
+}
