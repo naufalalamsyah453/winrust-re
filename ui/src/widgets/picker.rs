@@ -115,6 +115,7 @@ pub struct Picker {
     error: String,
     // The render/demo harness can use an in-memory picture listing without reading the real filesystem.
     preview: bool,
+    allow_system: bool,
 }
 impl Picker {
     pub fn new(mode: Mode, near: Option<&Path>, suggested: Option<&Path>, cx: &mut Cx) -> Self {
@@ -131,7 +132,7 @@ impl Picker {
         Self { mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
             filter_name: "Text (*.txt)", title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }, default_ext: "txt", extensions: &["txt"], multiple: true,
-            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false }
+            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true }
     }
     /// Deterministic, in-memory picture picker for renderers and demo models.
     /// Never starts a scan or checks files on the machine, even when navigating.
@@ -161,6 +162,8 @@ impl Picker {
         let mut s = Self::new(Mode::Save, near, suggested, cx);
         s.title=title; s.filter_name=label; s.extensions=extensions; s.default_ext=default_ext; s.txt=true; s.multiple=false; s.refilter(); s
     }
+    /// A restricted caller must not offer a Shell fallback when it can only accept local folders.
+    pub fn local_only(mut self)->Self{self.allow_system=false;self}
     pub fn mode(&self)->Mode{self.mode}
     pub fn title(&self) -> &'static str { self.title }
     fn navigate(&mut self, dir: PathBuf, cx: &mut Cx) {
@@ -174,7 +177,7 @@ impl Picker {
         }
         if self.pending.is_some() { return; } // one bounded background scan at a time
         if !drive_path(&dir) {
-            self.error = "Use the system dialog for network or virtual locations.".into();
+            self.error = if self.allow_system{"Use the system dialog for network or virtual locations.".into()}else{"Choose an ordinary local drive folder.".into()};
             cx.invalidate(); return;
         }
         self.address.set_text(&dir.to_string_lossy());
@@ -283,7 +286,7 @@ impl Picker {
         if b != Button::Left { return None; }
         let result = match id {
             CANCEL => Some(Choice::Cancel),
-            SYSTEM => Some(Choice::System),
+            SYSTEM if self.allow_system => Some(Choice::System),
             GO => { self.navigate(PathBuf::from(self.address.text.trim()), cx); None }
             HOME => { let dir = if self.preview { self.dir.clone() } else { home() }; self.navigate(dir, cx); None }
             UP => { if let Some(p) = self.dir.parent().map(Path::to_owned) { self.navigate(p, cx); } None }
@@ -368,7 +371,7 @@ impl Picker {
         }
         let message=if !self.error.is_empty(){&self.error}else if self.mode==Mode::Open && self.multiple {"Ctrl-click to select multiple files."}else{""};
         c.text_fit(message,Rect::new(x+12.0,foot+36.0,w-24.0,24.0),Font::new(11.0,400),if self.error.is_empty(){look::T2}else{look::RED},Align::Start);
-        button(c,f,SYSTEM,Rect::new(x+12.0,y+h-39.0,134.0,30.0),if self.mode==Mode::Folder{"System (pick file)"}else{"System dialog…"},Kind::Quiet);
+        if self.allow_system{button(c,f,SYSTEM,Rect::new(x+12.0,y+h-39.0,134.0,30.0),if self.mode==Mode::Folder{"System (pick file)"}else{"System dialog…"},Kind::Quiet);}
         button(c,f,CANCEL,Rect::new(x+w-198.0,y+h-39.0,80.0,30.0),"Cancel",Kind::Quiet);
         button(c,f,ACCEPT,Rect::new(x+w-110.0,y+h-39.0,98.0,30.0),match self.mode {Mode::Open=>"Open",Mode::Save=>"Save",Mode::Folder=>"Select"},Kind::Accent);
     }
@@ -506,4 +509,12 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn restricted_picker_refuses_the_system_fallback_command(){
+    let mut cx=Cx::default();
+    let mut picker=Picker::preview_images("Test","Images",&["jpg"],&mut cx).local_only();
+    assert!(picker.click(SYSTEM,Button::Left,&mut cx).is_none());
 }

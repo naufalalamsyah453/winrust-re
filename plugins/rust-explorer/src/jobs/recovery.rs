@@ -34,7 +34,7 @@ fn root_kind(path:&Path)->Option<RootKind>{
     }
     None
 }
-fn safe_name(s:&str)->bool{
+pub(super) fn safe_name(s:&str)->bool{
     if s.is_empty()||s.ends_with(['.',' '])||s.chars().any(|c|c<' '||"<>:\"/\\|?*".contains(c)){return false}
     let stem=s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     !matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$")

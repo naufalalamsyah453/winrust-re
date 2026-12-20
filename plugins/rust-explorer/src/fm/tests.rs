@@ -1488,7 +1488,7 @@ fn portable_device_browser_opens_only_on_primary_click_and_is_not_a_path(){
     let tabs=t.fm.tabs.len();
     t.fake.take_calls();
     t.click(ID_PORTABLE,Button::Left);
-    assert_eq!(t.calls(),["PortableDevices"]);
+    assert_eq!(t.calls(),[format!("{:?}",Do::PortableDevices(PathBuf::from(dir.as_str())))]);
     assert_eq!(t.dir(),dir);
     assert_eq!(t.fm.tabs.len(),tabs);
     t.click(ID_PORTABLE,Button::Middle);

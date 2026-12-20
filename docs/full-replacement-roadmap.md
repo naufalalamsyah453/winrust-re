@@ -154,8 +154,22 @@ objects, show files, paginate and distinguish empty, partial or failed listings.
 No virtual filesystem paths, Shell delegation or mutations. Bounded 32 devices,
 512 objects per scan, 32 folder levels. Worker channels keep UI responsive;
 close never joins a provider-blocked worker or starts another while it is active.
-Six pure tests and one Explorer route test; Windows CI pending. Next: inspect
-CI, implement guarded resource-stream copy-out/copy-in and remaining P0 code.
+Six pure tests and one Explorer route test; Windows CI passed
+[50609015814](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50609015814),
+publish skipped. Copy-out increment: one supported file with verified original
+filename, persistent/session object and parent identity, content type and size
+(up to 16 GiB). Choose ordinary local NTFS destination via native folder picker,
+freeze exact target and partial-sibling paths plus folder identity. Explicit
+Cancel-first review and fully fitted path display. Hold shared exclusive slot;
+lock parent chain, create only a new .winrust-partial sibling, copy exact default
+resource length and check EOF, flush, second independent device stream comparison
+against local bytes, recheck source stamp, atomically arbitrate cancellation and
+finalization, publish verified handle with no replacement and verify identity.
+Copied/verified byte progress, cooperative cancel between provider calls;
+partial sibling retained on interrupted/unconfirmed output. No source changes,
+path rollback, metadata restoration or overwrite. Eight new tests plus
+extended route regression; CI pending. Next: inspect CI, guarded WPD copy-in
+and remaining P0 code.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1128,10 +1142,19 @@ Run one CI at a time; preserve the acceptance matrix below.
   reinterpret object IDs as local paths; exact ID and parent are verified,
   unsupported types and incomplete/limited lists are explicit. All COM
   interfaces remain on one worker; closing the window does not block on a
-  slow provider, and a pending worker prevents duplicate sessions. No copy,
-  rename, delete or write operation yet. Six pure model/worker tests and one
-  Explorer route test; Windows CI pending. Next: guarded WPD-to-local and
-  local-to-WPD transfer, verified resource streams and progress/cancel.
+  slow provider, and a pending worker prevents duplicate sessions. No device write, rename or delete. Six pure model/worker tests and one
+  Explorer route test; Windows CI passed (50609015814). Single-file WPD-to-local
+  guarded copy-out now supports known generic/image/video/audio/document types
+  with safe original names, persistent ID and size up to 16 GiB. Native folder
+  picker and explicit full-path review; local fixed NTFS only, no reparse
+  ancestors or overwrite. Verify source metadata before/after two resource reads,
+  compare primary bytes and EOF, flush, then no-replace rename of held staging
+  handle. A cancelled/failed/unpublished copy may leave .winrust-partial;
+  late collision never replaces the existing target. Separate byte progress
+  for copy and verification; cooperative cancellation, not a guarantee of
+  interrupting a blocked driver or proving an atomic device-side snapshot. Eight new regressions plus route update;
+  CI pending. Next: guarded local-to-WPD copy-in, wider/batch transfers and
+  broader metadata/resource/provider support.
   Physical-phone MTP/PTP acceptance belongs to the owner after v0.8.36.
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;

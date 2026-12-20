@@ -310,8 +310,8 @@ pub fn run(owner: isize, d: Do) {
         Do::DisconnectDrive(root) => {
             std::thread::spawn(move || crate::network_map::show_disconnect(owner,root));
         }
-        Do::PortableDevices => {
-            if std::thread::Builder::new().name("portable-devices-window".into()).spawn(move||crate::portable_devices::show(owner)).is_err(){
+        Do::PortableDevices(near) => {
+            if std::thread::Builder::new().name("portable-devices-window".into()).spawn(move||crate::portable_devices::show(owner,near)).is_err(){
                 post_boxed(owner,MSG_SAY,"Could not open the portable device browser.".to_owned());
             }
         }

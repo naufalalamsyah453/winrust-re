@@ -14,6 +14,7 @@ use std::{
 use winrust_common::{t, tf};
 
 pub(crate) mod recovery;
+pub(crate) mod device_export;
 
 pub struct Progress {
     pub what: String, // "Copying", "Packing x.zip"...

@@ -494,7 +494,7 @@ impl App for Fm {
                 if b == Button::Middle { self.tab_open(pc_dir(), cx) } else { self.go(pc_dir(), cx) }
             }
             ID_PORTABLE => {
-                if b == Button::Left { self.be.run(self.hwnd, Do::PortableDevices); }
+                if b == Button::Left { self.be.run(self.hwnd, Do::PortableDevices(self.dir.clone())); }
             }
             ID_MAPDRIVE => {
                 if b == Button::Left {
