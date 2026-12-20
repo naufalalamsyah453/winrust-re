@@ -27,7 +27,8 @@ use winrust_ui::{
     anim,
     core::App,
     frame::{Button, Cx, Frame, Id, Mods},
-    gfx::{Canvas, Picture, Rect},
+    gfx::{Align, Canvas, Picture, Rect},
+    widgets::{caption, look as ui_look, picker::Choice},
 };
 
 use crate::look;
@@ -168,6 +169,8 @@ pub fn layout(size: (f32, f32), p: &Player, now: Ms) -> Layout {
     }
 }
 
+const PICKER_CAPTION: f32 = 36.0;
+
 /// The player and what it shows.
 pub struct View {
     pub player: Player,
@@ -178,6 +181,7 @@ pub struct View {
     size: (f32, f32),
     /// The engine, the threads and the files; nothing in it runs without a window (`live.rs`).
     live: live::Live,
+    picker: Option<intake::BrowsePicker>,
 }
 
 impl View {
@@ -188,7 +192,7 @@ impl View {
 
     /// A view of a player that already is somewhere, with stills in place of video (the demos).
     pub fn with(player: Player, stills: Option<demo::Stills>) -> Self {
-        Self { player, art: Art::default(), stills, size: look::window::SIZE, live: live::Live::new() }
+        Self { player, art: Art::default(), stills, size: look::window::SIZE, live: live::Live::new(), picker: None }
     }
 
     /// The window's title and its Alt+Tab card: "<file> — Video player", or just the program's name with nothing open.
@@ -248,11 +252,12 @@ impl App for View {
     }
 
     fn min_size(&self) -> (f32, f32) {
-        if self.player.stand == Stand::Mini { look::window::MINI_MIN } else { look::window::MIN }
+        if self.picker.is_none() && self.player.stand == Stand::Mini { look::window::MINI_MIN } else { look::window::MIN }
     }
 
     /// The window is dragged by the top overlay (PLAN 1.6); the mini player by all of it that is not a button; full screen by nothing.
     fn caption_height(&self) -> f32 {
+        if self.picker.is_some() { return PICKER_CAPTION; }
         match self.player.stand {
             Stand::Normal => look::top::H,
             Stand::Full => 0.0,
@@ -264,6 +269,21 @@ impl App for View {
         self.size = f.size;
         self.upload(c);
         self.live.show(c, &mut self.art);
+        if let Some(picker) = &mut self.picker {
+            let (w, h) = f.size;
+            let title = Rect::new(0.0, 0.0, w, PICKER_CAPTION);
+            c.fill(title, 0.0, ui_look::MENU_SOLID);
+            let right = caption::window_buttons(c, f, title);
+            c.text_fit("VideoView", Rect::new(14.0, 0.0, (right - 28.0).max(1.0), PICKER_CAPTION), ui_look::BODY, ui_look::T1, Align::Start);
+            if w >= 350.0 && h >= 275.0 {
+                picker.ui.draw(c, f, Rect::new(0.0, PICKER_CAPTION, w, h - PICKER_CAPTION));
+            } else {
+                let area = Rect::new(0.0, PICKER_CAPTION, w, (h - PICKER_CAPTION).max(0.0));
+                c.fill(area, 0.0, ui_look::MENU_SOLID);
+                c.text_fit("Resize the window or press Esc.", area, ui_look::BODY, ui_look::T1, Align::Center);
+            }
+            return;
+        }
         let lay = layout(f.size, &self.player, f.now);
         let (p, art) = (&self.player, &self.art);
         c.fill(lay.window, 0.0, look::WIN);
@@ -278,47 +298,77 @@ impl App for View {
     }
 
     fn click(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(picker) = &mut self.picker {
+            let choice = picker.ui.click(id, b, cx);
+            if let Some(choice) = choice { self.finish_picker(choice, cx); }
+            return;
+        }
         if b == Button::Left {
             self.send(id, Ev::Click { x, y }, cx);
         }
     }
 
     fn down(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(picker) = &mut self.picker {
+            if b == Button::Left { picker.ui.down(id, x, cx); }
+            return;
+        }
         if b == Button::Left {
             self.send(id, Ev::Down { x, y }, cx);
         }
     }
 
     fn drag(&mut self, id: Id, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(picker) = &mut self.picker { picker.ui.drag(id, x, cx); return; }
         self.send(id, Ev::Drag { x, y }, cx);
     }
 
     fn release(&mut self, id: Id, cx: &mut Cx) {
+        if let Some(picker) = &mut self.picker { picker.ui.release(id); return; }
         self.send(id, Ev::Up, cx);
     }
 
     fn double(&mut self, id: Id, cx: &mut Cx) {
+        if self.picker.is_some() { return; }
         self.send(id, Ev::Double, cx);
     }
 
     fn wheel_at(&mut self, id: Option<Id>, _x: f32, _y: f32, _dx: f32, dy: f32, _mods: Mods, cx: &mut Cx) {
+        if let Some(picker) = &mut self.picker { picker.ui.wheel(dy, cx); return; }
         if let Some(id) = id {
             self.send(id, Ev::Wheel { dy }, cx);
         }
     }
 
     fn key(&mut self, vk: u32, mods: Mods, cx: &mut Cx) -> bool {
+        if let Some(picker) = &mut self.picker {
+            let (used, choice) = picker.ui.key(vk, mods, cx);
+            if let Some(choice) = choice { self.finish_picker(choice, cx); }
+            return used;
+        }
+        if !cx.alt && mods.ctrl && vk == u32::from('O') {
+            if mods.shift { self.browse_folder(cx); } else { self.browse(cx); }
+            return true;
+        }
         let Some(cmd) = crate::keys::command(vk, mods, cx.alt) else { return false };
         self.apply(cmd, cx);
         true
     }
 
+    fn text(&mut self, value: &str, cx: &mut Cx) {
+        if let Some(picker) = &mut self.picker { picker.ui.text(value, cx); }
+    }
+
     fn wake(&mut self, cx: &mut Cx) {
         self.on_wake(cx);
+        if let Some(picker) = &mut self.picker {
+            picker.ui.poll(cx);
+            if picker.ui.loading() { cx.wake_in(50); }
+        }
     }
 
     fn pointer(&mut self, at: Option<(f32, f32)>, cx: &mut Cx) {
-        self.on_pointer(at, cx);
+        if self.picker.is_none() { self.on_pointer(at, cx); }
     }
 
     fn message(&mut self, msg: u32, _wp: usize, _lp: isize, cx: &mut Cx) {
@@ -330,24 +380,25 @@ impl App for View {
     }
 
     fn command(&mut self, tag: u32, _choice: usize, cx: &mut Cx) {
-        self.on_command(tag, cx);
+        if self.picker.is_none() { self.on_command(tag, cx); }
     }
 
     fn close(&mut self, cx: &mut Cx) -> bool {
+        if self.picker.is_some() { self.finish_picker(Choice::Cancel, cx); return false; }
         self.on_close(cx);
         true
     }
 
     fn drag_over(&mut self, paths: &[String], _x: f32, _y: f32) -> bool {
-        self.on_drag_over(paths)
+        self.picker.is_none() && self.on_drag_over(paths)
     }
 
     fn drag_leave(&mut self, cx: &mut Cx) {
-        self.apply(Cmd::DropOver(false), cx);
+        if self.picker.is_none() { self.apply(Cmd::DropOver(false), cx); }
     }
 
     fn drop(&mut self, paths: Vec<String>, _x: f32, _y: f32, cx: &mut Cx) {
-        self.on_drop(paths, cx);
+        if self.picker.is_none() { self.on_drop(paths, cx); }
     }
 
     fn copy_data(&mut self, tag: usize, data: &[u8], cx: &mut Cx) -> bool {

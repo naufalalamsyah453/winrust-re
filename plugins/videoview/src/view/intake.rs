@@ -4,14 +4,31 @@
 //! the one arm for it.
 use std::path::{Path, PathBuf};
 
-use winrust_ui::{anim, frame::Cx};
+use winrust_ui::{
+    anim,
+    frame::{Cursor, Cx},
+    widgets::picker::{Choice, Mode, Picker},
+};
 
 use super::View;
 use crate::look;
 use crate::shell;
 use crate::single;
-use crate::types::Cmd;
+use crate::types::{Cmd, Stand};
 use crate::{queue, subs};
+
+/// Freeze the subtitle owner while the picker is open; autoplay must not
+/// attach a file to a different video.
+enum PickerKind {
+    Videos,
+    Folder,
+    Subtitles(PathBuf),
+}
+
+pub(super) struct BrowsePicker {
+    kind: PickerKind,
+    pub(super) ui: Picker,
+}
 
 /// What a set of paths is for.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -85,22 +102,96 @@ impl View {
         }
         let paths = single::unpack(data);
         if !paths.is_empty() {
+            if self.picker.is_some() { self.finish_picker(Choice::Cancel, cx); }
             self.leave(Cmd::Open(paths));
         }
         single::bring_forward(cx.hwnd());
         true
     }
 
-    /// `Fx::Browse`: the file dialog over the window, and what was picked is opened. Only the program's own window asks the system.
+    /// The normal-sized in-window browser is used by both the toolbar and
+    /// Ctrl+O. Network and shell-only locations remain available explicitly
+    /// through the system dialog.
     pub(super) fn browse(&mut self, cx: &mut Cx) {
-        if !self.live.system {
-            return;
-        }
-        let files = shell::browse_videos(cx.hwnd());
-        if !files.is_empty() {
-            self.leave(Cmd::Open(files));
+        self.begin_picker(PickerKind::Videos, cx);
+    }
+
+    pub(super) fn browse_folder(&mut self, cx: &mut Cx) {
+        self.begin_picker(PickerKind::Folder, cx);
+    }
+
+    pub(super) fn browse_subtitles(&mut self, cx: &mut Cx) {
+        if !self.player.has_video() { return; }
+        let Some(video) = self.player.queue.current().map(|e| e.path.clone()) else { return };
+        self.begin_picker(PickerKind::Subtitles(video), cx);
+    }
+
+    fn begin_picker(&mut self, kind: PickerKind, cx: &mut Cx) {
+        if !self.live.system || self.picker.is_some() || self.player.dragging { return; }
+        self.apply(Cmd::ClosePop, cx);
+        self.apply(Cmd::DropOver(false), cx);
+        if self.player.stand == Stand::Full { self.apply(Cmd::Escape, cx); }
+        if self.player.stand == Stand::Mini { self.apply(Cmd::ToggleMini, cx); }
+        let near = self.player.queue.current().map(|e| e.path.clone());
+        let ui = match &kind {
+            PickerKind::Videos => Picker::open_filtered_multi(near.as_deref(), "Open videos", "Videos", &crate::EXTS, cx),
+            PickerKind::Folder => Picker::new(Mode::Folder, near.as_deref(), None, cx),
+            PickerKind::Subtitles(_) => Picker::open_filtered(near.as_deref(), "Add subtitles", "Subtitles", &subs::EXTS, cx),
+        };
+        self.picker = Some(BrowsePicker { kind, ui });
+        cx.cursor(Cursor::Arrow);
+        cx.wake_in(50);
+        cx.invalidate();
+    }
+
+    /// An engine-driven change of media also invalidates a subtitle picker,
+    /// including reopening the same path. Do not call back into the executor.
+    pub(super) fn cancel_subtitle_picker(&mut self, cx: &mut Cx) {
+        if self.picker.as_ref().is_some_and(|p| matches!(&p.kind, PickerKind::Subtitles(_))) {
+            self.picker = None;
+            cx.focus(super::ids::STAGE);
+            cx.toast_at("Video changed. Open subtitles again.", None, look::toast::BOTTOM_UI);
+            cx.invalidate();
         }
     }
+
+    pub(super) fn finish_picker(&mut self, choice: Choice, cx: &mut Cx) {
+        let Some(BrowsePicker { kind, ui: _ }) = self.picker.take() else { return };
+        // Drop the in-window picker before opening a fallback dialog. The
+        // fallback for a folder uses the parent of the first chosen video.
+        let choice = match (&kind, choice) {
+            (PickerKind::Videos, Choice::System) if self.live.system => Choice::Open(shell::browse_videos(cx.hwnd())),
+            (PickerKind::Folder, Choice::System) if self.live.system => {
+                let paths = shell::browse_videos(cx.hwnd());
+                paths.first().and_then(|p| p.parent()).map(|p| Choice::Folder(p.to_owned())).unwrap_or(Choice::Cancel)
+            }
+            (PickerKind::Subtitles(_), Choice::System) if self.live.system => {
+                crate::timedtext::browse(cx.hwnd()).map(|p| Choice::Open(vec![p])).unwrap_or(Choice::Cancel)
+            }
+            (_, choice) => choice,
+        };
+        match (kind, choice) {
+            (_, Choice::Cancel) => {}
+            (_, Choice::Open(paths)) if paths.is_empty() => {}
+            (PickerKind::Videos, Choice::Open(paths)) if paths.iter().all(|p| p.is_file() && queue::is_video(p)) => {
+                self.apply(Cmd::Open(paths), cx);
+            }
+            (PickerKind::Folder, Choice::Folder(folder)) if folder.is_dir() => {
+                self.apply(Cmd::Open(vec![folder]), cx);
+            }
+            (PickerKind::Subtitles(video), Choice::Open(mut paths)) if paths.len() == 1 && paths[0].is_file() && is_sub(&paths[0]) => {
+                if self.player.has_video() && self.player.queue.current().is_some_and(|e| e.path == video) {
+                    self.apply(Cmd::AddSubFile(paths.remove(0)), cx);
+                } else {
+                    cx.toast_at("Video changed. Open subtitles again.", None, look::toast::BOTTOM_UI);
+                }
+            }
+            _ => cx.toast_at("Choose a supported existing file or folder.", None, look::toast::BOTTOM_UI),
+        }
+        cx.focus(super::ids::STAGE);
+        self.apply(Cmd::Poke, cx);
+    }
+
 }
 
 #[cfg(test)]
@@ -230,6 +321,63 @@ mod tests {
         core.files(strings(&[dir.join("b.mkv"), dir.join("a.mkv")]), 5.0, 5.0, 0);
         let names: Vec<String> = view.borrow().player.queue.entries().iter().map(|e| e.name.clone()).collect();
         assert_eq!(names, ["b.mkv", "a.mkv"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_video_picker_cancel_and_invalid_selection_keep_queue() {
+        let dir = folder("native-video", &["a.mkv", "b.MP4", "note.txt"]);
+        let mut v = View::new();
+        let mut cx = Cx::default();
+        v.apply(Cmd::Open(vec![dir.join("a.mkv")]), &mut cx);
+        v.live.system = true;
+        v.browse(&mut cx);
+        v.live.system = false;
+        assert!(v.picker.is_some());
+        assert!(v.key(0x1b, winrust_ui::frame::Mods { ctrl: false, shift: false }, &mut cx));
+        assert!(v.picker.is_none());
+        assert_eq!(v.player.queue.current().unwrap().name, "a.mkv");
+
+        v.live.system = true;
+        v.browse(&mut cx);
+        v.live.system = false;
+        v.finish_picker(Choice::Open(vec![dir.join("b.MP4"), dir.join("note.txt")]), &mut cx);
+        assert_eq!(v.player.queue.current().unwrap().name, "a.mkv");
+
+        v.live.system = true;
+        v.browse(&mut cx);
+        v.live.system = false;
+        v.finish_picker(Choice::Open(vec![dir.join("b.MP4"), dir.join("a.mkv")]), &mut cx);
+        let names: Vec<_> = v.player.queue.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["b.MP4", "a.mkv"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_folder_picker_and_subtitle_owner() {
+        let dir = folder("native-folder", &["a.mkv", "b.mkv", "sub.srt"]);
+        let mut v = View::new();
+        let mut cx = Cx::default();
+        v.live.system = true;
+        v.browse_folder(&mut cx);
+        v.live.system = false;
+        v.finish_picker(Choice::Folder(dir.clone()), &mut cx);
+        assert_eq!(v.player.queue.len(), 2);
+        v.live.system = true;
+        v.browse_subtitles(&mut cx);
+        v.live.system = false;
+        assert!(v.picker.is_some());
+        v.finish_picker(Choice::Open(vec![dir.join("sub.srt")]), &mut cx);
+        assert_eq!(v.player.sub, Some(SubSource::File(dir.join("sub.srt"))));
+
+        v.live.system = true;
+        v.browse_subtitles(&mut cx);
+        v.live.system = false;
+        assert!(v.picker.is_some());
+        v.apply(Cmd::Open(vec![dir.join("b.mkv")]), &mut cx);
+        assert!(v.picker.is_none());
+        v.finish_picker(Choice::Open(vec![dir.join("sub.srt")]), &mut cx);
+        assert_ne!(v.player.sub, Some(SubSource::File(dir.join("sub.srt"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

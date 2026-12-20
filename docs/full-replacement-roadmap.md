@@ -76,8 +76,12 @@ copy/flush/compare them before exporting primary bytes, re-lock and verify
 the exact output stream table. Reject unsupported names/types, unavailable
 catalogs and non-NTFS targets for ADS. Refuse rather than silently omit; partial
 new output may remain, originals kept. Four new tests and extended existing
-named-stream fixture; Windows CI and desktop acceptance pending. Next: inspect
-CI, continue remaining P0 coverage; test shell popup and Recycle Bin on Windows.
+named-stream fixture; Windows CI passed (50562843443), publish skipped;
+desktop acceptance remains pending. VideoView now uses the shared themed
+picker for videos, folders and subtitles with explicit system fallback and
+three new regression tests. Windows CI and desktop acceptance pending for
+VideoView. Next: inspect CI, continue remaining P0 coverage; test shell popup
+and Recycle Bin on Windows.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -309,8 +313,8 @@ Run one CI at a time; preserve the acceptance matrix below.
   refuses any named or unknown stream. Tests cover multiple/empty/Zone.Identifier
   streams, strict admission/size bounds, locked/late source stream, non-NTFS
   admission refusal and competing output stream, batch preflight and mapping.
-  Windows CI pending; actual cross-volume ADS, unsupported filesystems and
-  stream-sharing edge cases still need real Windows acceptance.
+  Windows CI passed (50562843443), publish skipped; actual cross-volume ADS,
+  unsupported filesystems and stream-sharing edge cases still need real Windows acceptance.
   Verify real UI rendering,
   actual separate-volume paths and Windows filesystem-specific behavior.
 - [ ] Transfer progress parity: real bytes/time, pause/resume, safely queue
@@ -1074,8 +1078,17 @@ Run one CI at a time; preserve the acceptance matrix below.
   Registry Editor share the guarded save implementation. A late arrival or
   modified target is refused; unsupported existing files (reparse, multi-link,
   >50 MiB) must use a new file name for interactive registry export. The
-  explicit CLI /e behavior is unchanged. Other applications and third-party
-  dialogs still need coverage. Native picker
+  explicit CLI /e behavior is unchanged. VideoView now uses the shared picker
+  for Browse Videos/Ctrl+O (filtered Ctrl-click multiselect), Ctrl+Shift+O
+  (folder) and Add subtitles (single supported subtitle file). Invalid or
+  missing paths are refused before changing the queue; one video still opens
+  its neighbours, multiple files keep selection order, a folder opens its
+  videos. The subtitle picker is tied to its current video and cancels when
+  media opens/closes. The picker owns pointer and keyboard input; opening it
+  from fullscreen or mini returns to normal. System fallback for folder mode
+  picks a video and opens its parent. Three regression tests; Windows CI and
+  real desktop acceptance pending. Other applications and third-party dialogs
+  still need coverage. Native picker
   does not yet create folders or browse virtual namespaces. Real visual/keyboard
   checks remain.
 
@@ -1172,7 +1185,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | File History direct candidates and Save copy | Use a disposable Windows user and configured local drive with at least two saved versions of a scratch file. Verify exact names, sizes, newest-first dates, unsupported folder/remote cases, disconnected or reused drive letter, mismatched config pairs/user ID, denied or locked files, reparse points and different stems/extensions. Backup and configuration remain unchanged; verify VSS actions stay mapped and no incomplete discovery is described as absence of backups. Include removable drive testing. On a distinct NTFS target, save a selected old copy to a new sibling and compare primary bytes. Verify original and backup stay unchanged; reject same/existing output names, modified/replaced candidate, changed mapped directory or config, named streams, locked files and an unplugged/reused drive. Non-NTFS and over-limit candidates remain list-only. Confirm source/date/size and catalog warning in the review; no in-place restoration. |
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
 | USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
-| Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. |
+| Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. In VideoView verify Browse Videos/Ctrl+O, supported file filter, Ctrl-click several videos in order, Ctrl+Shift+O folder selection, subtitle filter, Escape/window Close cancellation, system fallback (folder via a video), media change during open subtitle picker, normal/mini/fullscreen transitions and no transport keys reaching playback while browsing. |
 | Registry picker / export | Open a scratch .reg using the native picker; preview before any registry changes and cancel. Export a throwaway HKCU key to a new file, select an existing export and cancel, then approve replacement. Verify a late arrival or modified file is refused and the exported contents parse; use explicit system fallback. |
 | Administrator / UAC | From non-elevated Registry Editor invoke Run as administrator and deny the native Windows prompt; the original non-elevated window and registry remain unchanged. Approve via Windows and check the new process token. Repeat with standard-user credentials, existing administrator and differing policy, without changing policy or capturing credentials. No extra preflight or simulated consent UI. |
 | Install/upgrade/rollback | Clean VM and previous v0.8.34 installation, install/upgrade, reboot and uninstall; verify settings, registration, startup, and restoration of any shell integrations. |

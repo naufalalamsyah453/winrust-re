@@ -3,7 +3,7 @@
 //!
 //! Modifiers: Shift widens the arrow jumps to 30 s and changes nothing else of the letter, arrow and Space keys. With Shift the digit
 //! and punctuation keys are other characters in the mockup (`!`, `{`, `<`), so they map to nothing. With Ctrl or Alt held nothing is
-//! the player's except `Ctrl+M` (mini), so the system's shortcuts (Ctrl+C, Alt+Left) are left alone.
+//! the model's except `Ctrl+M` (mini); the view handles Ctrl+O and Ctrl+Shift+O for its native pickers before asking this mapper.
 use winrust_ui::frame::Mods;
 
 use crate::types::{Cmd, Side, rule};

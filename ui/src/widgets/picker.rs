@@ -132,8 +132,15 @@ impl Picker {
         Self::open_filtered(near, "Open picture", "Pictures", extensions, cx)
     }
     pub fn open_filtered(near: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], cx: &mut Cx) -> Self {
+        Self::filtered_open(near,title,label,extensions,false,cx)
+    }
+    /// Filtered Open with the original bounded Ctrl-click multiselection.
+    pub fn open_filtered_multi(near: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], cx: &mut Cx) -> Self {
+        Self::filtered_open(near,title,label,extensions,true,cx)
+    }
+    fn filtered_open(near: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], multiple:bool, cx: &mut Cx) -> Self {
         let mut s = Self::new(Mode::Open, near, None, cx);
-        s.title=title; s.filter_name=label; s.extensions=extensions; s.txt=true; s.multiple=false; s.refilter(); s
+        s.title=title; s.filter_name=label; s.extensions=extensions; s.txt=true; s.multiple=multiple; s.refilter(); s
     }
     pub fn save_filtered(near: Option<&Path>, suggested: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], default_ext: &'static str, cx: &mut Cx) -> Self {
         let mut s = Self::new(Mode::Save, near, suggested, cx);
@@ -391,6 +398,24 @@ mod tests {
         assert_eq!(p.visible.len(),2);
         p.select(0,false,&mut cx);p.select(1,true,&mut cx);
         assert_eq!(p.accept(),Some(Choice::Open(vec![dir.join("b.png")])));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn video_filter_keeps_ctrl_multiselection(){
+        let dir=std::env::temp_dir().join(format!("wr-picker-video-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();
+        for n in ["a.MP4","b.mkv","c.srt"]{fs::write(dir.join(n),b"x").unwrap();}
+        let near=dir.join("a.MP4");
+        let mut cx=Cx::default();
+        let mut p=Picker::open_filtered_multi(Some(&near),"Open videos","Videos",&["mp4","mkv"],&mut cx);
+        for _ in 0..200{
+            p.poll(&mut cx);
+            if !p.loading(){break}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(p.ready);assert_eq!(p.visible.len(),2);
+        p.select(0,false,&mut cx);p.select(1,true,&mut cx);
+        assert_eq!(p.accept(),Some(Choice::Open(vec![dir.join("a.MP4"),dir.join("b.mkv")])));
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]

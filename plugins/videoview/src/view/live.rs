@@ -42,7 +42,6 @@ use crate::shell;
 use crate::smtc;
 use crate::store;
 use crate::subs;
-use crate::timedtext;
 use crate::types::{Cmd, Event, Fx, MSG_ENGINE, MSG_PROBE, MSG_SAVED, MSG_SHELF, MSG_TICK, Media, Ms, Pixels, Source, Stand, SubSource};
 
 /// Where the settings and the resume lines live.
@@ -464,8 +463,14 @@ impl View {
         let mut wake: Option<u32> = None;
         for f in fx {
             match f {
-                Fx::Open { src, .. } => self.open_file(src, cx),
-                Fx::Close => self.close_file(),
+                Fx::Open { src, .. } => {
+                    self.cancel_subtitle_picker(cx);
+                    self.open_file(src, cx);
+                }
+                Fx::Close => {
+                    self.cancel_subtitle_picker(cx);
+                    self.close_file();
+                }
                 Fx::Play => self.with_engine(|e| e.play()),
                 Fx::Pause => self.with_engine(|e| e.pause()),
                 Fx::Seek { t, exact } => self.with_engine(|e| e.seek(t, exact)),
@@ -491,11 +496,7 @@ impl View {
                 }
                 Fx::SubDelay(_) => {}
                 Fx::LoadSubs(path) => self.load_subs(path),
-                Fx::BrowseSubs => {
-                    if let Some(p) = timedtext::browse(cx.hwnd()) {
-                        self.apply(Cmd::AddSubFile(p), cx);
-                    }
-                }
+                Fx::BrowseSubs => self.browse_subtitles(cx),
                 // the model draws the HUD, the toast and the flash itself (`stage`), from its own state; these two are for a model that
                 // would rather the host did
                 Fx::Hud(_) | Fx::Flash => {}
@@ -1053,7 +1054,7 @@ impl View {
         self.apply(Cmd::Tick, cx);
         // the pointer rests over a picture whose controls have gone: it goes too, until it moves
         let now = anim::now_ms();
-        if self.live.hwnd != 0 && cx.pointer.is_some() && self.player.stand != Stand::Mini && !self.player.controls_visible(now) {
+        if self.picker.is_none() && self.live.hwnd != 0 && cx.pointer.is_some() && self.player.stand != Stand::Mini && !self.player.controls_visible(now) {
             cx.cursor(Cursor::Hidden);
         }
     }
