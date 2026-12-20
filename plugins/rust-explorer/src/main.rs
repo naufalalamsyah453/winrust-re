@@ -35,6 +35,7 @@ mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod transfer_popup;
 mod eject;
 mod network_map;
+mod portable_devices; // Read-only WPD device and storage browser
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod shellmenu; // the bar's menu for files and folders: the shell's items offered to it, what it chooses run here

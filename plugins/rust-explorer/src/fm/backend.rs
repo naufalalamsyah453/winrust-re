@@ -116,6 +116,8 @@ pub enum Do {
     /// WinRust's Map Network Drive dialog, on a worker; the sidebar lists the drives
     /// again when it closes (`MSG_PLACES`).
     MapDrive,
+    /// Open the read-only WPD device browser; never navigate to a synthetic filesystem path.
+    PortableDevices,
     DisconnectDrive(PathBuf),
     /// "Run as administrator".
     RunAs(PathBuf),

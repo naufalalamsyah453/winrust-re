@@ -455,7 +455,7 @@ impl Fm {
         c.fill(r, 0.0, SIDE);
         c.fill(Rect::new(r.x + r.w - 1.0, r.y, 1.0, r.h), 0.0, ink(0.05));
         let (np, nd) = (self.places.quick.len(), self.places.drives.len());
-        let content_h = 10.0 + 28.0 + np as f32 * 33.0 + 10.0 + 33.0 + nd as f32 * 54.0 + 33.0 + 10.0 + 33.0 + 10.0;
+        let content_h = 10.0 + 28.0 + np as f32 * 33.0 + 10.0 + 33.0 + nd as f32 * 54.0 + 33.0 + 33.0 + 10.0 + 33.0 + 10.0;
         let mut side = std::mem::take(&mut self.side);
         let pc_cur = self.at_pc() && !self.searching();
         let bin_cur = self.at_bin();
@@ -529,7 +529,17 @@ impl Fm {
                 }
                 places_geo.push((b, d.root.clone()));
             }
-            // "Map network drive…" ends the drives: Windows' own dialog (#23)
+            // WPD devices do not have drive-letter paths. Browse in a WinRust-owned window.
+            let b = Rect::new(x, v.at(y), wd, 32.0);
+            y += 33.0;
+            let hot = f.focusable(ID_PORTABLE, b);
+            f.hand();
+            let portable=t!("Портативные устройства…", "Portable devices…", ja: "ポータブル デバイス…", pt: "Dispositivos portáteis…", zh: "便携设备…");
+            f.tip(portable);
+            plate(c,b,false,hot.hover,false);
+            c.icon("M7 3h10v18H7zM10 18h4",(b.x+10.0+8.0,b.cy()),16.0,1.9,T3,0.0);
+            c.text_fit(portable,Rect::new(b.x+36.0,b.y,b.w-46.0,b.h),BODY_M,T2,Align::Start);
+            // Map network drive opens WinRust's mapping dialog.
             let b = Rect::new(x, v.at(y), wd, 32.0);
             y += 33.0;
             let hot = f.item(ID_MAPDRIVE, b);

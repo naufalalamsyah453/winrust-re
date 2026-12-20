@@ -145,8 +145,17 @@ built all binaries but failed workspace test compilation (E0063: missing
 Repair shares a single constructor between real and test dialogs, verifies
 Cancel/Escape with independent fresh positive fixture, and invalidates layout
 proof on each page transition (including navigation back to a previously
-rendered page). One new regression; retry CI pending. Next: inspect retry,
-continue remaining MTP/PTP, device/network and other P0 code.
+rendered page). One new regression; retry Windows CI [50607035133](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50607035133)
+passed; publish skipped. MTP/PTP foundation: native WinRust sidebar action opens
+a read-only Windows Portable Devices browser. Use IPortableDeviceManager and
+one MTA session worker, explicit GENERIC_READ client info, opaque session IDs
+and verified parent/child properties; enumerate supported storage and folder
+objects, show files, paginate and distinguish empty, partial or failed listings.
+No virtual filesystem paths, Shell delegation or mutations. Bounded 32 devices,
+512 objects per scan, 32 folder levels. Worker channels keep UI responsive;
+close never joins a provider-blocked worker or starts another while it is active.
+Six pure tests and one Explorer route test; Windows CI pending. Next: inspect
+CI, implement guarded resource-stream copy-out/copy-in and remaining P0 code.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1111,7 +1120,19 @@ Run one CI at a time; preserve the acceptance matrix below.
   recovery, remaining supported ACL/Deny rights/account classes and advanced
   ACE types, real file/folder inheritance, ownership, current/named-user
   Effective Access and bounded existing-child Allow/Deny Apply acceptance.
-- [ ] MTP/PTP browsing and transfer (requires physical phone).
+- [ ] MTP/PTP browsing and transfer. Initial read-only WPD browser uses
+  IPortableDeviceManager discovery, GENERIC_READ device sessions and bounded
+  object/property enumeration (32 devices, 512 objects per listing, depth 32).
+  A WinRust-owned Portable devices window supports selecting a device,
+  storage/folder navigation, Back/Refresh/Devices and paged results. Never
+  reinterpret object IDs as local paths; exact ID and parent are verified,
+  unsupported types and incomplete/limited lists are explicit. All COM
+  interfaces remain on one worker; closing the window does not block on a
+  slow provider, and a pending worker prevents duplicate sessions. No copy,
+  rename, delete or write operation yet. Six pure model/worker tests and one
+  Explorer route test; Windows CI pending. Next: guarded WPD-to-local and
+  local-to-WPD transfer, verified resource streams and progress/cancel.
+  Physical-phone MTP/PTP acceptance belongs to the owner after v0.8.36.
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;
   alternate credentials use the opt-in system wizard. Explicit Discover uses
@@ -1145,7 +1166,8 @@ Run one CI at a time; preserve the acceptance matrix below.
   then repeat the complete plan with the scheduler slot still held. Cancel,
   Escape, close and nonprimary clicks do not approve. Five new tests and
   updated prior regressions; initial CI 50585742418 built but failed test compilation.
-  Constructor/test and page-layout invalidation follow-up; retry CI pending.
+  Constructor/test and page-layout invalidation follow-up; retry Windows CI
+  passed (50607035133).
   Unmounted partitions not exposed
   as volumes, long/Unicode paths, multi-extent and complex layouts and USB
   bridges that do not report USB remain unsupported or conservatively refused;

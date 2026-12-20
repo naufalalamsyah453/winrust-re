@@ -1480,6 +1480,24 @@ fn map_network_drive_in_the_sidebar_asks_for_windows_dialog_and_goes_nowhere() {
     // its id is clear of the drives' eject buttons and of the bin
     assert!(ID_EJECT + 40 <= ID_MAPDRIVE && ID_MAPDRIVE < ID_BIN);
 }
+ 
+#[test]
+fn portable_device_browser_opens_only_on_primary_click_and_is_not_a_path(){
+    let mut t=T::new("folder");
+    let dir=t.dir();
+    let tabs=t.fm.tabs.len();
+    t.fake.take_calls();
+    t.click(ID_PORTABLE,Button::Left);
+    assert_eq!(t.calls(),["PortableDevices"]);
+    assert_eq!(t.dir(),dir);
+    assert_eq!(t.fm.tabs.len(),tabs);
+    t.click(ID_PORTABLE,Button::Middle);
+    t.click(ID_PORTABLE,Button::Right);
+    assert!(t.calls().is_empty());
+    assert!(t.menu.is_none());
+    assert!(ID_EJECT+40<=ID_PORTABLE&&ID_PORTABLE<ID_MAPDRIVE&&ID_MAPDRIVE<ID_BIN);
+}
+
 
 // ---------------------------------------------------------------------------------------------------------------------
 // the Recycle Bin
