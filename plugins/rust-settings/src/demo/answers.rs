@@ -439,9 +439,16 @@ impl Os for Demo {
     fn wallpaper_name(&self) -> String {
         self.with(|s| s.walls[s.wall].0.clone())
     }
-    fn wallpaper_pick(&self, _owner: isize) -> Result<(), ()> {
-        self.note("wallpaper_pick");
+    fn wallpaper_picker(&self, cx: &mut winrust_ui::frame::Cx) -> winrust_ui::widgets::picker::Picker {
+        winrust_ui::widgets::picker::Picker::preview_images("Choose wallpaper", "Pictures", &crate::sys::WALLPAPER_EXTS, cx)
+    }
+    fn wallpaper_apply(&self, path: &std::path::Path) -> Result<(), ()> {
+        self.note(format!("wallpaper_apply {}", path.display()));
         Ok(())
+    }
+    fn wallpaper_pick(&self, _owner: isize) -> Result<bool, ()> {
+        self.note("wallpaper_pick");
+        Ok(true)
     }
     fn wallpapers(&self) -> Vec<Wall> {
         self.with(|s| s.walls.iter().enumerate().map(|(i, (label, fill))| Wall { label: label.clone(), fill: *fill, on: i == s.wall, pic: None }).collect())

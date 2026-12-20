@@ -82,8 +82,11 @@ picker for videos, folders and subtitles with explicit system fallback and
 three new regression tests. Windows CI passed (50567938229), publish skipped;
 VideoView desktop acceptance remains pending. System Configuration now has a
 native read-only Overview and Services window, canonical msconfig routing,
-Startup hand-off and explicit Windows fallback. Four tests; CI and desktop
-acceptance pending. Next: inspect CI, continue remaining P0 coverage.
+Startup hand-off and explicit Windows fallback. Four tests; Windows CI passed
+(50573592675), publish skipped; desktop acceptance pending. Settings wallpaper
+now uses the shared filtered picker with explicit system fallback, preserving
+existing wallpaper apply style. Four new tests; CI and desktop acceptance
+pending. Next: inspect CI, continue remaining P0 coverage.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1090,7 +1093,16 @@ Run one CI at a time; preserve the acceptance matrix below.
   from fullscreen or mini returns to normal. System fallback for folder mode
   picks a video and opens its parent. Three regression tests; Windows CI passed (50567938229), publish skipped;
   real desktop acceptance pending. Other applications and third-party dialogs
-  still need coverage. Native picker
+  still need coverage. Settings Personalization now uses shared single-select
+  Choose wallpaper, starting near last user picture/current picture/Pictures
+  folder. Escape and the window close first cancel the picker; the content
+  beneath cannot receive picker input. Native and explicit System dialog
+  selection share existing-file/type validation and the existing documented
+  wallpaper API, retaining the user's style. Cancellation and failure are
+  distinct; only a successful apply updates remembered wallpaper/bar. Demo
+  uses a deterministic no-filesystem listing; four new regression tests and
+  updated existing wallpaper tests. CI and real-desktop acceptance pending.
+  Native picker
   does not yet create folders or browse virtual namespaces. Real visual/keyboard
   checks remain.
 
@@ -1123,8 +1135,8 @@ Run one CI at a time; preserve the acceptance matrix below.
   distinguished), paging and explicit refresh. Startup opens WinRust Task
   Manager's Startup page; unsupported boot/service configuration editing uses
   the explicit Windows msconfig button, preserving native UAC. No boot, service
-  or registry mutation in this window. Four focused tests; CI and real-desktop
-  acceptance pending. Next: small/default/mixed-DPI screenshots, keyboard/focus,
+  or registry mutation in this window. Four focused tests; Windows CI passed (50573592675), publish skipped;
+  real-desktop acceptance pending. Next: small/default/mixed-DPI screenshots, keyboard/focus,
   denied scan and launch failure tests, other native control-panel replacements
   and safe parity. Do not mark this read-only increment as a full replacement.
 
@@ -1193,7 +1205,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | File History direct candidates and Save copy | Use a disposable Windows user and configured local drive with at least two saved versions of a scratch file. Verify exact names, sizes, newest-first dates, unsupported folder/remote cases, disconnected or reused drive letter, mismatched config pairs/user ID, denied or locked files, reparse points and different stems/extensions. Backup and configuration remain unchanged; verify VSS actions stay mapped and no incomplete discovery is described as absence of backups. Include removable drive testing. On a distinct NTFS target, save a selected old copy to a new sibling and compare primary bytes. Verify original and backup stay unchanged; reject same/existing output names, modified/replaced candidate, changed mapped directory or config, named streams, locked files and an unplugged/reused drive. Non-NTFS and over-limit candidates remain list-only. Confirm source/date/size and catalog warning in the review; no in-place restoration. |
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
 | USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
-| Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. In VideoView verify Browse Videos/Ctrl+O, supported file filter, Ctrl-click several videos in order, Ctrl+Shift+O folder selection, subtitle filter, Escape/window Close cancellation, system fallback (folder via a video), media change during open subtitle picker, normal/mini/fullscreen transitions and no transport keys reaching playback while browsing. |
+| Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. In VideoView verify Browse Videos/Ctrl+O, supported file filter, Ctrl-click several videos in order, Ctrl+Shift+O folder selection, subtitle filter, Escape/window Close cancellation, system fallback (folder via a video), media change during open subtitle picker, normal/mini/fullscreen transitions and no transport keys reaching playback while browsing. In Settings Personalization verify Choose wallpaper starts near the last picture, supported filter, cancel/Escape/window Close without changes, single selection, missing/invalid file refusal, actual wallpaper and style preservation, explicit System dialog success/cancel/failure and native theme/DPI. |
 | Registry picker / export | Open a scratch .reg using the native picker; preview before any registry changes and cancel. Export a throwaway HKCU key to a new file, select an existing export and cancel, then approve replacement. Verify a late arrival or modified file is refused and the exported contents parse; use explicit system fallback. |
 | Administrator / UAC | From non-elevated Registry Editor invoke Run as administrator and deny the native Windows prompt; the original non-elevated window and registry remain unchanged. Approve via Windows and check the new process token. Repeat with standard-user credentials, existing administrator and differing policy, without changing policy or capturing credentials. No extra preflight or simulated consent UI. |
 | Install/upgrade/rollback | Clean VM and previous v0.8.34 installation, install/upgrade, reboot and uninstall; verify settings, registration, startup, and restoration of any shell integrations. |

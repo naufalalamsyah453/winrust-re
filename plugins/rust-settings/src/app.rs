@@ -16,6 +16,7 @@ use winrust_ui::{
         field::{self, FieldStyle},
         field_model::{Ev, TextField},
         overlay::MenuItem,
+        picker::{Choice as WallpaperChoice, Picker},
         scroll::{self},
         scroll_model::Scroll,
     },
@@ -26,7 +27,7 @@ use windows_sys::Win32::NetworkManagement::WiFi::wlan_notification_acm_connectio
 use crate::{
     pair::{self, Dialog, Eff, Left, Stage},
     Cmd, Done, GAct, Line, Op, Page, Row, audio, bt, choices, choose, display, finish_confirm, forget_programs, is_seg, listed, more, os::{Note, Ping, os}, page, pages, search, slider_value, toggle_adapter, wifi,
-    APPS_PAGE, BT_PAGE, CONFIRM_SECS, NET_PAGE, PAGES, PERSONALIZE, POWER_PAGE,
+    APPS_PAGE, BT_PAGE, CONFIRM_SECS, NET_PAGE, PAGES, PERSONALIZE, PERSONAL_PAGE, POWER_PAGE,
 };
 
 mod fields; // the text fields of the lines that unfold, the pointer in a field or on a slider
@@ -220,6 +221,7 @@ pub struct Settings {
     pub wu_chip: Option<Rect>,
     /// The thumbnails of the Personalization page's wallpapers as pictures of the device (by the thumbnail's address).
     pub wall_pics: Vec<(usize, winrust_ui::gfx::Picture)>,
+    pub(crate) wallpaper_picker: Option<Picker>,
     /// The size of the window, DIPs (the picture of the arrangement is mapped from it).
     pub win: (f32, f32),
     /// The Right-click menu page: a switch was flipped since the page was opened ("Saved. ..." under the description).
@@ -289,6 +291,7 @@ impl Settings {
             rd: None,
             wu_chip: None,
             wall_pics: Vec::new(),
+            wallpaper_picker: None,
             win: (1000.0, 720.0),
             menu_dirty: false,
             menu_new: None,
@@ -389,7 +392,8 @@ impl Settings {
     fn schedule(&mut self, cx: &mut Cx) {
         let now = anim::now_ms();
         let pair = self.pair.as_ref().and_then(Dialog::due);
-        let next = [Some(self.next_refresh), self.follow, self.give_up, self.tick_at, pair].into_iter().flatten().min();
+        let picker = self.wallpaper_picker.as_ref().filter(|p| p.loading()).map(|_| now + 50);
+        let next = [Some(self.next_refresh), self.follow, self.give_up, self.tick_at, pair, picker].into_iter().flatten().min();
         if let Some(t) = next {
             cx.wake_in(t.saturating_sub(now).clamp(1, u64::from(u32::MAX)) as u32);
         }
@@ -562,11 +566,7 @@ impl Settings {
                         self.cleaning = true;
                         o.temp_clean(note());
                     }
-                    Cmd::Wallpaper => {
-                        if o.wallpaper_pick(self.hwnd).is_ok() {
-                            self.say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado"), cx);
-                        }
-                    }
+                    Cmd::Wallpaper => self.begin_wallpaper_picker(cx),
                     Cmd::EmptyBin => {
                         if o.bin_empty(self.hwnd) {
                             self.say(t!("Корзина очищена", "Recycle Bin emptied", ja: "ごみ箱を空にしました", pt: "Lixeira esvaziada", zh: "回收站已清空"), cx);
@@ -617,6 +617,41 @@ impl Settings {
             }
         }
         self.read_page();
+        cx.invalidate();
+    }
+
+    /// The wallpaper browser uses the same in-window picker as PhotoView.
+    /// The demo OS supplies an in-memory listing; no system setting changes
+    /// before the user confirms a single valid picture.
+    fn begin_wallpaper_picker(&mut self, cx: &mut Cx) {
+        if self.page != PERSONAL_PAGE || self.wallpaper_picker.is_some() || self.confirm.is_some() || self.rd.is_some() || self.pair_shown() { return; }
+        self.pick = None;
+        self.wallpaper_picker = Some(os().wallpaper_picker(cx));
+        self.schedule(cx);
+        cx.invalidate();
+    }
+
+    pub(crate) fn finish_wallpaper_picker(&mut self, choice: WallpaperChoice, cx: &mut Cx) {
+        if self.wallpaper_picker.take().is_none() { return; }
+        let result = match choice {
+            WallpaperChoice::Cancel => Ok(false),
+            WallpaperChoice::System => os().wallpaper_pick(self.hwnd),
+            WallpaperChoice::Open(paths) if paths.len() == 1 && crate::sys::wallpaper_extension(&paths[0]) => {
+                os().wallpaper_apply(&paths[0]).map(|_| true)
+            }
+            _ => Err(()),
+        };
+        match result {
+            Ok(true) => {
+                self.say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado"), cx);
+                self.read_page();
+            }
+            Ok(false) => {}
+            Err(()) => self.say("Could not apply the selected wallpaper. Choose an existing supported image.", cx),
+        }
+        let n = self.pg.groups.iter().find_map(|g| if let crate::Extra::Walls(w) = &g.extra { Some(w.len()) } else { None }).unwrap_or(0);
+        cx.focus(ID_WALL + n as Id);
+        self.schedule(cx);
         cx.invalidate();
     }
 

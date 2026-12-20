@@ -266,6 +266,9 @@ fn the_buttons_of_the_group_titles_and_the_picture_run_their_commands() {
     // "Choose..." of the backgrounds is the picker, and a picture of the demo is a pick of the demo
     let (mut s, d) = win("personal");
     click(&mut s, ID_WALL + 5);
+    assert!(s.wallpaper_picker.is_some());
+    assert!(d.log().is_empty(), "opening the picker doesn't apply a picture");
+    s.finish_wallpaper_picker(winrust_ui::widgets::picker::Choice::System, &mut Cx::default());
     click(&mut s, ID_WALL + 2);
     assert_eq!(d.log(), vec!["wallpaper_pick", "wallpaper_select 2"]);
     // "Copy" puts the device details on the clipboard (the window's request; the demo has no clipboard to touch)
@@ -529,4 +532,44 @@ fn the_language_row_says_whether_the_other_programs_will_see_it() {
     s.command(TAG_PICK, 2, &mut cx);
     assert_eq!(d.log(), vec!["set_lang Ja"]);
     assert_eq!(toasts(&cx), vec![lang_note(true)]);
+}
+
+#[test]
+fn native_wallpaper_picker_owns_input_and_cancel_leaves_settings_unchanged() {
+    let (mut s, d) = win("personal");
+    click(&mut s, ID_WALL + 5);
+    assert!(s.wallpaper_picker.is_some());
+    click(&mut s, ID_WALL + 2);
+    click(&mut s, ID_NAV);
+    assert_eq!(s.page, crate::PERSONAL_PAGE);
+    assert!(d.log().is_empty(), "no click reaches Settings under the picker");
+    assert!(s.key(0x1b, Mods { ctrl: false, shift: false }, &mut Cx::default()));
+    assert!(s.wallpaper_picker.is_none());
+    assert!(d.log().is_empty());
+    click(&mut s, ID_WALL + 5);
+    assert!(!s.close(&mut Cx::default()), "window close cancels the picker first");
+    assert!(s.wallpaper_picker.is_none());
+    assert!(d.log().is_empty());
+}
+
+#[test]
+fn native_wallpaper_picker_applies_only_one_supported_image() {
+    use std::path::PathBuf;
+    use winrust_ui::widgets::picker::Choice;
+    let (mut s, d) = win("personal");
+    let img = PathBuf::from(r"C:\Pictures\Forest.jpg");
+    let bad = PathBuf::from(r"C:\Pictures\notes.txt");
+    click(&mut s, ID_WALL + 5);
+    s.finish_wallpaper_picker(Choice::Open(vec![bad]), &mut Cx::default());
+    assert!(d.log().is_empty());
+    click(&mut s, ID_WALL + 5);
+    s.finish_wallpaper_picker(Choice::Open(vec![img.clone(), img.clone()]), &mut Cx::default());
+    assert!(d.log().is_empty());
+    click(&mut s, ID_WALL + 5);
+    s.finish_wallpaper_picker(Choice::Open(vec![img.clone()]), &mut Cx::default());
+    assert_eq!(d.log(), vec![format!("wallpaper_apply {}", img.display())]);
+    assert!(s.wallpaper_picker.is_none());
+    // A stale duplicate completion from the closed picker is ignored.
+    s.finish_wallpaper_picker(Choice::Open(vec![img]), &mut Cx::default());
+    assert_eq!(d.log().len(), 1);
 }

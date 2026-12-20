@@ -205,6 +205,16 @@ fn picture_tile(cur: Option<&str>) -> Option<(String, bool)> {
     }
 }
 
+/// Start the picture picker at the last user picture, or a reasonable
+/// Pictures directory rather than a generated preset/cache.
+pub(crate) fn picker_near() -> Option<PathBuf> {
+    if let Some(p) = remembered().or_else(|| current_path().filter(|p| preset_of(p).is_none() && sys::wallpaper_extension(std::path::Path::new(p)))) {
+        return Some(PathBuf::from(p));
+    }
+    let pictures = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Pictures");
+    pictures.is_dir().then(|| pictures.join("wallpaper.jpg"))
+}
+
 /// Which preset the file at `path` is.
 fn preset_of(path: &str) -> Option<usize> {
     PRESETS.iter().position(|(id, ..)| preset_file(id).is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(path)))

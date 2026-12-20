@@ -2,6 +2,9 @@
 //! timer.
 
 use super::*;
+use winrust_ui::{gfx::Align, widgets::{caption, look as picker_look}};
+
+const PICKER_CAPTION: f32 = 36.0;
 
 impl App for Settings {
     fn title(&self) -> String {
@@ -13,12 +16,19 @@ impl App for Settings {
     }
 
     fn caption_height(&self) -> f32 {
-        56.0
+        if self.wallpaper_picker.is_some() { PICKER_CAPTION } else { 56.0 }
     }
 
     fn draw(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>) {
         self.win = f.size;
-        self.paint(c, f);
+        if let Some(picker) = &mut self.wallpaper_picker {
+            let (w, h) = f.size;
+            let title = Rect::new(0.0, 0.0, w, PICKER_CAPTION);
+            c.fill(title, 0.0, picker_look::MENU_SOLID);
+            let right = caption::window_buttons(c, f, title);
+            c.text_fit(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置"), Rect::new(14.0, 0.0, (right-28.0).max(1.0), PICKER_CAPTION), picker_look::BODY, picker_look::T1, Align::Start);
+            picker.draw(c, f, Rect::new(0.0, PICKER_CAPTION, w, (h-PICKER_CAPTION).max(0.0)));
+        } else { self.paint(c, f); }
     }
 
     fn start(&mut self, hwnd: isize) {
@@ -36,12 +46,14 @@ impl App for Settings {
     }
 
     /// The window is closing: a pairing that waits for an answer is let go, nothing is accepted.
-    fn close(&mut self, _cx: &mut Cx) -> bool {
+    fn close(&mut self, cx: &mut Cx) -> bool {
+        if self.wallpaper_picker.is_some() { self.finish_wallpaper_picker(WallpaperChoice::Cancel, cx); return false; }
         self.pair_abort();
         true
     }
 
-    fn down(&mut self, id: Id, _b: Button, x: f32, y: f32, cx: &mut Cx) {
+    fn down(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(p) = &mut self.wallpaper_picker { if b == Button::Left { p.down(id, x, cx); } return; }
         let now = anim::now_ms();
         match id {
             ID_PAIR_PIN => self.fields.pin.mouse_down(x, cx.mods.shift, now),
@@ -71,6 +83,7 @@ impl App for Settings {
     }
 
     fn drag(&mut self, id: Id, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(p) = &mut self.wallpaper_picker { p.drag(id, x, cx); return; }
         let now = anim::now_ms();
         match id {
             ID_PAIR_PIN => self.fields.pin.mouse_drag(x, now),
@@ -103,6 +116,7 @@ impl App for Settings {
     }
 
     fn release(&mut self, id: Id, cx: &mut Cx) {
+        if let Some(p) = &mut self.wallpaper_picker { p.release(id); return; }
         match id {
             ID_SEARCH => self.q.mouse_up(),
             ID_AQ => self.aq.mouse_up(),
@@ -133,6 +147,12 @@ impl App for Settings {
     }
 
     fn click(&mut self, id: Id, b: Button, _x: f32, _y: f32, cx: &mut Cx) {
+        if let Some(p) = &mut self.wallpaper_picker {
+            let choice = p.click(id, b, cx);
+            if let Some(choice) = choice { self.finish_wallpaper_picker(choice, cx); }
+            self.schedule(cx);
+            return;
+        }
         // the pairing dialog is modal: its own buttons, and nothing under the scrim
         if self.pair_shown() {
             self.pair_click(id, cx);
@@ -233,6 +253,7 @@ impl App for Settings {
     }
 
     fn wheel(&mut self, _id: Option<Id>, _dx: f32, dy: f32, _m: Mods, cx: &mut Cx) {
+        if let Some(p) = &mut self.wallpaper_picker { p.wheel(dy, cx); return; }
         if self.pair_shown() {
             return;
         }
@@ -244,6 +265,7 @@ impl App for Settings {
     }
 
     fn command(&mut self, tag: u32, choice: usize, cx: &mut Cx) {
+        if self.wallpaper_picker.is_some() { return; }
         if tag == TAG_PICK
             && let Some(op) = self.pick.take()
         {
@@ -253,6 +275,12 @@ impl App for Settings {
     }
 
     fn key(&mut self, vk: u32, m: Mods, cx: &mut Cx) -> bool {
+        if let Some(p) = &mut self.wallpaper_picker {
+            let (used, choice) = p.key(vk, m, cx);
+            if let Some(choice) = choice { self.finish_wallpaper_picker(choice, cx); }
+            self.schedule(cx);
+            return used;
+        }
         const ENTER: u32 = 0x0D;
         const ESC: u32 = 0x1B;
         const UP: u32 = 0x26;
@@ -376,6 +404,7 @@ impl App for Settings {
     }
 
     fn text(&mut self, s: &str, cx: &mut Cx) {
+        if let Some(p) = &mut self.wallpaper_picker { p.text(s, cx); return; }
         let now = anim::now_ms();
         if cx.focus == Some(ID_PAIR_PIN) {
             if self.pair_shown() {
@@ -462,6 +491,7 @@ impl Settings {
     /// What the timer of the host does at `now` (the tests give their own clock): the countdown of a display change, the Wi-Fi follow-up,
     /// the connection that gave up, the reading of the pages that change by themselves.
     pub fn tick(&mut self, now: u64, cx: &mut Cx) {
+        if let Some(p) = &mut self.wallpaper_picker { p.poll(cx); }
         if let Some(d) = self.pair.as_mut() {
             let eff = d.tick(now);
             self.pair_do(eff, now, cx);

@@ -83,11 +83,37 @@ pub fn subkeys(root: HKEY, key: &str) -> Vec<String> {
 }
 
 
-/// Lets the user pick a picture and sets it as the wallpaper. Err(()) when cancelled or refused.
-pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
-    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+/// Shared image filter for the in-window and explicit system pickers.
+pub const WALLPAPER_EXTS: [&str; 8] = ["jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff", "webp"];
+
+pub fn wallpaper_extension(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| WALLPAPER_EXTS.iter().any(|n| ext.eq_ignore_ascii_case(*n)))
+}
+
+/// The previous picture dialog's apply behavior, shared by both frontends.
+/// Recheck file existence and type; retain the user's current fill/tile style.
+pub fn apply_wallpaper(path: &std::path::Path) -> Result<(), ()> {
+    if !path.is_file() || !wallpaper_extension(path) { return Err(()); }
+    let text = path.to_str().filter(|s| !s.contains('\0')).ok_or(())?;
+    let mut file = wide(text);
+    // SAFETY: existing path, terminated UTF-16, same documented wallpaper API
+    // used before the native picker. Windows owns format acceptance.
+    if unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, file.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) } == 0 {
+        return Err(());
+    }
+    crate::wall::remember(text);
+    winrust_common::deskwall::main_to_bar();
+    Ok(())
+}
+
+/// Explicit system fallback for shell/virtual locations. Distinguish
+/// cancellation from failure, and apply through the shared path.
+pub fn pick_wallpaper(owner: HWND) -> Result<bool, ()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::{CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     let mut file = [0u16; 1024];
-    let filter: Vec<u16> = "Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp\0\0".encode_utf16().collect();
+    let patterns = WALLPAPER_EXTS.iter().map(|n| format!("*.{n}")).collect::<Vec<_>>().join(";");
+    let filter: Vec<u16> = format!("Images\0{patterns}\0\0").encode_utf16().collect();
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = owner;
@@ -96,15 +122,26 @@ pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
     ofn.nMaxFile = file.len() as u32;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
-        return Err(());
+        return if unsafe { CommDlgExtendedError() } == 0 { Ok(false) } else { Err(()) };
     }
-    // SPI_SETDESKWALLPAPER writes the registry value and tells the desktop (rust-explorer follows it like explorer)
-    let ok = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, file.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
-    if ok == 0 {
-        return Err(());
+    let n = file.iter().position(|&c| c == 0).ok_or(())?;
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&file[..n]));
+    apply_wallpaper(&path).map(|_| true)
+}
+
+#[cfg(test)]
+mod wallpaper_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn wallpaper_filter_and_missing_file_fail_before_any_setting_change() {
+        assert!(wallpaper_extension(Path::new("IMAGE.JPEG")));
+        assert!(wallpaper_extension(Path::new("picture.webp")));
+        assert!(!wallpaper_extension(Path::new("notes.txt")));
+        assert!(!wallpaper_extension(Path::new("folder")));
+        let missing = std::env::temp_dir().join(format!("winrust-wallpaper-missing-{}-no-file.png",std::process::id()));
+        assert!(!missing.exists(), "unexpected scratch file");
+        assert_eq!(apply_wallpaper(&missing), Err(()));
     }
-    let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-    crate::wall::remember(&String::from_utf16_lossy(&file[..n]));
-    winrust_common::deskwall::main_to_bar(); // a desktop of the bar's with a picture of its own would hide it
-    Ok(())
 }

@@ -287,7 +287,10 @@ fn a_wallpaper_tile_reaches_the_system_and_the_current_one_is_marked() {
     // the "Choose..." tile is the last one
     d.clear_log();
     click(&mut s, ID_WALL + 5);
-    assert_eq!(d.log(), vec!["wallpaper_pick"]);
+    assert!(s.wallpaper_picker.is_some());
+    assert!(d.log().is_empty(), "the picker is not an apply operation");
+    s.finish_wallpaper_picker(winrust_ui::widgets::picker::Choice::Cancel, &mut Cx::default());
+    assert_eq!(on(&s), Some(2), "cancel retains the selected preset");
 }
 
 #[test]

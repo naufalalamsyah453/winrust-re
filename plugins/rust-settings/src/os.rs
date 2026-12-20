@@ -170,7 +170,9 @@ pub trait Os {
     fn reg_set_dword(&self, key: &str, name: &str, v: u32) -> bool;
     fn announce_theme(&self);
     fn wallpaper_name(&self) -> String;
-    fn wallpaper_pick(&self, owner: isize) -> Result<(), ()>;
+    fn wallpaper_picker(&self, cx: &mut winrust_ui::frame::Cx) -> winrust_ui::widgets::picker::Picker;
+    fn wallpaper_apply(&self, path: &std::path::Path) -> Result<(), ()>;
+    fn wallpaper_pick(&self, owner: isize) -> Result<bool, ()>;
     /// The pictures the Personalization page offers besides the picker (the demo's).
     fn wallpapers(&self) -> Vec<crate::Wall>;
     /// The product / build values of `HKLM\...\Windows NT\CurrentVersion`.
@@ -558,7 +560,14 @@ impl Os for Live {
     fn wallpaper_name(&self) -> String {
         crate::wall::name()
     }
-    fn wallpaper_pick(&self, owner: isize) -> Result<(), ()> {
+    fn wallpaper_picker(&self, cx: &mut winrust_ui::frame::Cx) -> winrust_ui::widgets::picker::Picker {
+        let near = crate::wall::picker_near();
+        winrust_ui::widgets::picker::Picker::open_filtered(near.as_deref(), "Choose wallpaper", "Pictures", &sys::WALLPAPER_EXTS, cx)
+    }
+    fn wallpaper_apply(&self, path: &std::path::Path) -> Result<(), ()> {
+        sys::apply_wallpaper(path)
+    }
+    fn wallpaper_pick(&self, owner: isize) -> Result<bool, ()> {
         sys::pick_wallpaper(hw(owner))
     }
     fn wallpapers(&self) -> Vec<crate::Wall> {

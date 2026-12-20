@@ -113,19 +113,34 @@ pub struct Picker {
     ready: bool,
     truncated: bool,
     error: String,
+    // The render/demo harness can use an in-memory picture listing without reading the real filesystem.
+    preview: bool,
 }
 impl Picker {
     pub fn new(mode: Mode, near: Option<&Path>, suggested: Option<&Path>, cx: &mut Cx) -> Self {
         let dir = near.and_then(Path::parent).filter(|p| drive_path(p)).map(Path::to_owned).unwrap_or_else(home);
+        let mut s = Self::blank(mode, dir.clone(), suggested);
+        s.navigate(dir, cx);
+        cx.focus(if mode == Mode::Save { NAME } else { ADDRESS });
+        s
+    }
+    fn blank(mode: Mode, dir: PathBuf, suggested: Option<&Path>) -> Self {
         let mut name = TextField::new();
         let txt = mode == Mode::Save && suggested.is_none_or(|p| p.extension().is_none_or(|e| e.eq_ignore_ascii_case("txt")));
         if let Some(n) = suggested.and_then(Path::file_name) { name.set_text(&n.to_string_lossy()); }
-        let mut s = Self { mode, dir: dir.clone(), address: TextField::new(), name,
+        Self { mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
             filter_name: "Text (*.txt)", title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }, default_ext: "txt", extensions: &["txt"], multiple: true,
-            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new() };
+            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false }
+    }
+    /// Deterministic, in-memory picture picker for renderers and demo models.
+    /// Never starts a scan or checks files on the machine, even when navigating.
+    pub fn preview_images(title: &'static str, label: &'static str, extensions: &'static [&'static str], cx: &mut Cx) -> Self {
+        let dir = PathBuf::from(r"C:\Pictures");
+        let mut s = Self::blank(Mode::Open, dir.clone(), None);
+        s.preview = true; s.title = title; s.filter_name = label; s.extensions = extensions; s.txt = true; s.multiple = false;
         s.navigate(dir, cx);
-        cx.focus(if mode == Mode::Save { NAME } else { ADDRESS });
+        cx.focus(ADDRESS);
         s
     }
     pub fn open_images(near:Option<&Path>,extensions:&'static [&'static str],cx:&mut Cx)->Self{
@@ -149,6 +164,14 @@ impl Picker {
     pub fn mode(&self)->Mode{self.mode}
     pub fn title(&self) -> &'static str { self.title }
     fn navigate(&mut self, dir: PathBuf, cx: &mut Cx) {
+        if self.preview {
+            if dir == self.dir {
+                self.address.set_text(&self.dir.to_string_lossy()); self.name.set_text("");
+                self.entries = ["Forest.jpg", "Sunset.png", "notes.txt"].into_iter().map(|name| Entry { name: name.into(), dir: false }).collect();
+                self.ready = true; self.error.clear(); self.refilter();
+            } else { self.error = "The demo uses a sample folder only.".into(); }
+            cx.invalidate(); return;
+        }
         if self.pending.is_some() { return; } // one bounded background scan at a time
         if !drive_path(&dir) {
             self.error = "Use the system dialog for network or virtual locations.".into();
@@ -229,7 +252,8 @@ impl Picker {
             self.error = "Enter a valid file name (not a path).".into(); return None;
         };
         let path = self.dir.join(name);
-        if self.mode == Mode::Open && !fs::symlink_metadata(&path).is_ok_and(|m|m.is_file()) {
+        let existing = self.mode != Mode::Open || if self.preview { self.entries.iter().any(|e| !e.dir && path.file_name() == Some(e.name.as_os_str())) } else { fs::symlink_metadata(&path).is_ok_and(|m|m.is_file()) };
+        if self.mode == Mode::Open && !existing {
             self.error = "Choose an existing file.".into(); return None;
         }
         Some(match self.mode {
@@ -261,7 +285,7 @@ impl Picker {
             CANCEL => Some(Choice::Cancel),
             SYSTEM => Some(Choice::System),
             GO => { self.navigate(PathBuf::from(self.address.text.trim()), cx); None }
-            HOME => { self.navigate(home(), cx); None }
+            HOME => { let dir = if self.preview { self.dir.clone() } else { home() }; self.navigate(dir, cx); None }
             UP => { if let Some(p) = self.dir.parent().map(Path::to_owned) { self.navigate(p, cx); } None }
             FILTER if self.mode != Mode::Folder => { self.txt = !self.txt; self.refilter(); None }
             PREV => { self.page = self.page.saturating_sub(1); None }
@@ -348,6 +372,22 @@ impl Picker {
         button(c,f,CANCEL,Rect::new(x+w-198.0,y+h-39.0,80.0,30.0),"Cancel",Kind::Quiet);
         button(c,f,ACCEPT,Rect::new(x+w-110.0,y+h-39.0,98.0,30.0),match self.mode {Mode::Open=>"Open",Mode::Save=>"Save",Mode::Folder=>"Select"},Kind::Accent);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn demo_picture_picker_never_scans_the_filesystem() {
+    let mut cx = Cx::default();
+    let mut p = Picker::preview_images("Choose wallpaper", "Pictures", &["jpg", "png"], &mut cx);
+    assert!(!p.loading());
+    assert_eq!(p.visible.len(), 2);
+    assert!(p.click(FIRST, Button::Left, &mut cx).is_none());
+    assert_eq!(p.click(ACCEPT, Button::Left, &mut cx), Some(Choice::Open(vec![PathBuf::from(r"C:\Pictures\Forest.jpg")])));
+    p.navigate(PathBuf::from(r"C:\Windows"), &mut cx);
+    assert!(!p.loading());
+    let _ = p.click(HOME, Button::Left, &mut cx);
+    assert!(!p.loading());
+    assert_eq!(p.visible.len(), 2);
 }
 
 #[cfg(test)]
