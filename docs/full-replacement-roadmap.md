@@ -85,8 +85,13 @@ native read-only Overview and Services window, canonical msconfig routing,
 Startup hand-off and explicit Windows fallback. Four tests; Windows CI passed
 (50573592675), publish skipped; desktop acceptance pending. Settings wallpaper
 now uses the shared filtered picker with explicit system fallback, preserving
-existing wallpaper apply style. Four new tests; CI and desktop acceptance
-pending. Next: inspect CI, continue remaining P0 coverage.
+existing wallpaper apply style. Four new tests; first CI (50575980254) built
+but failed the unchanged Settings architecture guard (159 Settings tests passed).
+Follow-up routes validation through Os, including the deterministic demo; tiles
+wrap at narrow widths, have keyboard focus-only outlines and labels, and the
+picker is included in light/dark render states. Added geometry and compact/default
+rendered Escape tests. Follow-up CI and desktop acceptance pending. Next:
+inspect CI, continue remaining P0 coverage.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1101,7 +1106,10 @@ Run one CI at a time; preserve the acceptance matrix below.
   wallpaper API, retaining the user's style. Cancellation and failure are
   distinct; only a successful apply updates remembered wallpaper/bar. Demo
   uses a deterministic no-filesystem listing; four new regression tests and
-  updated existing wallpaper tests. CI and real-desktop acceptance pending.
+  updated existing wallpaper tests. First CI failed the architecture boundary;
+  follow-up keeps validation in the backend, wraps the wallpaper grid, adds
+  keyboard focus and rendered compact/default-window cancellation coverage.
+  Follow-up CI and real-desktop acceptance pending.
   Native picker
   does not yet create folders or browse virtual namespaces. Real visual/keyboard
   checks remain.

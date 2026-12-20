@@ -27,7 +27,7 @@ mod answers; // impl Os for Demo
 
 /// What `--render-all` goes through: the states of the design's "Preview states" list, the pages, and a few more.
 pub const STATES: [&str; 90] = [
-    "display", "sound", "power", "network", "bluetooth", "apps", "update", "personal", "about", "battery-charging", "battery-on-battery", "battery-low", "battery-none", "net-wifi", "net-ethernet", "net-no-wifi-adapter",
+    "display", "sound", "power", "network", "bluetooth", "apps", "update", "personal", "personal-wallpaper-picker", "about", "battery-charging", "battery-on-battery", "battery-low", "battery-none", "net-wifi", "net-ethernet", "net-no-wifi-adapter",
     "net-offline", "net-airplane", "identify", "bt-paired", "bt-searching", "bt-needs-pin", "bt-off", "wu-up-to-date", "wu-available", "wu-installing", "wu-restart", "dialog-none", "dialog-keep-display", "appearance-dark",
     "appearance-light", "appearance-night-light", "wifi-password", "wifi-connected-open", "adapter-open", "dropdown", "search", "search-page", "search-none", "display-single", "sound-muted", "power-plans-many", "update-checking",
     "bt-pairing", "network-hidden", "proxy-on", "personal-light", "apps-many", "apps-search", "apps-none", "notify", "notify-open", "notify-off", "keyboard", "time", "privacy", "privacy-camera-off", "privacy-scanning",
@@ -537,7 +537,7 @@ pub fn settings(name: &str) -> (crate::app::Settings, Rc<Demo>) {
         "menu" | "menu-saved" | "menu-search" | "menu-loading" | "menu-empty" => crate::MENU_PAGE,
         "defaults" | "defaults-lookup" | "defaults-none" => crate::DEFAULTS_PAGE,
         "notify" | "notify-open" | "notify-off" => crate::NOTIFY_PAGE,
-        "personal" | "appearance-dark" | "appearance-light" | "personal-light" => crate::PERSONAL_PAGE,
+        "personal" | "personal-wallpaper-picker" | "appearance-dark" | "appearance-light" | "personal-light" => crate::PERSONAL_PAGE,
         "privacy" | "privacy-camera-off" | "privacy-scanning" | "privacy-location" => crate::PRIVACY_PAGE,
         "keyboard" => crate::KEYBOARD_PAGE,
         "time" => crate::TIME_PAGE,
@@ -547,6 +547,7 @@ pub fn settings(name: &str) -> (crate::app::Settings, Rc<Demo>) {
     let mut s = crate::app::Settings::new(page);
     match name {
         "dialog-keep-display" => s.demo_confirm(),
+        "personal-wallpaper-picker" => s.demo_wallpaper_picker(),
         "wifi-password" => s.demo_open("wifi:TurkTelekom_ZT4F2", Some("Password: 8 to 63 characters")),
         "wifi-connected-open" => s.demo_open("wifi:Home-5G", None),
         "adapter-open" => crate::toggle_adapter("Ethernet"),

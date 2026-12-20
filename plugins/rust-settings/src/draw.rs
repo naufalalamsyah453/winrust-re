@@ -137,6 +137,31 @@ pub struct Lay {
     pub h: f32,
 }
 
+// A wallpaper row must wrap when the Settings content column narrows.
+// Use the same geometry for layout and painting so the Choose tile remains
+// inside the card and never overlaps the group below it.
+const WALL_W: f32 = 92.0;
+const WALL_H: f32 = 60.0;
+const WALL_X_GAP: f32 = 10.0;
+const WALL_Y_GAP: f32 = 14.0;
+const WALL_PAD: f32 = 14.0;
+
+fn wall_columns(w: f32) -> usize {
+    (((w - 2.0 * WALL_PAD + WALL_X_GAP) / (WALL_W + WALL_X_GAP)).floor() as usize).max(1)
+}
+
+fn wall_height(w: f32, tiles: usize) -> f32 {
+    let rows = tiles.div_ceil(wall_columns(w)).max(1);
+    2.0 * WALL_PAD + rows as f32 * WALL_H + rows.saturating_sub(1) as f32 * WALL_Y_GAP
+}
+
+fn wall_tile(r: Rect, i: usize) -> Rect {
+    let cols = wall_columns(r.w);
+    Rect::new(r.x + WALL_PAD + (i % cols) as f32 * (WALL_W + WALL_X_GAP),
+        r.y + WALL_PAD + (i / cols) as f32 * (WALL_H + WALL_Y_GAP),
+        (r.w - 2.0 * WALL_PAD).clamp(1.0, WALL_W), WALL_H)
+}
+
 /// The height of the extra of a group, in a column `vw` wide.
 fn extra_height(e: &Extra, vw: f32) -> f32 {
     match e {
@@ -145,7 +170,7 @@ fn extra_height(e: &Extra, vw: f32) -> f32 {
         Extra::Hero(_) => 84.0,
         Extra::Battery(_) => 81.0,
         Extra::Drives(d) => d.iter().enumerate().map(|(i, _)| 76.0 + if i > 0 { 1.0 } else { 0.0 }).sum(),
-        Extra::Walls(_) => 88.0,
+        Extra::Walls(w) => wall_height(vw, w.len() + 1),
         Extra::Search(_) => 52.0,
         Extra::WuCard(w) => wu_card_height(w),
         Extra::Menu(m) => menu_card_height(m, vw),
@@ -1202,4 +1227,20 @@ mod responsive_layout_tests {
         assert_eq!(side_width(1000.0), SIDE_W);
         assert_eq!(page_pad(1000.0), 32.0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wallpaper_grid_keeps_every_tile_inside_the_card() {
+    for w in [300.0, 420.0, 446.0, 600.0, 640.0] {
+        let card = Rect::new(0.0, 0.0, w, wall_height(w, 6));
+        for i in 0..6 {
+            let t = wall_tile(card, i);
+            assert!(t.x >= WALL_PAD && t.y >= WALL_PAD);
+            assert!(t.x + t.w <= card.w - WALL_PAD + 0.01);
+            assert!(t.y + t.h <= card.h - WALL_PAD + 0.01);
+        }
+    }
+    assert_eq!(wall_height(640.0, 6), 88.0);
+    assert!(wall_tile(Rect::new(0.0, 0.0, 446.0, 162.0), 5).y > WALL_PAD);
 }

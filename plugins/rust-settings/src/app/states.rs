@@ -18,6 +18,11 @@ impl Settings {
         self.confirm = Some(Confirm { left: CONFIRM_SECS, what: tf!("Разрешение: {}", "Resolution: {}", "1920 \u{d7} 1200"), since: anim::now_ms() });
     }
 
+    /// Native wallpaper picker with the demo OS's in-memory picture listing.
+    pub(crate) fn demo_wallpaper_picker(&mut self) {
+        self.begin_wallpaper_picker(&mut Cx::default());
+    }
+
     /// A line unfolded, with an error under its fields.
     pub fn demo_open(&mut self, key: &str, err: Option<&str>) {
         self.open = Some(key.to_string());

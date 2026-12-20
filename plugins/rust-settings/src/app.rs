@@ -636,7 +636,7 @@ impl Settings {
         let result = match choice {
             WallpaperChoice::Cancel => Ok(false),
             WallpaperChoice::System => os().wallpaper_pick(self.hwnd),
-            WallpaperChoice::Open(paths) if paths.len() == 1 && crate::sys::wallpaper_extension(&paths[0]) => {
+            WallpaperChoice::Open(paths) if paths.len() == 1 => {
                 os().wallpaper_apply(&paths[0]).map(|_| true)
             }
             _ => Err(()),

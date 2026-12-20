@@ -251,12 +251,11 @@ pub(super) fn paint_drives(c: &mut Canvas<'_>, r: Rect, drives: &[Drive]) {
 }
 
 pub(super) fn paint_walls(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, walls: &[crate::Wall], pics: &mut Vec<(usize, Picture)>) {
-    let mut x = r.x + 14.0;
-    let y = r.y + 14.0;
     for (i, w) in walls.iter().enumerate() {
-        let b = Rect::new(x, y, 92.0, 60.0);
-        let hot = f.item(ID_WALL + i as Id, b);
+        let b = wall_tile(r, i);
+        let hot = f.focusable(ID_WALL + i as Id, b);
         f.hand();
+        f.tip(w.label.clone());
         let lift = f.tween(ID_WALL + i as Id, 13, hot.hover, 200, SPRING);
         let b = b.shift(0.0, -2.0 * lift);
         // the real wallpaper's thumbnail is made into a picture once (again after a lost device)
@@ -285,15 +284,16 @@ pub(super) fn paint_walls(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, walls:
         } else {
             c.ring(b, 9.0, 1.0, ink(0.1));
         }
-        x += 102.0;
+        if hot.focus { c.ring(b.inset(-6.0), 15.0, 1.5, T1); }
     }
-    let b = Rect::new(x, y, 92.0, 60.0);
-    let hot = f.item(ID_WALL + walls.len() as Id, b);
+    let b = wall_tile(r, walls.len());
+    let hot = f.focusable(ID_WALL + walls.len() as Id, b);
     f.hand();
     let lift = f.tween(ID_WALL + walls.len() as Id, 13, hot.hover, 200, SPRING);
     let b = b.shift(0.0, -2.0 * lift);
     c.fill(b, 9.0, ink(0.05));
     c.ring(b, 9.0, 1.0, ink(0.14));
+    if hot.focus { c.ring(b.inset(-3.0), 12.0, 1.5, acc()); }
     c.icon(look::PLUS, (b.cx(), b.cy() - 8.0 - 2.0 + 2.0), 16.0, 2.0, T2, 0.0);
     c.text(t!("Выбрать…", "Choose\u{2026}"), Rect::new(b.x, b.cy() + 4.0, b.w, 14.0), Font::new(11.5, 400), T2, Align::Center);
 }

@@ -84,15 +84,20 @@ pub(super) struct Rig {
     surf: Surface,
     demo: Rc<Demo>,
     t: u64,
+    size: (u32, u32),
 }
 
 impl Rig {
     pub(super) fn new(state: &str) -> Self {
+        Self::new_at(state, (1000, 720))
+    }
+
+    fn new_at(state: &str, size: (u32, u32)) -> Self {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         // SAFETY: COM for WIC on the test thread.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok() };
         let (s, demo) = demo::settings(state);
-        let mut r = Self { core: Core::new(Box::new(s), (1000.0, 720.0), 1.0, 0), gfx: Gfx::new(1.0).expect("direct2d"), surf: Surface::new(), demo, t: 1_000_000 };
+        let mut r = Self { core: Core::new(Box::new(s), (size.0 as f32, size.1 as f32), 1.0, 0), gfx: Gfx::new(1.0).expect("direct2d"), surf: Surface::new(), demo, t: 1_000_000, size };
         r.frame();
         r
     }
@@ -100,7 +105,7 @@ impl Rig {
     pub(super) fn frame(&mut self) {
         self.t += 400;
         let (core, t) = (&mut self.core, self.t);
-        self.gfx.paint(&mut self.surf, 1000, 720, |c| core.draw(c, t)).expect("a frame");
+        self.gfx.paint(&mut self.surf, self.size.0, self.size.1, |c| core.draw(c, t)).expect("a frame");
     }
 
     fn centre(&self, id: Id) -> (f32, f32) {
@@ -141,6 +146,27 @@ fn drawn_for_real_the_window_names_its_items_and_a_click_on_a_list_reaches_choos
     r.centre(ID_DLG_REVERT);
     r.click(ID_DLG_KEEP);
     assert!(r.core.hits().get(ID_DLG_KEEP).is_none(), "the dialog is gone");
+}
+
+#[test]
+fn wallpaper_picker_is_reachable_in_compact_window_and_returns_on_escape() {
+    for size in [(640, 460), (1000, 720)] {
+        let mut r = Rig::new_at("personal", size);
+        let choose = ID_WALL + 5;
+        let (x, y) = r.centre(choose);
+        assert!(x >= 0.0 && x < size.0 as f32 && y >= 0.0 && y < size.1 as f32);
+        assert!(r.core.hits().tab_order().any(|id| id == choose));
+        if size.0 == 640 { assert!(y > r.centre(ID_WALL).1); }
+        r.click(choose);
+        assert!(r.core.hits().get(ID_NAV).is_none(), "picker owns the rendered content");
+        assert!(r.demo.log().is_empty());
+        assert!(r.core.key(0x1B, Mods::default(), false, r.t));
+        r.core.take_host();
+        r.frame();
+        r.frame();
+        assert!(r.core.hits().get(choose).is_some());
+        assert!(r.demo.log().is_empty(), "Escape never applies wallpaper");
+    }
 }
 
 #[test]

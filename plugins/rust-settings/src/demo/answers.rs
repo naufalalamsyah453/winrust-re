@@ -443,6 +443,7 @@ impl Os for Demo {
         winrust_ui::widgets::picker::Picker::preview_images("Choose wallpaper", "Pictures", &crate::sys::WALLPAPER_EXTS, cx)
     }
     fn wallpaper_apply(&self, path: &std::path::Path) -> Result<(), ()> {
+        if !crate::sys::wallpaper_extension(path) { return Err(()); }
         self.note(format!("wallpaper_apply {}", path.display()));
         Ok(())
     }
