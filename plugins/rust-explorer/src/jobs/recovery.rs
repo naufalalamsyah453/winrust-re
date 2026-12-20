@@ -203,7 +203,7 @@ fn compare_primary(left:&mut File,right:&mut File,size:u64)->io::Result<()>{
     if left.read(&mut a[..1])?!=0||right.read(&mut b[..1])?!=0{return Err(io::ErrorKind::InvalidData.into())}
     Ok(())
 }
-fn recover(entry:&Entry,target:&Path,reviewed_parent:&QueueDir)->Result<(),String>{
+fn recover(entry:&Entry,target:&Path,reviewed_parent:&QueueDir)->Result<CopyTimeStatus,String>{
     let _source_dirs=lock_entry_dirs(entry)?;
     let (_target_dirs,target_id)=lock_external_parent(target)?;
     if &target_id!=reviewed_parent{return Err(err("Destination folder changed. Review the recovery again."))}
@@ -211,7 +211,45 @@ fn recover(entry:&Entry,target:&Path,reviewed_parent:&QueueDir)->Result<(),Strin
     let mut source=checked_backup(entry,false)?;
     copy_verified(&mut source,entry.stamp.size,target)
 }
-fn copy_verified(source:&mut File,size:u64,target:&Path)->Result<(),String>{
+// Preserve only creation and modification time, never access time (reads
+// themselves can change it). A successful primary data copy stays usable
+// even on filesystems that cannot preserve these timestamps exactly.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct CopyTimes{created:u64,modified:u64}
+impl CopyTimes{
+    fn read(file:&File)->Option<Self>{
+        use windows_sys::Win32::Foundation::FILETIME;
+        let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+        if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut info)}==0{return None}
+        let ticks=|ft:FILETIME|(u64::from(ft.dwHighDateTime)<<32)|u64::from(ft.dwLowDateTime);
+        let times=Self{created:ticks(info.ftCreationTime),modified:ticks(info.ftLastWriteTime)};
+        // Zero and all-ones FILETIME values have special meanings to
+        // SetFileTime; never use them as literal recovered timestamps.
+        if [times.created,times.modified].iter().any(|&t|t==0||t==u64::MAX){None}else{Some(times)}
+    }
+    fn apply(self,file:&File)->bool{
+        use windows_sys::Win32::{Foundation::FILETIME,Storage::FileSystem::SetFileTime};
+        let ft=|t:u64|FILETIME{dwLowDateTime:t as u32,dwHighDateTime:(t>>32) as u32};
+        if [self.created,self.modified].iter().any(|&t|t==0||t==u64::MAX){return false}
+        let created=ft(self.created);let modified=ft(self.modified);
+        // Only called for a newly created output by the copy path.
+        // Do not edit the original backup or an existing destination.
+        if unsafe{SetFileTime(file.as_raw_handle(),&created,std::ptr::null(),&modified)}==0{return false}
+        file.sync_all().is_ok()&&Self::read(file)==Some(self)
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum CopyTimeStatus{Matched,NotVerified}
+impl CopyTimeStatus{
+    fn report(self)->&'static str{
+        match self{Self::Matched=>"creation/modified times matched on copy handle",Self::NotVerified=>"creation/modified times not verified"}
+    }
+    fn single_message(self)->&'static str{
+        match self{Self::Matched=>"Copy verified; creation/modified times matched. Backup kept.",Self::NotVerified=>"Copy verified; timestamps not verified. Backup kept."}
+    }
+}
+fn copy_verified(source:&mut File,size:u64,target:&Path)->Result<CopyTimeStatus,String>{
+    let times=CopyTimes::read(source);
     // create_new is the overwrite gate, not a separate existence check.
     let mut dest=OpenOptions::new().read(true).write(true).create_new(true).share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(target).map_err(|e|format!("Cannot create a NEW file: {e}"))?;
@@ -222,7 +260,14 @@ fn copy_verified(source:&mut File,size:u64,target:&Path)->Result<(),String>{
     })();
     // On uncertain failure retain the partial new file and the original;
     // never delete by pathname or claim a complete copy.
-    copy.map_err(|e|format!("Copy incomplete: {e}. A partial new file may remain; original backup unchanged."))
+    copy.map_err(|e|format!("Copy incomplete: {e}. A partial new file may remain; original backup unchanged."))?;
+    // Source and output are still held by the same verified handles.
+    // A timestamp mismatch is distinct from a failed primary-data copy.
+    let status=match times{
+        Some(expected) if CopyTimes::read(source)==Some(expected)&&expected.apply(&dest)=>CopyTimeStatus::Matched,
+        _=>CopyTimeStatus::NotVerified,
+    };
+    Ok(status)
 }
 
 fn export_name(i:usize)->String{format!("Recovered {:04}.file",i+1)}
@@ -262,7 +307,7 @@ impl ExportPlan{
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(self.folder.join(EXPORT_MAP))
             .map_err(|e|format!("Cannot create new export list: {e}"))?;
         let planned=(||->io::Result<()>{
-            writeln!(map,"WinRust recovery export — primary data only. PLANNED is not proof of completion.")?;
+            writeln!(map,"WinRust recovery export — primary data; creation/modified timestamp result per verified file. Other metadata not copied. PLANNED is not proof of completion.")?;
             for (i,item) in self.items.iter().enumerate(){
                 writeln!(map,"PLANNED {} <- {:?} | {} bytes | untrusted hint: {:?}",export_name(i),item.path,item.stamp.size,item.hint)?;
             }
@@ -272,11 +317,11 @@ impl ExportPlan{
         let mut done=0;
         for (i,(item,source)) in self.items.iter().zip(sources.iter_mut()).enumerate(){
             if cancel.load(Relaxed){break}
-            copy_verified(source,item.stamp.size,&self.folder.join(export_name(i)))
+            let times=copy_verified(source,item.stamp.size,&self.folder.join(export_name(i)))
                 .map_err(|e|format!("{done}/{} verified. {e}",self.items.len()))?;
             done+=1;
             progress(done);
-            writeln!(map,"VERIFIED {}",export_name(i)).and_then(|_|map.sync_all())
+            writeln!(map,"VERIFIED {} | {}",export_name(i),times.report()).and_then(|_|map.sync_all())
                 .map_err(|e|format!("{done}/{} copies verified, but export list update failed: {e}. Originals kept.",self.items.len()))?;
         }
         Ok(done)
@@ -399,13 +444,13 @@ impl Review{
         };
         Ok(Self{entry,target,action,target_id,peer_stamp})
     }
-    fn execute(&self)->Result<(),String>{
+    fn execute(&self)->Result<Option<CopyTimeStatus>,String>{
         match self.action{
-            Action::Copy=>recover(&self.entry,&self.target,&self.target_id),
-            Action::Restore=>restore_original(&self.entry,&self.target,&self.target_id),
+            Action::Copy=>recover(&self.entry,&self.target,&self.target_id).map(Some),
+            Action::Restore=>restore_original(&self.entry,&self.target,&self.target_id).map(|_|None),
             Action::Cleanup=>{
                 let peer=self.peer_stamp.as_ref().ok_or_else(||err("Comparison file was not reviewed. Backup kept."))?;
-                cleanup_verified(&self.entry,&self.target,&self.target_id,peer)
+                cleanup_verified(&self.entry,&self.target,&self.target_id,peer).map(|_|None)
             }
         }
     }
@@ -481,8 +526,8 @@ impl Manager{
         if std::thread::Builder::new().name("recovery-operation".into()).spawn(move||{
             let outcome=review.execute();
             let (message,removed)=match outcome{
-                Ok(())=>(match action{
-                    Action::Copy=>"Recovered copy verified. Original backup kept.",
+                Ok(times)=>(match action{
+                    Action::Copy=>times.unwrap_or(CopyTimeStatus::NotVerified).single_message(),
                     Action::Restore=>"Original file restored to the reviewed path.",
                     Action::Cleanup=>"Backup removed. Verified comparison file kept.",
                 }.to_owned(),if action==Action::Copy{None}else{Some(review.entry.path.clone())}),
@@ -515,8 +560,9 @@ impl Manager{
         if std::thread::Builder::new().name("recovery-export".into()).spawn(move||{
             let outcome=plan.execute(&cancel,|n|{progress.store(n,Relaxed);winrust_ui::window::post(hwnd,EXPORT_PROGRESS,0,0);});
             let message=match outcome{
-                Ok(n) if n==total=>format!("{n}/{total} copies verified. Original backups kept."),
-                Ok(n)=>format!("Stopped after {n}/{total} verified copies. Original backups kept."),
+                Ok(n) if n==total=>format!("{n}/{total} copies verified; timestamp results in export list. Backups kept."),
+                Ok(0)=>"Stopped before any verified copy. Backups kept.".into(),
+                Ok(n)=>format!("Stopped at {n}/{total}; timestamp results in list. Backups kept."),
                 Err(e)=>e,
             };
             *result.lock().unwrap()=Some(Outcome{message:message.clone(),removed:None});
@@ -540,7 +586,7 @@ impl Manager{
         }
         y+=12.0;
         for line in ["All reviewed matches are copied to separate new files, with a text mapping list.",
-            "Primary data only; original backups and metadata stay in place.",
+            "Primary data; creation/modified times where verified. Other metadata not copied.",
             "No overwrite or removal. Failure stops export; new partial files may remain."]{
             c.text_fit(line,Rect::new(20.0,y,w-40.0,23.0),look::BODY,look::T2,Align::Start);y+=23.0;
         }
@@ -613,7 +659,7 @@ impl App for Manager{
         }else{c.text_fit("Select a file to recover. Plan hints are not proof of completion.",Rect::new(20.0,445.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);}
         field::field_with(c,f,TARGET,Rect::new(20.0,477.0,w-40.0,32.0),&mut self.target,"Full file path, or existing folder for batch copies",&FieldStyle::INPUT);
         c.text_fit("Copy/restore: unused file. Batch: existing folder. Cleanup: comparison file.",Rect::new(20.0,514.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("Batch copies all 2–16 matches. Restore moves the original; cleanup removes a backup.",Rect::new(20.0,537.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Copies: primary data + basic times only (no ACL/streams); backups kept.",Rect::new(20.0,537.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&self.status,Rect::new(20.0,562.0,w-40.0,24.0),look::BODY,look::T1,Align::Start);
         button(c,f,CLOSE,Rect::new(20.0,h-38.0,90.0,30.0),if self.working{"Hide"}else{"Close"},Kind::Quiet);
         if self.working&&self.export_total>0&&!self.export_cancel.load(Relaxed){
@@ -709,13 +755,13 @@ impl App for Manager{
 mod tests{
     use super::*;
     fn review_copy(entry:&Entry,target:&Path)->Result<(),String>{
-        Review::capture(entry.clone(),target.to_path_buf(),Action::Copy)?.execute()
+        Review::capture(entry.clone(),target.to_path_buf(),Action::Copy)?.execute().map(|_|())
     }
     fn review_restore(entry:&Entry,target:&Path)->Result<(),String>{
-        Review::capture(entry.clone(),target.to_path_buf(),Action::Restore)?.execute()
+        Review::capture(entry.clone(),target.to_path_buf(),Action::Restore)?.execute().map(|_|())
     }
     fn review_cleanup(entry:&Entry,target:&Path)->Result<(),String>{
-        Review::capture(entry.clone(),target.to_path_buf(),Action::Cleanup)?.execute()
+        Review::capture(entry.clone(),target.to_path_buf(),Action::Cleanup)?.execute().map(|_|())
     }
     fn scratch(tag:&str)->PathBuf{
         let p=std::env::temp_dir().join(format!("winrust-recovery-{tag}-{}",std::process::id()));
@@ -767,6 +813,39 @@ mod tests{
     }
     fn stream_path(path:&Path)->PathBuf{
         PathBuf::from(format!("{}:winrust-extra",path.display()))
+    }
+    #[test]
+    fn recovered_copy_preserves_created_and_modified_times_on_ntfs(){
+        let(d,root,file)=sample("copy-times");
+        let expected=CopyTimes{created:132_537_600_000_000_000,modified:132_537_601_234_567_890};
+        {
+            let f=OpenOptions::new().read(true).write(true).open(&file).unwrap();
+            assert!(expected.apply(&f));
+        }
+        let before=CopyTimes::read(&open_locked(&file).unwrap()).unwrap();
+        assert_eq!(before,expected);
+        let entry=get_entry(&root,&file);
+        let target=d.join("copy.txt");
+        let review=Review::capture(entry,target.clone(),Action::Copy).unwrap();
+        assert_eq!(review.execute().unwrap(),Some(CopyTimeStatus::Matched));
+        assert_eq!(CopyTimes::read(&open_locked(&target).unwrap()),Some(expected));
+        assert_eq!(CopyTimes::read(&open_locked(&file).unwrap()),Some(expected));
+        assert_eq!(fs::read(&target).unwrap(),b"backup data");
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn timestamp_write_refuses_read_only_handle_and_special_values(){
+        let(d,_root,file)=sample("copy-times-refused");
+        let f=open_locked(&file).unwrap();
+        let before=CopyTimes::read(&f).unwrap();
+        let different=CopyTimes{created:132_537_600_000_000_000,modified:132_537_601_000_000_000};
+        assert!(!different.apply(&f));
+        assert!(!(CopyTimes{created:0,modified:u64::MAX}).apply(&f));
+        assert_eq!(CopyTimes::read(&f),Some(before));
+        drop(f);
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn restore_moves_exact_original_object_and_keeps_named_stream(){
@@ -938,7 +1017,9 @@ mod tests{
         for (i,item) in items.iter().enumerate(){
             assert_eq!(fs::read(output.join(export_name(i))).unwrap(),fs::read(&item.path).unwrap());
             assert!(map.contains(&format!("PLANNED {}",export_name(i))));
-            assert!(map.contains(&format!("VERIFIED {}",export_name(i))));
+            assert!(map.contains(&format!("VERIFIED {} | creation/modified times matched on copy handle",export_name(i))));
+            let source=CopyTimes::read(&open_locked(&item.path).unwrap()).unwrap();
+            assert_eq!(CopyTimes::read(&open_locked(&output.join(export_name(i))).unwrap()),Some(source));
         }
         assert!(ExportPlan::capture(items,output).is_err());
         fs::remove_dir_all(d).unwrap();
