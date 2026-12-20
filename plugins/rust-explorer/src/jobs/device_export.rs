@@ -308,6 +308,11 @@ impl ImportFolder{
         Ok((Self{path:path.to_owned(),parent,names},items))
     }
 
+    pub(crate) fn preserved_name(&self)->Result<String,String>{
+        let name=self.path.file_name().and_then(|n|n.to_str()).filter(|n|n.is_ascii()&&valid_leaf(n)&&self.parent.canonical.file_name().and_then(|n|n.to_str())==Some(*n));
+        name.map(str::to_owned).ok_or_else(||"Preserving the folder requires an exact ordinary ASCII folder name.".into())
+    }
+
     pub(crate) fn check(&self)->Result<(),String>{
         let (_locks,parent)=Self::lock_dir(&self.path)?;
         if parent!=self.parent||Self::names(&self.path)?!=self.names{
@@ -440,6 +445,7 @@ mod tests{
         fs::write(dir.0.join("a.txt"),b"a").unwrap();
         let (folder,items)=ImportFolder::review(&dir.0).unwrap();
         assert_eq!(folder.names,vec!["a.txt".to_owned(),"b.bin".to_owned()]);
+        assert_eq!(folder.preserved_name().unwrap(),dir.0.file_name().unwrap().to_str().unwrap());
         assert_eq!(ImportSource::validate_batch(&items).unwrap(),3);
         folder.check().unwrap();
         let nested=dir.0.join("nested.txt");fs::create_dir(&nested).unwrap();
