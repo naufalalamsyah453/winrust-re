@@ -394,11 +394,12 @@ pub fn run(owner: isize, d: Do) {
                 let worker=std::thread::Builder::new().name("safe-removal".into()).spawn(move||{
                     let result=crate::eject::safely_remove(&root,&reviewed,&slot);
                     match result{
-                        Ok(())=>{
+                        Ok(true)=>{
                             crate::jobs::clear_seek_cache();
                             post(owner,MSG_PLACES);
-                            post_boxed(owner,MSG_SAY,format!("{} is ready for safe removal.",root.display()));
+                            post_boxed(owner,MSG_SAY,format!("The device containing {} is ready for safe removal.",root.display()));
                         }
+                        Ok(false)=>{post_boxed(owner,MSG_SAY,"Safe removal canceled. Nothing was removed.".to_owned());}
                         Err(err)=>{post_boxed(owner,MSG_SAY,err);}
                     }
                     // The slot is released on all exits, including a failed spawn.

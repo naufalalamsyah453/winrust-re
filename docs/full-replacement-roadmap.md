@@ -127,8 +127,19 @@ with GUID/disk number; enumerate volume GUIDs and disk extents twice before
 eject, including letterless volumes. Require one selected extent and a
 known Windows volume; refuse siblings, ambiguous or unavailable topology,
 bounded-enumeration overflow and changed identity. Five new regression tests;
-CI pending. Next: inspect this CI, continue explicit multi-volume review/consent
-and remaining P0 code.
+Windows CI passed [50584212019](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50584212019),
+publish skipped. Multi-volume increment: enumerate the complete bounded GUID
+catalog for both removable-media and fixed-USB targets. Capture all single-extent
+members (up to eight), exact geometry, and complete mount paths (up to four
+short ASCII paths each, including mounted folders and letterless volumes).
+Require exact mount-to-GUID and visible drive mappings; refuse overlapping,
+spanned, unknown or incomplete layouts. Additional volumes/aliases require
+explicit paged WinRust review, showing full GUID, size and paths, no acceptance
+on Enter, nonprimary click, cancellation or closing. Each page must be drawn
+at adequate size before final approval is enabled. Hold the exclusive slot
+throughout, re-enumerate the full plan and exact PnP identity after consent.
+Five new focused tests and updated existing regressions; CI pending. Next:
+inspect CI, continue remaining device/network and other P0 code.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1116,12 +1127,21 @@ Run one CI at a time; preserve the acceptance matrix below.
   and includes the class in the reviewed stamp. Double-check volume GUID
   enumeration and bounded disk extents, including volumes without a drive letter;
   refuse unknown/incomplete enumeration, sibling volumes and spanned selected
-  volumes. Five new tests; CI pending. Removable-media path still has the initial
-  visible-letter checks only. Multi-volume review and consent, unmounted partition
-  coverage and broader device compatibility remain open. USB bridges reporting other
-  bus types or volumes that cannot be queried without elevation are conservatively
-  refused. Checks are not atomic with PnP or external processes; PnP veto stays
-  authoritative.
+  volumes. Five new tests; Windows CI passed (50584212019). Multi-volume review
+  now covers both removal classes: up to eight non-overlapping single-extent
+  volumes and four mount paths per volume (each at most 42 ASCII characters).
+  Include GUID-only volumes and short mounted-folder paths. Freeze exact
+  geometry, paths and PnP identity, require both the Windows and selected
+  volume to be mapped, verify all visible drive letters and mount mappings.
+  Additional volumes/aliases open a themed paged review, with full GUID, size
+  and each path; confirm only after every page is rendered at supported size,
+  then repeat the complete plan with the scheduler slot still held. Cancel,
+  Escape, close and nonprimary clicks do not approve. Five new tests and
+  updated prior regressions; CI pending. Unmounted partitions not exposed
+  as volumes, long/Unicode paths, multi-extent and complex layouts and USB
+  bridges that do not report USB remain unsupported or conservatively refused;
+  no elevation or forced removal. The checks are not atomic with PnP or
+  external processes; PnP veto stays authoritative.
   Owner runs physical USB and veto/in-use tests after release.
 - [ ] Open/save/select-folder dialog integrations for supported applications.
   Shared themed filesystem picker (Open, Save, Folder modes) is introduced;

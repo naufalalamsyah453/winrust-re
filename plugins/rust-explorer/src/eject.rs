@@ -1,11 +1,12 @@
 //! Conservative safe removal of a selected removable or verified fixed USB disk. Only an exact
 //! disk interface is allowed; never walk up to a USB controller/hub, force
 //! a dismount, disable a devnode or ignore a PnP veto.
-use std::{collections::HashSet, path::Path, ptr::{null,null_mut}};
+use std::{collections::HashSet, path::Path, ptr::{null,null_mut}, sync::{Arc,atomic::{AtomicBool,Ordering}}};
+use winrust_ui::{core::App, frame::{Button,Cx,Frame,Id,Mods}, gfx::{Align,Canvas,Font,Rect}, widgets::{button::{button,Kind},look}, window::{Options,run as run_window}};
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::*,
     Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, ERROR_NO_MORE_FILES},
-    Storage::FileSystem::{CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW, GetLogicalDrives, GetVolumeNameForVolumeMountPointW, BusTypeUsb, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
+    Storage::FileSystem::{CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW, GetLogicalDrives, GetVolumeNameForVolumeMountPointW, GetVolumePathNamesForVolumeNameW, BusTypeUsb, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
     System::{IO::DeviceIoControl, Ioctl::{GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
         IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY, StorageDeviceProperty, PropertyStandardQuery,
         STORAGE_DESCRIPTOR_HEADER, STORAGE_DEVICE_DESCRIPTOR, VOLUME_DISK_EXTENTS, DISK_EXTENT}, SystemInformation::GetWindowsDirectoryW},
@@ -20,14 +21,16 @@ fn letter(root:&Path)->Option<char>{
     Some(raw[0].to_ascii_uppercase() as char)
 }
 
-fn volume_guid(letter:char)->Option<Vec<u16>>{
+fn mount_guid(path:&str)->Option<Vec<u16>>{
     let mut out=[0u16;128];
-    let root=wide(&format!("{letter}:\\"));
+    let root=wide(path);
     let ok=unsafe{GetVolumeNameForVolumeMountPointW(root.as_ptr(),out.as_mut_ptr(),out.len() as u32)};
     if ok==0{return None}
     let n=out.iter().position(|&v|v==0)?;
     (n>0).then(||out[..n].to_vec())
 }
+
+fn volume_guid(letter:char)->Option<Vec<u16>>{mount_guid(&format!("{letter}:\\"))}
 
 struct DiskHandle(HANDLE);
 impl Drop for DiskHandle{
@@ -120,34 +123,42 @@ pub(crate) fn capture(root:&Path)->Option<RemovalStamp>{
     Some(RemovalStamp{letter,guid,disk,class})
 }
 
-fn inspect_other(target:&RemovalStamp,other:char,kind:u32,number:Option<u32>)->Result<(),String>{
-    if other==target.letter{return Ok(())}
+fn inspect_visible(target:&RemovalStamp,other:char,kind:u32,number:Option<u32>,guid:Option<&str>,expected:Option<&str>)->Result<(),String>{
+    if let Some(expected)=expected{
+        if matches!(kind,2|3)&&number==Some(target.disk)&&guid==Some(expected){return Ok(())}
+        return Err(format!("Reviewed drive {other}: changed; removal refused."))
+    }
     match kind {
         2|3=>match number {
-            Some(disk) if disk==target.disk=>Err(format!("This device also contains {other}: — use system safe removal for the whole device.")),
+            Some(disk) if disk==target.disk=>Err(format!("Unexpected drive {other}: on this device; removal refused.")),
             Some(_)=>Ok(()),
             None=>Err(format!("Cannot identify the disk for {other}:; safe removal refused.")),
         },
-        4|5|6=>Ok(()), // network, optical and RAM disk, not a local disk volume
+        4|5|6=>Ok(()),
         _=>Err(format!("Drive {other}: has an unknown type; safe removal refused.")),
     }
 }
 
-fn check_visible_topology(target:&RemovalStamp)->Result<(),String>{
+fn check_visible_topology(target:&RemovalStamp,members:&[VolumeMember])->Result<(),String>{
     let sys=system_letter().ok_or("Windows drive could not be identified; removal refused.")?;
     let system_disk=volume_number(sys).ok_or("Windows disk could not be identified; removal refused.")?;
     if target.disk==system_disk{return Err("The selected device contains the Windows system volume.".into())}
     let mask=unsafe{GetLogicalDrives()};
-    let bit=1u32<<(target.letter as u32-'A' as u32);
-    if mask==0||mask&bit==0{return Err("The drive list changed; removal refused.".into())}
+    if mask==0{return Err("The drive list changed; removal refused.".into())}
+    let selected=normalized_guid(&target.guid).ok_or("Invalid selected GUID.")?;
+    if expected_guid(members,target.letter)!=Some(selected.as_str()){return Err("The selected drive letter is not part of the reviewed volume list.".into())}
     for i in 0..26{
         let other=(b'A'+i as u8) as char;
-        if other==target.letter||mask&(1u32<<i)==0{continue}
+        let expected=expected_guid(members,other);
+        if mask&(1u32<<i)==0{
+            if expected.is_some(){return Err(format!("Reviewed drive {other}: disappeared; removal refused."))}
+            continue
+        }
         let kind=unsafe{GetDriveTypeW(wide(&format!("{other}:\\")).as_ptr())};
         let disk=if matches!(kind,2|3){volume_number(other)}else{None};
-        inspect_other(target,other,kind,disk)?;
+        let guid=if expected.is_some(){volume_guid(other).and_then(|g|normalized_guid(&g))}else{None};
+        inspect_visible(target,other,kind,disk,guid.as_deref(),expected)?;
     }
-    // A new visible drive appeared or disappeared during the walk.
     if unsafe{GetLogicalDrives()}!=mask{return Err("The drive list changed; refresh and try again.".into())}
     Ok(())
 }
@@ -169,7 +180,10 @@ const MAX_VOLUME_EXTENTS:usize=512;
 const EXTENTS_OFFSET:usize=std::mem::offset_of!(VOLUME_DISK_EXTENTS,Extents);
 const EXTENT_BYTES:usize=size_of::<DISK_EXTENT>();
 
-fn parse_extents(bytes:&[u8])->Option<Vec<u32>>{
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Extent{disk:u32,offset:i64,length:i64}
+
+fn parse_extents(bytes:&[u8])->Option<Vec<Extent>>{
     let count=read_u32(bytes,0)? as usize;
     if !(1..=MAX_VOLUME_EXTENTS).contains(&count) || bytes.len()<EXTENTS_OFFSET.checked_add(count.checked_mul(EXTENT_BYTES)?)?{return None}
     let mut disks=Vec::with_capacity(count);
@@ -180,12 +194,12 @@ fn parse_extents(bytes:&[u8])->Option<Vec<u32>>{
         let offset=read_i64(start+std::mem::offset_of!(DISK_EXTENT,StartingOffset))?;
         let length=read_i64(start+std::mem::offset_of!(DISK_EXTENT,ExtentLength))?;
         if disk==u32::MAX||offset<0||length<=0||offset.checked_add(length).is_none(){return None}
-        disks.push(disk);
+        disks.push(Extent{disk,offset,length});
     }
     Some(disks)
 }
 
-fn volume_extents(guid:&str)->Option<Vec<u32>>{
+fn volume_extents(guid:&str)->Option<Vec<Extent>>{
     let h=open_disk(&volume_device_path(guid))?;
     let mut bytes=vec![0u8;EXTENTS_OFFSET+MAX_VOLUME_EXTENTS*EXTENT_BYTES];
     let mut got=0u32;
@@ -194,33 +208,89 @@ fn volume_extents(guid:&str)->Option<Vec<u32>>{
     parse_extents(bytes.get(..got as usize)?)
 }
 
+const MAX_REVIEW_VOLUMES:usize=8;
+const MAX_REVIEW_PATHS:usize=4;
+const MAX_PATH_CHARS:usize=42;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct VolumeMember{guid:String,extent:Extent,paths:Vec<String>}
+
+fn expected_guid(members:&[VolumeMember],drive:char)->Option<&str>{
+    members.iter().find(|m|m.paths.iter().any(|p|letter(Path::new(p))==Some(drive))).map(|m|m.guid.as_str())
+}
+
+// Accept only complete, short, unambiguous mount paths that fit the review.
+// Longer or non-ASCII names are deliberately refused until a scrolling full-path review exists.
+fn valid_mount_path(path:&str)->bool{
+    let b=path.as_bytes();
+    if b.len()<3||b.len()>MAX_PATH_CHARS||!b[0].is_ascii_alphabetic()||b[1]!=b':'||b[2]!=b'\\'||!path.ends_with('\\'){return false}
+    if !b[3..].iter().all(|c|c.is_ascii_graphic()||*c==b' ')||path[3..].chars().any(|c|matches!(c,'/'|':'|'*'|'?'|'"'|'<'|'>'|'|')){return false}
+    if b.len()==3{return true}
+    path[3..path.len()-1].split('\\').all(|p|!p.is_empty()&&p!="."&&p!=".."&&!p.ends_with(['.',' ']))
+}
+
+fn parse_mount_paths(raw:&[u16])->Option<Vec<String>>{
+    if raw==&[0]||raw==&[0,0]{return Some(Vec::new())}
+    if !raw.ends_with(&[0,0]){return None}
+    let mut paths=Vec::new();
+    for part in raw[..raw.len()-2].split(|&c|c==0){
+        let path=String::from_utf16(part).ok()?;
+        if paths.len()>=MAX_REVIEW_PATHS||!valid_mount_path(&path)||paths.iter().any(|p:&String|p.eq_ignore_ascii_case(&path)){return None}
+        paths.push(path);
+    }
+    paths.sort();
+    Some(paths)
+}
+
+fn mount_paths(guid:&str)->Result<Vec<String>,String>{
+    let mut raw=[0u16;2048];
+    let mut len=0u32;
+    let ok=unsafe{GetVolumePathNamesForVolumeNameW(wide(guid).as_ptr(),raw.as_mut_ptr(),raw.len() as u32,&mut len)};
+    if ok==0{return Err("Could not enumerate all mount paths; removal refused.".into())}
+    let paths=raw.get(..len as usize).and_then(parse_mount_paths).ok_or("The mount paths cannot be reviewed completely. Use system safe removal.")?;
+    for p in &paths{
+        if mount_guid(p).and_then(|g|normalized_guid(&g)).as_deref()!=Some(guid){return Err("A mount path changed or is ambiguous; removal refused.".into())}
+    }
+    Ok(paths)
+}
+
 #[derive(Default)]
-struct VolumeWalk{seen:HashSet<String>,selected:bool,windows:bool}
+struct VolumeWalk{seen:HashSet<String>,selected:bool,windows:bool,members:Vec<VolumeMember>}
 
 impl VolumeWalk{
-    fn inspect(&mut self,guid:String,disks:Option<&[u32]>,kind:u32,selected:&str,windows:&str,target:u32)->Result<(),String>{
+    fn inspect(&mut self,guid:String,extents:Option<&[Extent]>,kind:u32,selected:&str,windows:&str,target:u32)->Result<(),String>{
         if !self.seen.insert(guid.clone()){return Err("Volume enumeration returned a duplicate; removal refused.".into())}
-        // Never skip either required volume, even if its reported type changed.
-        let disks=match disks{
+        let extents=match extents{
             Some(d) if !d.is_empty()=>d,
             None if guid!=selected && guid!=windows && matches!(kind,4|5|6)=>return Ok(()),
             _=>return Err("An enumerated volume could not be mapped to its disks; removal refused.".into()),
         };
+        let on_target=extents.iter().any(|e|e.disk==target);
         if guid==windows{
-            if disks.contains(&target){return Err("The selected disk contains the Windows system volume.".into())}
+            if on_target{return Err("The selected disk contains the Windows system volume.".into())}
             self.windows=true;
         }
         if guid==selected{
-            if disks!=&[target]{return Err("The selected volume does not map to exactly one extent on the reviewed disk.".into())}
+            if !on_target{return Err("The selected volume no longer maps to the reviewed disk.".into())}
             self.selected=true;
-        }else if disks.contains(&target){
-            return Err("This USB disk also contains another volume, possibly without a drive letter. Use system safe removal for the whole device.".into())
+        }
+        if on_target{
+            if extents.len()!=1{return Err("A volume spans multiple extents; use system safe removal.".into())}
+            if self.members.len()>=MAX_REVIEW_VOLUMES{return Err("Too many volumes to review safely; use system safe removal.".into())}
+            let extent=extents[0];
+            // Refuse overlapping or duplicate extents (including alternate GUID aliases).
+            if self.members.iter().any(|m|m.extent.offset<extent.offset+extent.length&&extent.offset<m.extent.offset+m.extent.length){
+                return Err("Volume extents overlap; removal refused.".into())
+            }
+            self.members.push(VolumeMember{guid,extent,paths:Vec::new()});
         }
         Ok(())
     }
 
-    fn finish(self)->Result<(),String>{
-        if self.selected && self.windows{Ok(())}else{Err("The selected or Windows volume disappeared during enumeration; removal refused.".into())}
+    fn finish(mut self)->Result<Vec<VolumeMember>,String>{
+        if !self.selected||!self.windows{return Err("The selected or Windows volume disappeared during enumeration; removal refused.".into())}
+        self.members.sort_by(|a,b|a.guid.cmp(&b.guid));
+        Ok(self.members)
     }
 }
 
@@ -229,8 +299,7 @@ impl Drop for VolumeFind{
     fn drop(&mut self){if self.0!=INVALID_HANDLE_VALUE{unsafe{FindVolumeClose(self.0);}}}
 }
 
-fn check_fixed_volume_topology(target:&RemovalStamp)->Result<(),String>{
-    if target.class!=RemovalClass::FixedUsb{return Ok(())}
+fn enumerate_target_volumes(target:&RemovalStamp)->Result<Vec<VolumeMember>,String>{
     let selected=normalized_guid(&target.guid).ok_or("The selected volume has no valid GUID.")?;
     let windows=system_letter().and_then(volume_guid).and_then(|g|normalized_guid(&g)).ok_or("The Windows volume has no valid GUID.")?;
     if selected==windows{return Err("The selected volume contains Windows.".into())}
@@ -245,7 +314,17 @@ fn check_fixed_volume_topology(target:&RemovalStamp)->Result<(),String>{
         walk.inspect(guid,disks.as_deref(),kind,&selected,&windows,target.disk)?;
         buf.fill(0);
         if unsafe{FindNextVolumeW(find.0,buf.as_mut_ptr(),buf.len() as u32)}==0{
-            if unsafe{GetLastError()}==ERROR_NO_MORE_FILES{return walk.finish()}
+            if unsafe{GetLastError()}==ERROR_NO_MORE_FILES{
+                let mut members=walk.finish()?;
+                let mut all_paths=HashSet::new();
+                for m in &mut members{
+                    m.paths=mount_paths(&m.guid)?;
+                    for p in &m.paths{
+                        if !all_paths.insert(p.to_ascii_lowercase()){return Err("A mount path names multiple volumes; removal refused.".into())}
+                    }
+                }
+                return Ok(members)
+            }
             return Err("Volume enumeration was incomplete; removal refused.".into())
         }
     }
@@ -309,27 +388,118 @@ fn veto_reason(veto:i32)->&'static str{
     }
 }
 
-/// Called on a worker. Every unsuccessful check aborts without touching the
-/// disk. PnP itself performs the orderly removal or returns a veto.
-pub(crate) fn safely_remove(root:&Path,reviewed:&RemovalStamp,_slot:&crate::jobs::ExclusiveSlot)->Result<(),String>{
-    let live=capture(root).ok_or("Only a mounted, identifiable removable-media or verified USB disk can be removed.")?;
-    if &live!=reviewed{return Err("The selected device changed. Refresh the drive list and try again.".into())}
-    check_visible_topology(reviewed)?;
-    check_fixed_volume_topology(reviewed)?;
-    let disk=reviewed.disk;
-    let node=exact_disk_node(disk).ok_or("No unique disk interface matched this volume.")?;
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct RemovalPlan{members:Vec<VolumeMember>,node:u32,id:Vec<u16>}
+
+impl RemovalPlan{
+    fn needs_review(&self,selected:char)->bool{
+        self.members.len()!=1||self.members[0].paths.len()!=1||letter(Path::new(&self.members[0].paths[0]))!=Some(selected)
+    }
+}
+
+fn prepare_plan(root:&Path,reviewed:&RemovalStamp)->Result<RemovalPlan,String>{
+    if capture(root).as_ref()!=Some(reviewed){return Err("The selected device changed or could not be identified. Refresh and try again.".into())}
+    let members=enumerate_target_volumes(reviewed)?;
+    check_visible_topology(reviewed,&members)?;
+    let node=exact_disk_node(reviewed.disk).ok_or("No unique disk interface matched this volume.")?;
     let id=devnode_id(node).ok_or("The removable device has disappeared.")?;
-    // Repeat the visible-volume, fixed-USB extent and system-disk checks as late as possible.
-    // PnP validation remains authoritative for external applications/mounts.
-    check_visible_topology(reviewed)?;
-    check_fixed_volume_topology(reviewed)?;
-    if capture(root).as_ref()!=Some(reviewed)||exact_disk_node(disk)!=Some(node)||devnode_id(node).as_ref()!=Some(&id){
+    if capture(root).as_ref()!=Some(reviewed)||exact_disk_node(reviewed.disk)!=Some(node)||devnode_id(node).as_ref()!=Some(&id){
         return Err("The selected device changed. Refresh the drive list and try again.".into())
     }
+    Ok(RemovalPlan{members,node,id})
+}
+
+const CANCEL:Id=10;
+const PREV:Id=11;
+const NEXT:Id=12;
+const EJECT_ALL:Id=13;
+
+#[derive(Default)]
+struct ReviewFlow{page:usize,seen:u16}
+impl ReviewFlow{
+    fn mark_drawn(&mut self){self.seen|=1u16<<self.page}
+    fn next(&mut self,count:usize){
+        if self.seen&(1u16<<self.page)!=0&&self.page+1<count{self.page+=1}
+    }
+    fn previous(&mut self){self.page=self.page.saturating_sub(1)}
+    fn may_eject(&self,count:usize)->bool{
+        count>0&&count<=MAX_REVIEW_VOLUMES&&self.page+1==count&&self.seen&((1u16<<count)-1)==(1u16<<count)-1
+    }
+}
+
+struct EjectReview{selected:char,members:Vec<VolumeMember>,flow:ReviewFlow,layout_ok:bool,closed:bool,approved:Arc<AtomicBool>}
+impl App for EjectReview{
+    fn title(&self)->String{"Safely remove device".into()}
+    fn popup(&self)->bool{true}
+    fn caption_height(&self)->f32{0.0}
+    fn min_size(&self)->(f32,f32){(600.0,348.0)}
+    fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
+        let(w,h)=f.size;
+        c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
+        c.text_fit("Safely remove the entire device?",Rect::new(20.0,12.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
+        c.text_fit(&format!("Selected {}: • {} affected volume(s)",self.selected,self.members.len()),Rect::new(20.0,50.0,w-40.0,24.0),look::BODY,look::T1,Align::Start);
+        c.text_fit("Close open files. New WinRust file operations are blocked during review.",Rect::new(20.0,76.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        let m=&self.members[self.flow.page];
+        c.text_fit(&format!("Volume {} of {}  •  {:.2} GiB",self.flow.page+1,self.members.len(),m.extent.length as f64/1073741824.0),Rect::new(20.0,112.0,w-40.0,25.0),Font::new(16.0,600),look::T1,Align::Start);
+        c.text_fit(&m.guid,Rect::new(20.0,141.0,w-40.0,22.0),Font::new(13.0,400),look::T2,Align::Start);
+        if m.paths.is_empty(){
+            c.text_fit("No drive letter or mounted folder",Rect::new(20.0,173.0,w-40.0,24.0),look::BODY,look::T1,Align::Start);
+        }else{
+            for(i,p)in m.paths.iter().enumerate(){
+                c.text_fit(p,Rect::new(20.0,170.0+i as f32*24.0,w-40.0,24.0),Font::new(15.0,400),look::T1,Align::Start);
+            }
+        }
+        // Only count a page whose complete paths and GUID fit at the supported size.
+        self.layout_ok=w>=600.0&&h>=348.0&&c.measure(&m.guid,Font::new(13.0,400))<=w-40.0
+            &&m.paths.iter().all(|p|c.measure(p,Font::new(15.0,400))<=w-40.0);
+        if self.layout_ok{self.flow.mark_drawn()}else{
+            c.text_fit("Complete paths do not fit. Enlarge the window or cancel.",Rect::new(20.0,h-80.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        }
+        button(c,f,CANCEL,Rect::new(20.0,h-48.0,100.0,32.0),"Cancel",Kind::Quiet);
+        if self.flow.page>0{button(c,f,PREV,Rect::new(w-345.0,h-48.0,100.0,32.0),"Back",Kind::Quiet);}
+        if self.layout_ok&&self.flow.page+1<self.members.len(){
+            button(c,f,NEXT,Rect::new(w-235.0,h-48.0,215.0,32.0),"Review next volume",Kind::Accent);
+        }else if self.layout_ok&&self.flow.may_eject(self.members.len()){
+            button(c,f,EJECT_ALL,Rect::new(w-235.0,h-48.0,215.0,32.0),"Safely remove all",Kind::Accent);
+        }
+    }
+    fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
+        if b!=Button::Left||self.closed{return}
+        match id{
+            CANCEL=>{self.closed=true;cx.close_window();}
+            PREV=>{self.flow.previous();cx.invalidate();}
+            NEXT if self.layout_ok=>{self.flow.next(self.members.len());cx.invalidate();}
+            EJECT_ALL if self.layout_ok&&self.flow.may_eject(self.members.len())=>{
+                self.closed=true;self.approved.store(true,Ordering::Relaxed);cx.close_window();
+            }
+            _=>{}
+        }
+    }
+    fn key(&mut self,vk:u32,_:Mods,cx:&mut Cx)->bool{
+        if vk==0x1b{self.closed=true;cx.close_window();true}else if vk==0x0d{true}else{false}
+    }
+}
+
+fn review_all(plan:&RemovalPlan,selected:char)->bool{
+    let approved=Arc::new(AtomicBool::new(false));
+    let _=run_window(Box::new(EjectReview{selected,members:plan.members.clone(),flow:ReviewFlow::default(),layout_ok:false,closed:false,approved:approved.clone()}),
+        Options{class:"WinRustSafeRemoveDevice",size:(600.0,348.0),icon:0,place_file:None});
+    approved.load(Ordering::Relaxed)
+}
+
+/// Called on a worker holding the shared exclusive slot through review and eject.
+/// No device operation happens before all checks and any required consent.
+pub(crate) fn safely_remove(root:&Path,reviewed:&RemovalStamp,_slot:&crate::jobs::ExclusiveSlot)->Result<bool,String>{
+    let plan=prepare_plan(root,reviewed)?;
+    if plan.needs_review(reviewed.letter)&&!review_all(&plan,reviewed.letter){return Ok(false)}
+    // Re-enumerate every volume and all its mount paths, exact geometry,
+    // selected stamp and device node after the user's decision.
+    if prepare_plan(root,reviewed)?!=plan{return Err("The reviewed device or its volume list changed. Nothing was removed.".into())}
+    let node=plan.node;
     let mut veto=0;
     let mut veto_name=[0u16;512];
     let result=unsafe{CM_Request_Device_EjectW(node,&mut veto,veto_name.as_mut_ptr(),veto_name.len() as u32,0)};
-    if result==CR_SUCCESS{return Ok(())}
+    if result==CR_SUCCESS{return Ok(true)}
     let n=veto_name.iter().position(|&v|v==0).unwrap_or(veto_name.len());
     let name=String::from_utf16_lossy(&veto_name[..n]);
     let detail=if name.is_empty(){String::new()}else{format!(" ({name})")};
@@ -355,15 +525,17 @@ mod tests{
         assert_ne!(stamp,RemovalStamp::demo_fixed_usb('E'));
     }
     #[test]
-    fn unknown_and_sibling_local_disks_fail_closed(){
+    fn visible_drive_must_match_the_reviewed_guid_and_disk(){
         let stamp=RemovalStamp::demo('E');
-        assert!(inspect_other(&stamp,'F',2,Some(stamp.disk)).is_err());
-        assert!(inspect_other(&stamp,'D',3,Some(stamp.disk)).is_err());
-        assert!(inspect_other(&stamp,'D',3,None).is_err());
-        assert!(inspect_other(&stamp,'F',2,None).is_err());
-        assert!(inspect_other(&stamp,'Z',0,None).is_err());
-        assert!(inspect_other(&stamp,'D',3,Some(stamp.disk+1)).is_ok());
-        for kind in [4,5,6]{assert!(inspect_other(&stamp,'Z',kind,None).is_ok());}
+        let inspect=|kind,number,guid,expected|inspect_visible(&stamp,'F',kind,number,guid,expected);
+        assert!(inspect(2,Some(stamp.disk),None,None).is_err());
+        assert!(inspect(3,Some(stamp.disk),Some("other"),Some("reviewed")).is_err());
+        assert!(inspect(3,Some(stamp.disk+1),Some("reviewed"),Some("reviewed")).is_err());
+        assert!(inspect(3,Some(stamp.disk),Some("reviewed"),Some("reviewed")).is_ok());
+        assert!(inspect(3,None,None,None).is_err());
+        assert!(inspect(0,None,None,None).is_err());
+        assert!(inspect(3,Some(stamp.disk+1),None,None).is_ok());
+        for kind in [4,5,6]{assert!(inspect(kind,None,None,None).is_ok());assert!(inspect(kind,None,None,Some("reviewed")).is_err());}
     }
 
     #[test]
@@ -407,7 +579,7 @@ mod tests{
             let at=start+std::mem::offset_of!(DISK_EXTENT,ExtentLength);
             bytes[at..at+8].copy_from_slice(&4096i64.to_le_bytes());
         }
-        assert_eq!(parse_extents(&bytes),Some(vec![7,8]));
+        assert_eq!(parse_extents(&bytes),Some(vec![Extent{disk:7,offset:0,length:4096},Extent{disk:8,offset:0,length:4096}]));
         assert!(parse_extents(&bytes[..bytes.len()-1]).is_none());
         bytes[..4].copy_from_slice(&0u32.to_le_bytes());
         assert!(parse_extents(&bytes).is_none());
@@ -415,25 +587,108 @@ mod tests{
         assert!(parse_extents(&bytes).is_none());
     }
 
+    fn ex(disk:u32,offset:i64)->Extent{Extent{disk,offset,length:4096}}
+
     #[test]
-    fn fixed_usb_walk_requires_both_volumes_and_rejects_hidden_siblings(){
+    fn volume_walk_collects_all_members_and_refuses_ambiguous_topology(){
         let mut walk=VolumeWalk::default();
-        let inspect=|w:&mut VolumeWalk,g:&str,d:Option<&[u32]>,kind|w.inspect(g.into(),d,kind,"selected","windows",7);
-        assert!(inspect(&mut walk,"windows",Some(&[0,1]),3).is_ok());
-        assert!(inspect(&mut walk,"selected",Some(&[7]),3).is_ok());
+        let inspect=|w:&mut VolumeWalk,g:&str,d:Option<&[Extent]>,kind|w.inspect(g.into(),d,kind,"selected","windows",7);
+        assert!(inspect(&mut walk,"windows",Some(&[ex(0,0),ex(1,0)]),3).is_ok());
+        assert!(inspect(&mut walk,"selected",Some(&[ex(7,0)]),3).is_ok());
+        assert!(inspect(&mut walk,"hidden",Some(&[ex(7,4096)]),0).is_ok());
         assert!(inspect(&mut walk,"optical",None,5).is_ok());
-        assert!(walk.finish().is_ok());
+        let volumes=walk.finish().unwrap();
+        assert_eq!(volumes.iter().map(|v|v.guid.as_str()).collect::<Vec<_>>(),["hidden","selected"]);
 
         assert!(VolumeWalk::default().finish().is_err());
-        assert!(inspect(&mut VolumeWalk::default(),"windows",Some(&[0,7]),3).is_err());
-        assert!(inspect(&mut VolumeWalk::default(),"selected",Some(&[7,8]),3).is_err());
-        assert!(inspect(&mut VolumeWalk::default(),"hidden",Some(&[8,7]),0).is_err());
+        assert!(inspect(&mut VolumeWalk::default(),"windows",Some(&[ex(0,0),ex(7,0)]),3).is_err());
+        assert!(inspect(&mut VolumeWalk::default(),"selected",Some(&[ex(7,0),ex(8,0)]),3).is_err());
+        assert!(inspect(&mut VolumeWalk::default(),"hidden",Some(&[ex(8,0),ex(7,0)]),0).is_err());
         assert!(inspect(&mut VolumeWalk::default(),"hidden",None,0).is_err());
         assert!(inspect(&mut VolumeWalk::default(),"selected",None,5).is_err());
         let mut walk=VolumeWalk::default();
-        assert!(inspect(&mut walk,"selected",Some(&[7]),3).is_ok());
-        assert!(inspect(&mut walk,"selected",Some(&[7]),3).is_err());
+        assert!(inspect(&mut walk,"selected",Some(&[ex(7,0)]),3).is_ok());
+        assert!(inspect(&mut walk,"selected",Some(&[ex(7,0)]),3).is_err());
+        assert!(inspect(&mut walk,"overlap",Some(&[ex(7,2048)]),0).is_err());
         assert!(walk.finish().is_err());
+    }
+
+    #[test]
+    fn enumeration_refuses_more_volumes_than_can_be_reviewed(){
+        let mut walk=VolumeWalk::default();
+        for i in 0..MAX_REVIEW_VOLUMES{
+            assert!(walk.inspect(format!("volume{i}"),Some(&[ex(7,(i*4096) as i64)]),3,"selected","windows",7).is_ok());
+        }
+        assert!(walk.inspect("extra".into(),Some(&[ex(7,65536)]),3,"selected","windows",7).is_err());
+    }
+
+    #[test]
+    fn mount_path_list_is_complete_bounded_and_unambiguous(){
+        fn multi(paths:&[&str])->Vec<u16>{
+            paths.iter().flat_map(|p|p.encode_utf16().chain([0])).chain([0]).collect()
+        }
+        assert_eq!(parse_mount_paths(&[0]),Some(vec![]));
+        assert_eq!(parse_mount_paths(&multi(&[r"F:\",r"C:\Mount\USB\",r"E:\"])),Some(vec![r"C:\Mount\USB\".into(),r"E:\".into(),r"F:\".into()]));
+        let mut partial=multi(&[r"E:\",r"F:\"]);
+        partial.pop();
+        assert!(parse_mount_paths(&partial).is_none());
+        assert!(parse_mount_paths(&multi(&[r"E:\",r"e:\"])).is_none());
+        assert!(parse_mount_paths(&multi(&[r"E:\",r"F:\",r"G:\",r"H:\",r"I:\"])).is_none());
+        for bad in [r"E:",r"C:\..\USB\",r"C:\Mount\\USB\",r"\\server\share\",r"C:\ü\",r"C:\folder.\",r"C:\1234567890123456789012345678901234567890\"]{
+            assert!(parse_mount_paths(&multi(&[bad])).is_none(),"{bad}");
+        }
+    }
+
+    #[test]
+    fn exact_volume_plan_requires_review_for_aliases_and_freezes_all_members(){
+        let mut plan=RemovalPlan{members:vec![VolumeMember{guid:"selected".into(),extent:ex(7,0),paths:vec![r"E:\".into()]}],node:42,id:vec![65]};
+        assert!(!plan.needs_review('E'));
+        plan.members[0].paths.push(r"C:\Mount\USB\".into());
+        assert!(plan.needs_review('E'));
+        assert_eq!(expected_guid(&plan.members,'C'),None);
+        plan.members.push(VolumeMember{guid:"hidden".into(),extent:ex(7,4096),paths:vec![]});
+        let reviewed=plan.clone();
+        plan.members[1].extent.offset+=4096;
+        assert_ne!(plan,reviewed);
+        let mut plan=reviewed.clone();
+        plan.members[1].paths.push(r"F:\".into());
+        assert_ne!(plan,reviewed);
+        assert_eq!(expected_guid(&plan.members,'F'),Some("hidden"));
+        let mut plan=reviewed.clone();plan.id.push(66);
+        assert_ne!(plan,reviewed);
+    }
+
+    #[test]
+    fn approval_requires_each_page_to_have_been_drawn_and_the_last_page_open(){
+        let mut flow=ReviewFlow::default();
+        assert!(!flow.may_eject(3));flow.next(3);assert_eq!(flow.page,0);
+        flow.mark_drawn();flow.next(3);assert_eq!(flow.page,1);
+        flow.next(3);assert_eq!(flow.page,1);
+        flow.mark_drawn();flow.next(3);assert!(!flow.may_eject(3));
+        flow.mark_drawn();assert!(flow.may_eject(3));
+        flow.previous();assert!(!flow.may_eject(3));
+        flow.next(3);assert!(flow.may_eject(3));
+    }
+
+    #[test]
+    fn cancel_and_nonprimary_click_never_approve_removal(){
+        let choice=Arc::new(AtomicBool::new(false));
+        let mut review=EjectReview{selected:'E',members:vec![VolumeMember{guid:"demo".into(),extent:ex(7,0),paths:vec![r"E:\".into()]}],flow:ReviewFlow::default(),layout_ok:false,approved:choice.clone()};
+        let mut cx=Cx::default();
+        review.click(EJECT_ALL,Button::Left,0.0,0.0,&mut cx);
+        assert!(!choice.load(Ordering::Relaxed));
+        review.flow.mark_drawn();review.layout_ok=true;
+        review.click(EJECT_ALL,Button::Right,0.0,0.0,&mut cx);
+        assert!(!choice.load(Ordering::Relaxed));
+        assert!(review.key(0x0d,Mods::default(),&mut cx));
+        assert!(!choice.load(Ordering::Relaxed));
+        review.click(CANCEL,Button::Left,0.0,0.0,&mut cx);
+        assert!(!choice.load(Ordering::Relaxed));
+        review.click(EJECT_ALL,Button::Left,0.0,0.0,&mut cx);
+        assert!(!choice.load(Ordering::Relaxed));
+        review.closed=false; // simulate a fresh dialog after the canceled instance
+        review.click(EJECT_ALL,Button::Left,0.0,0.0,&mut cx);
+        assert!(choice.load(Ordering::Relaxed));
     }
     #[test]
     fn veto_never_claims_success(){
