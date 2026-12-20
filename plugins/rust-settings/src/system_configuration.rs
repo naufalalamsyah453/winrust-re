@@ -12,7 +12,7 @@ use winrust_ui::{
     core::App,
     frame::{Button, Cx, Frame, Id, Mods},
     gfx::{Align, Canvas, Font, Rect},
-    widgets::{button::{button, Kind}, caption, field, field_model::TextField, look},
+    widgets::{button::{button, Kind}, caption, field, field_model::{Ev, TextField}, look},
     window::{Options, quit, run as run_window},
 };
 use windows_sys::Win32::{
@@ -30,6 +30,8 @@ const CLOSE: Id = 15;
 const SEARCH: Id = 20;
 const PREV: Id = 22;
 const NEXT: Id = 23;
+const FILTER_FIRST: Id = 30;
+const SERVICE_ROW_FIRST: Id = 100;
 const PAGE: usize = 5;
 const MAX_SERVICES: usize = 4096;
 const MAX_PASSES: usize = 32;
@@ -79,6 +81,54 @@ struct Service {
     display: String,
     state: &'static str,
     start: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StatusFilter {
+    #[default]
+    All,
+    Running,
+    Stopped,
+    Other,
+}
+
+impl StatusFilter {
+    const OPTIONS: [Self; 4] = [Self::All, Self::Running, Self::Stopped, Self::Other];
+
+    fn label(self) -> &'static str {
+        match self { Self::All => "All", Self::Running => "Running", Self::Stopped => "Stopped", Self::Other => "Other" }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::All => "All service statuses",
+            Self::Running => "Services currently running",
+            Self::Stopped => "Services currently stopped",
+            Self::Other => "Paused, starting, stopping, resuming, pausing or unknown status",
+        }
+    }
+
+    fn matches(self, row: &Service) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => row.state == "Running",
+            Self::Stopped => row.state == "Stopped",
+            Self::Other => !matches!(row.state, "Running" | "Stopped"),
+        }
+    }
+
+    fn for_id(id: Id) -> Option<Self> {
+        let index = id.checked_sub(FILTER_FIRST)?;
+        Self::OPTIONS.get(usize::try_from(index).ok()?).copied()
+    }
+}
+
+/// Shared geometry keeps the search and the four status controls on one row
+/// at the supported minimum width, with the same right margin as the list.
+fn service_controls(w: f32) -> (Rect, [Rect; 4]) {
+    let filter_start = w - 354.0;
+    (Rect::new(24.0, 156.0, filter_start - 36.0, 34.0),
+        std::array::from_fn(|i| Rect::new(filter_start + i as f32 * 84.0, 156.0, 78.0, 34.0)))
 }
 
 #[derive(Default)]
@@ -207,13 +257,16 @@ struct Config {
     pending: Option<Receiver<Result<Snapshot, String>>>,
     error: String,
     search: TextField,
+    filter: StatusFilter,
     page: usize,
 }
 
 impl Config {
-    fn new() -> Self {
-        Self { services: false, boot: current_boot(), snapshot: None, pending: None,
-            error: String::new(), search: TextField::default(), page: 0 }
+    fn new() -> Self { Self::with_boot(current_boot()) }
+
+    fn with_boot(boot: &'static str) -> Self {
+        Self { services: false, boot, snapshot: None, pending: None,
+            error: String::new(), search: TextField::default(), filter: StatusFilter::All, page: 0 }
     }
 
     fn scan(&mut self, cx: &mut Cx) {
@@ -231,7 +284,7 @@ impl Config {
     }
 
     fn filtered(&self) -> Vec<&Service> {
-        self.snapshot.as_ref().map(|s| s.rows.iter().filter(|r| matches_query(r, &self.search.text)).collect()).unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.rows.iter().filter(|r| self.filter.matches(r) && matches_query(r, &self.search.text)).collect()).unwrap_or_default()
     }
 
     fn overview(&self, c: &mut Canvas<'_>, f: &mut Frame<'_>, w: f32) {
@@ -255,7 +308,13 @@ impl Config {
     fn service_page(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, w: f32) {
         c.text_fit("Services", Rect::new(24.0, 90.0, w-48.0, 30.0), Font::new(23.0, 600), look::T1, Align::Start);
         c.text_fit("Read-only snapshot of services visible to your account.", Rect::new(24.0, 124.0, w-48.0, 24.0), look::BODY, look::T2, Align::Start);
-        field::field(c, f, SEARCH, Rect::new(24.0, 156.0, w-48.0, 34.0), &mut self.search, "Search service name");
+        let (search, filters) = service_controls(w);
+        field::field(c, f, SEARCH, search, &mut self.search, "Search display or service name");
+        for (i, filter) in StatusFilter::OPTIONS.into_iter().enumerate() {
+            button(c, f, FILTER_FIRST + i as Id, filters[i], filter.label(),
+                if self.filter == filter { Kind::Accent } else { Kind::Quiet });
+            f.tip(filter.hint());
+        }
         c.fill(Rect::new(20.0, 202.0, w-40.0, 254.0), 12.0, look::CARD);
         let name_w = w - 300.0;
         c.text_fit("Service", Rect::new(32.0, 207.0, name_w-8.0, 25.0), look::BODY, look::T2, Align::Start);
@@ -266,6 +325,8 @@ impl Config {
         let page = self.page.min(pages-1);
         for (i, row) in rows.iter().skip(page*PAGE).take(PAGE).enumerate() {
             let y = 236.0 + i as f32*42.0;
+            f.item(SERVICE_ROW_FIRST + i as Id, Rect::new(24.0, y, w-48.0, 40.0));
+            f.tip(format!("{} ({}) • Status: {} • Startup: {}", row.display, row.name, row.state, row.start));
             c.text_fit(&row.display, Rect::new(32.0, y, name_w-8.0, 21.0), Font::new(13.0, 600), look::T1, Align::Start);
             c.text_fit(&row.name, Rect::new(32.0, y+21.0, name_w-8.0, 18.0), Font::new(12.0, 400), look::T2, Align::Start);
             c.text_fit(row.state, Rect::new(w-258.0, y, 96.0, 38.0), look::BODY, look::T1, Align::Start);
@@ -274,16 +335,21 @@ impl Config {
         if rows.is_empty() {
             let text = if self.pending.is_some() { "Reading local services..." } else if !self.error.is_empty() {
                 &self.error
-            } else if self.snapshot.is_some() { "No matching services." } else { "Refresh to read services." };
+            } else if self.snapshot.as_ref().is_some_and(|s| s.rows.is_empty()) {
+                "No services were returned for this account."
+            } else if self.snapshot.is_some() { "No matches. Try another status or search term." } else { "Refresh to read services." };
             c.text_fit(text, Rect::new(36.0, 255.0, w-72.0, 40.0), look::BODY, look::T2, Align::Center);
         }
-        let count = if self.pending.is_some() { "Scanning…".into() } else if self.snapshot.is_none() { "No snapshot".into() } else if self.snapshot.as_ref().is_some_and(|s| s.limited) {
-            format!("{} matches • scan limit reached", rows.len())
-        } else { format!("{} matches", rows.len()) };
+        let count = if self.pending.is_some() { "Scanning…".into() } else if let Some(s) = &self.snapshot {
+            if s.limited { format!("{} of {} found • scan limit", rows.len(), s.rows.len()) }
+            else { format!("{} of {} services", rows.len(), s.rows.len()) }
+        } else { "No snapshot".into() };
         c.text_fit(&count, Rect::new(24.0, 462.0, w-300.0, 30.0), look::BODY, look::T2, Align::Start);
-        if page > 0 { button(c, f, PREV, Rect::new(w-250.0, 462.0, 74.0, 30.0), "Previous", Kind::Quiet); }
-        c.text_fit(&format!("{} / {}", page+1, pages), Rect::new(w-170.0, 462.0, 64.0, 30.0), look::BODY, look::T2, Align::Center);
-        if page+1 < pages { button(c, f, NEXT, Rect::new(w-100.0, 462.0, 76.0, 30.0), "Next", Kind::Quiet); }
+        if !rows.is_empty() {
+            if page > 0 { button(c, f, PREV, Rect::new(w-250.0, 462.0, 74.0, 30.0), "Previous", Kind::Quiet); }
+            c.text_fit(&format!("{} / {}", page+1, pages), Rect::new(w-170.0, 462.0, 64.0, 30.0), look::BODY, look::T2, Align::Center);
+            if page+1 < pages { button(c, f, NEXT, Rect::new(w-100.0, 462.0, 76.0, 30.0), "Next", Kind::Quiet); }
+        }
     }
 }
 
@@ -325,6 +391,10 @@ impl App for Config {
             WINDOWS if !self.services => {
                 if !open_windows(cx.hwnd()) { cx.toast("Windows System Configuration could not start or was cancelled.", None); }
             }
+            id if self.services && StatusFilter::for_id(id).is_some() => {
+                self.filter = StatusFilter::for_id(id).unwrap_or_default();
+                self.page = 0;
+            }
             PREV if self.services => self.page = self.page.saturating_sub(1),
             NEXT if self.services => self.page = (self.page+1).min(self.filtered().len().div_ceil(PAGE).max(1)-1),
             id if self.services && id == SEARCH+1 => { self.search.set_text(""); self.page=0; }
@@ -344,14 +414,21 @@ impl App for Config {
         if id == SEARCH { self.search.mouse_up(); }
     }
     fn key(&mut self, vk: u32, mods: Mods, cx: &mut Cx) -> bool {
+        if self.services && vk == 0x46 && mods.ctrl {
+            cx.focus(SEARCH);
+            return true;
+        }
         if vk == 0x1b {
-            if self.services { self.services = false; } else { cx.close_window(); }
+            if self.services && cx.focus == Some(SEARCH) && !self.search.text.is_empty() {
+                self.search.set_text("");
+                self.page = 0;
+            } else if self.services { self.services = false; } else { cx.close_window(); }
             cx.invalidate();
             return true;
         }
         if self.services && cx.focus == Some(SEARCH) {
             let event = field::key(&mut self.search, cx, vk, mods, now_ms());
-            self.page = 0;
+            if event == Ev::Edited { self.page = 0; }
             cx.invalidate();
             return event.used();
         }
@@ -416,6 +493,74 @@ mod tests {
         assert!(matches_query(&row, " w32 "));
         assert!(matches_query(&row, "WINDOWS TIME"));
         assert!(!matches_query(&row, "running"));
+    }
+
+    #[test]
+    fn status_filter_and_search_intersect_without_touching_the_system() {
+        let mut config = Config::with_boot("Normal boot");
+        config.services = true;
+        let states = ["Running", "Stopped", "Paused", "Starting", "Unknown", "Running"];
+        config.snapshot = Some(Snapshot {
+            rows: states.into_iter().enumerate().map(|(i, state)| Service {
+                name: format!("service{i}"), display: format!("Example service {i}"),
+                state, start: "Manual",
+            }).collect(),
+            limited: false,
+        });
+        let mut cx = Cx::default();
+        config.click(NEXT, Button::Left, 0.0, 0.0, &mut cx);
+        assert_eq!(config.page, 1);
+        config.click(FILTER_FIRST + 1, Button::Left, 0.0, 0.0, &mut cx);
+        assert_eq!(config.page, 0);
+        assert_eq!(config.filtered().len(), 2);
+        assert!(config.filtered().iter().all(|row| row.state == "Running"));
+        config.search.set_text("service5");
+        assert_eq!(config.filtered().len(), 1);
+        config.click(FILTER_FIRST + 2, Button::Left, 0.0, 0.0, &mut cx);
+        assert!(config.filtered().is_empty());
+        config.click(SEARCH + 1, Button::Left, 0.0, 0.0, &mut cx);
+        assert_eq!(config.filtered().len(), 1);
+        config.click(FILTER_FIRST + 3, Button::Left, 0.0, 0.0, &mut cx);
+        assert_eq!(config.filtered().iter().map(|row| row.state).collect::<Vec<_>>(), vec!["Paused", "Starting", "Unknown"]);
+        config.click(FILTER_FIRST, Button::Left, 0.0, 0.0, &mut cx);
+        assert_eq!(config.filtered().len(), 6);
+        assert!(config.pending.is_none());
+        assert_eq!(StatusFilter::for_id(FILTER_FIRST - 1), None);
+        assert_eq!(StatusFilter::for_id(FILTER_FIRST + 4), None);
+    }
+
+    #[test]
+    fn service_search_shortcut_and_escape_preserve_the_snapshot() {
+        let mut config = Config::with_boot("Normal boot");
+        config.services = true;
+        config.filter = StatusFilter::Stopped;
+        config.snapshot = Some(Snapshot::default());
+        let mut cx = Cx::default();
+        assert!(config.key(0x46, Mods { ctrl: true, shift: false }, &mut cx));
+        assert!(cx.reqs.iter().any(|req| matches!(req, winrust_ui::frame::Req::Focus(id) if *id == SEARCH)));
+        config.search.set_text("example");
+        config.page = 2;
+        let mut cx = Cx { focus: Some(SEARCH), ..Cx::default() };
+        assert!(config.key(0x1b, Mods::default(), &mut cx));
+        assert!(config.search.text.is_empty());
+        assert_eq!(config.page, 0);
+        assert_eq!(config.filter, StatusFilter::Stopped);
+        assert!(config.services && config.snapshot.is_some() && config.pending.is_none());
+        assert!(config.key(0x1b, Mods::default(), &mut cx));
+        assert!(!config.services);
+    }
+
+    #[test]
+    fn service_controls_fit_minimum_and_wide_windows() {
+        for w in [700.0, 760.0, 1200.0] {
+            let (search, filters) = service_controls(w);
+            assert!(search.w >= 280.0);
+            assert!(search.x + search.w + 10.0 <= filters[0].x);
+            for pair in filters.windows(2) {
+                assert!(pair[0].x + pair[0].w <= pair[1].x);
+            }
+            assert!(filters[3].x + filters[3].w <= w - 24.0);
+        }
     }
 
     #[test]

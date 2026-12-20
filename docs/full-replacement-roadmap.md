@@ -94,8 +94,15 @@ rendered Escape tests. Follow-up CI (50577247118) failed before tests at the
 stale fixed-size demo state array (91 actual states, 90 declared). Replace
 with a slice, align test Rig dimensions with Gfx::paint i32 parameters,
 and verify Escape restores focus and Enter reopens without applying changes.
-Retry CI and desktop acceptance pending. Next:
-inspect CI, continue remaining P0 coverage.
+Retry Windows CI [50577753796](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50577753796)
+passed (162 Settings tests, including architecture guard, compact rendered
+Escape/Enter and light/dark render sweep); publish skipped. Desktop acceptance
+pending. System Configuration service-list usability follow-up: local status
+filters All/Running/Stopped/Other combine with name search, reset page on
+change, show matches vs enumerated services and explicitly mark partial scans.
+Full row hints, Ctrl+F and first Escape clear search. No service/boot mutations.
+Three regression tests; CI and desktop acceptance pending. Next: inspect CI,
+continue remaining P0 coverage.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1115,7 +1122,7 @@ Run one CI at a time; preserve the acceptance matrix below.
   keyboard focus and rendered compact/default-window cancellation coverage.
   Follow-up failed to compile the demo state list. Fix the list to a slice,
   match the graphics API's signed dimensions, and test keyboard reopening.
-  Retry CI and real-desktop acceptance pending.
+  Retry Windows CI passed (50577753796); publish skipped. Real-desktop acceptance pending.
   Native picker
   does not yet create folders or browse virtual namespaces. Real visual/keyboard
   checks remain.
@@ -1150,8 +1157,12 @@ Run one CI at a time; preserve the acceptance matrix below.
   Manager's Startup page; unsupported boot/service configuration editing uses
   the explicit Windows msconfig button, preserving native UAC. No boot, service
   or registry mutation in this window. Four focused tests; Windows CI passed (50573592675), publish skipped;
-  real-desktop acceptance pending. Next: small/default/mixed-DPI screenshots, keyboard/focus,
-  denied scan and launch failure tests, other native control-panel replacements
+  real-desktop acceptance pending. Services usability follow-up adds status
+  filters on the same read-only snapshot, intersection with name search, page
+  reset, counts and partial-scan feedback, full row hints and Ctrl+F/first Escape
+  clearing. Three tests cover filtering/paging, shortcuts and min-width geometry;
+  CI and desktop acceptance pending. Next: small/default/mixed-DPI screenshots,
+  keyboard/focus, denied scan and launch failure tests, other native control-panel replacements
   and safe parity. Do not mark this read-only increment as a full replacement.
 
 ## P1 — settings and desktop shell (after v0.8.36)
