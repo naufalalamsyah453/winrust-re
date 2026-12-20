@@ -135,7 +135,9 @@ fn main() {
     }
     let ifeo = sys::taskmgr_args(&args); // Some = started in place of taskmgr.exe
     // `taskmgr /0 /startup` (how Settings opens the startup page) and `taskmgr /performance` (the bar's load widgets) ask for a page
-    let mut asked = ifeo.as_deref().map_or(0, single::asked);
+    let mut asked = if args.first().is_some_and(|a| a == "--startup") {
+        single::asked("/startup")
+    } else { ifeo.as_deref().map_or(0, single::asked) };
     // One Task Manager at a time: a second start shows the window of the first (from the tray too) and ends. Before the hop to
     // administrator rights below, so the foreground the key or the click gave us can be passed on.
     if !args.iter().any(|a| a == single::RELAUNCHED)

@@ -32,7 +32,7 @@ pub fn is_program(target: &str) -> bool {
     if t.is_empty() || is_uri(t) {
         return false;
     }
-    system_properties_tab(t, "").is_some() || PROGRAM_EXTS.contains(&ext_of(t).as_str())
+    system_configuration_target(t, "") || system_properties_tab(t, "").is_some() || PROGRAM_EXTS.contains(&ext_of(t).as_str())
 }
 
 /// A protocol URI or a shell address: the shell's, even when its host name ends in `.com` like an exe would.
@@ -80,6 +80,35 @@ pub fn system_properties_command(file: &str, args: &str) -> Option<(std::path::P
     let exe = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"rust-settings\rust-settings.exe");
     exe.is_file().then_some((exe,tab))
 }
+/// Route only the bare msconfig alias or the actual Windows system-directory
+/// executable. Arbitrary same-named programs and unknown arguments stay on
+/// their original launch path.
+pub fn system_configuration_target(file: &str, args: &str) -> bool {
+    if !args.trim().is_empty() { return false; }
+    let file = file.trim().trim_matches('"');
+    let path = std::path::Path::new(file);
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    if name.eq_ignore_ascii_case("msconfig") || name.eq_ignore_ascii_case("msconfig.exe") {
+        if file.eq_ignore_ascii_case(name) { return true; }
+        if !name.eq_ignore_ascii_case("msconfig.exe") || !path.is_absolute() { return false; }
+        let Some(root) = std::env::var_os("SystemRoot").map(std::path::PathBuf::from) else { return false };
+        let Some(parent) = path.parent() else { return false };
+        return [root.join("System32"), root.join("SysWOW64")].iter()
+            .any(|p| p.as_os_str().eq_ignore_ascii_case(parent.as_os_str()));
+    }
+    false
+}
+
+/// The installed native control-panel tools that WinRust can explicitly route.
+pub fn settings_tool_command(file: &str, args: &str) -> Option<(std::path::PathBuf, Vec<String>)> {
+    if let Some((exe, tab)) = system_properties_command(file, args) {
+        return Some((exe, vec!["--system-properties".into(), tab.into()]));
+    }
+    if !system_configuration_target(file, args) { return None; }
+    let exe = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"rust-settings\rust-settings.exe");
+    exe.is_file().then_some((exe, vec!["--system-configuration".into()]))
+}
+
 pub fn control_panel_command(file: &str, args: &str) -> Option<(String, String)> {
     use std::path::{Path, PathBuf};
     if !Path::new(file).extension()?.eq_ignore_ascii_case("cpl") || file.contains(['"', '\0']) { return None; }
@@ -101,8 +130,8 @@ pub fn program(target: &str) -> bool {
     if target.is_empty() {
         return false;
     }
-    if let Some((exe,tab)) = system_properties_command(target, "") {
-        return crate::proc::spawn_as_user(&exe, &["--system-properties".into(), tab.into()]).is_ok();
+    if let Some((exe,args)) = settings_tool_command(target, "") {
+        return crate::proc::spawn_as_user(&exe, &args).is_ok();
     }
     if let Some((control, args)) = control_panel_command(target, "") {
         return if elevated() { as_session_user(&format!("\"{control}\" {args}")).is_some() }
@@ -257,5 +286,25 @@ mod system_properties_tests {
         assert_eq!(system_properties_tab("SystemPropertiesRemote.exe",""),Some("remote"));
         assert_eq!(system_properties_tab(r"D:\untrusted\sysdm.cpl",""),None);
         assert_eq!(system_properties_tab("appwiz.cpl",""),None);
+    }
+}
+
+#[cfg(test)]
+mod system_configuration_tests {
+    use super::*;
+    #[test]
+    fn only_canonical_msconfig_routes() {
+        assert!(system_configuration_target("msconfig", ""));
+        assert!(system_configuration_target("\"MSCONFIG.EXE\"", ""));
+        assert!(!system_configuration_target("msconfig", "/unknown"));
+        assert!(!system_configuration_target(r"D:\other\msconfig.exe", ""));
+        assert!(!system_configuration_target(r".\msconfig.exe", ""));
+        assert!(!system_configuration_target("msconfig.com", ""));
+        assert!(!system_configuration_target("msconfig/", ""));
+        assert!(is_program("msconfig"));
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let path = std::path::PathBuf::from(root).join(r"System32\msconfig.exe");
+            assert!(system_configuration_target(&path.to_string_lossy(), ""));
+        }
     }
 }

@@ -394,19 +394,19 @@ unsafe fn run_selected(h: HWND, admin: bool) {
     let (file, args) = run::split_cmd(&run::expand(&line), |p| std::path::Path::new(p).exists());
     AllowSetForegroundWindow(ASFW_ANY); // what starts may come to the front (#272)
     hide(h);
-    // System Properties is a real WinRust window, not control.exe or sysdm.cpl.
+    // Installed WinRust Settings tools open directly, without relying on Explorer.
     // Direct CreateProcess for the normal Run action also works without Explorer.
-    if let Some((exe, tab)) = winrust_common::launch::system_properties_command(&file, &args) {
+    if let Some((exe, tool_args)) = winrust_common::launch::settings_tool_command(&file, &args) {
         if !admin {
-            match winrust_common::proc::spawn_as_user(&exe, &["--system-properties".into(), tab.into()]) {
+            match winrust_common::proc::spawn_as_user(&exe, &tool_args) {
                 Ok(_) => run::remember(&line),
-                Err(e) => note(&format!("Could not start WinRust System Properties: {e}"), MB_ICONERROR),
+                Err(e) => note(&format!("Could not start WinRust Settings tool: {e}"), MB_ICONERROR),
             }
             return;
         }
     }
-    let (launch_file, launch_args) = if let Some((exe, tab)) = winrust_common::launch::system_properties_command(&file, &args) {
-        (exe.to_string_lossy().into_owned(), format!("--system-properties {tab}"))
+    let (launch_file, launch_args) = if let Some((exe, tool_args)) = winrust_common::launch::settings_tool_command(&file, &args) {
+        (exe.to_string_lossy().into_owned(), tool_args.join(" "))
     } else {
         winrust_common::launch::control_panel_command(&file, &args).unwrap_or_else(|| (file.clone(), args.clone()))
     };
