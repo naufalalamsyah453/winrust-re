@@ -203,9 +203,11 @@ fn compare_primary(left:&mut File,right:&mut File,size:u64)->io::Result<()>{
     if left.read(&mut a[..1])?!=0||right.read(&mut b[..1])?!=0{return Err(io::ErrorKind::InvalidData.into())}
     Ok(())
 }
-fn recover(entry:&Entry,target:&Path)->Result<(),String>{
+fn recover(entry:&Entry,target:&Path,reviewed_parent:&QueueDir)->Result<(),String>{
     let _source_dirs=lock_entry_dirs(entry)?;
-    let (_target_dirs,_target_id)=lock_external_parent(target)?;
+    let (_target_dirs,target_id)=lock_external_parent(target)?;
+    if &target_id!=reviewed_parent{return Err(err("Destination folder changed. Review the recovery again."))}
+
     let mut source=checked_backup(entry,false)?;
     copy_verified(&mut source,entry.stamp.size,target)
 }
@@ -284,9 +286,11 @@ impl ExportPlan{
 /// Same-volume restore moves the verified file object itself. This keeps its
 /// identity and named streams rather than copying only primary-stream bytes.
 /// FILE_RENAME_INFO with ReplaceIfExists=false makes collision refusal atomic.
-fn restore_original(entry:&Entry,target:&Path)->Result<(),String>{
+fn restore_original(entry:&Entry,target:&Path,reviewed_parent:&QueueDir)->Result<(),String>{
     let _source_dirs=lock_entry_dirs(entry)?;
     let (_target_dirs,target_id)=lock_external_parent(target)?;
+    if &target_id!=reviewed_parent{return Err(err("Destination folder changed. Review the restore again."))}
+
     if target_id.volume!=entry.stamp.volume{return Err(err("Restore original requires the same volume. Use Recover copy for another disk."))}
     if !super::destination_free(target){return Err(err("Target exists or cannot be checked. Choose a free name."))}
     let source=checked_backup(entry,true)?;
@@ -337,13 +341,15 @@ fn only_primary_stream(file:&File,size:u64)->bool{
 /// read-locked, and is NOT deleted or modified. ADS are refused, not ignored.
 /// Filesystem metadata (ACL, timestamps, attributes, EAs) is not compared;
 /// the confirmation makes that limitation and permanent deletion explicit.
-fn cleanup_verified(entry:&Entry,peer_path:&Path)->Result<(),String>{
+fn cleanup_verified(entry:&Entry,peer_path:&Path,reviewed_parent:&QueueDir,reviewed_peer:&ReplaceStamp)->Result<(),String>{
     use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO,FileDispositionInfo,SetFileInformationByHandle};
     let _source_dirs=lock_entry_dirs(entry)?;
-    let (_peer_dirs,_peer_id)=lock_external_parent(peer_path)?;
+    let (_peer_dirs,peer_id)=lock_external_parent(peer_path)?;
+    if &peer_id!=reviewed_parent{return Err(err("Comparison folder changed. Review cleanup again; backup kept."))}
     let mut source=checked_backup(entry,true)?;
     let mut peer=open_locked(peer_path).map_err(|e|format!("Cannot lock comparison file: {e}"))?;
     let peer_stamp=replace_stamp_handle(&peer).ok_or_else(||err("Comparison file is not an ordinary unlinked file."))?;
+    if &peer_stamp!=reviewed_peer{return Err(err("Comparison file changed since review. Backup kept."))}
     if peer_stamp.size!=entry.stamp.size||(peer_stamp.volume==entry.stamp.volume&&peer_stamp.index==entry.stamp.index){
         return Err(err("Comparison file must be a distinct file of the same size. Backup kept."))
     }
@@ -370,7 +376,40 @@ fn cleanup_verified(entry:&Entry,peer_path:&Path)->Result<(),String>{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Action{Copy,Restore,Cleanup}
 #[derive(Clone)]
-struct Review{entry:Entry,target:PathBuf,action:Action}
+struct Review{entry:Entry,target:PathBuf,action:Action,target_id:QueueDir,peer_stamp:Option<ReplaceStamp>}
+impl Review{
+    fn capture(entry:Entry,target:PathBuf,action:Action)->Result<Self,String>{
+        let (_dirs,target_id)=lock_external_parent(&target)?;
+        let peer_stamp=match action{
+            Action::Cleanup=>{
+                let peer=open_locked(&target).map_err(|e|format!("Cannot review comparison file: {e}"))?;
+                let stamp=replace_stamp_handle(&peer).ok_or_else(||err("Comparison file is not an ordinary unlinked file."))?;
+                if stamp.size!=entry.stamp.size||(stamp.volume==entry.stamp.volume&&stamp.index==entry.stamp.index){
+                    return Err(err("Choose a distinct comparison file of the same size. Backup kept."))
+                }
+                Some(stamp)
+            }
+            Action::Copy|Action::Restore=>{
+                if action==Action::Restore&&target_id.volume!=entry.stamp.volume{
+                    return Err(err("Restore original requires the same volume. Use Recover copy for another disk."))
+                }
+                if !super::destination_free(&target){return Err(err("Target exists or cannot be checked. Choose a free name."))}
+                None
+            }
+        };
+        Ok(Self{entry,target,action,target_id,peer_stamp})
+    }
+    fn execute(&self)->Result<(),String>{
+        match self.action{
+            Action::Copy=>recover(&self.entry,&self.target,&self.target_id),
+            Action::Restore=>restore_original(&self.entry,&self.target,&self.target_id),
+            Action::Cleanup=>{
+                let peer=self.peer_stamp.as_ref().ok_or_else(||err("Comparison file was not reviewed. Backup kept."))?;
+                cleanup_verified(&self.entry,&self.target,&self.target_id,peer)
+            }
+        }
+    }
+}
 struct Outcome{message:String,removed:Option<PathBuf>}
 // Render the full reviewed paths rather than hiding the important tail with
 // an ellipsis. Longer paths still support non-destructive Recover copy.
@@ -418,19 +457,21 @@ impl Manager{
         if self.target.text.trim().is_empty(){return}
         let target=PathBuf::from(self.target.text.trim());
         let entry=self.catalog.entries[i].clone();
-        if action==Action::Copy{self.start_work(Review{entry,target,action});return}
-        // No filesystem mutation occurs here. Freeze the exact selected
-        // entry and typed path; the next click operates on this review.
-        if review_lines(&entry.path).is_none()||review_lines(&target).is_none(){
+        // No filesystem mutation occurs here. Freeze the selected backup,
+        // destination folder identity and (for cleanup) comparison stamp.
+        if action!=Action::Copy&&(review_lines(&entry.path).is_none()||review_lines(&target).is_none()){
             self.status="Path too long for full confirmation. Recover copy remains available.".into();return
         }
-        if !outside_path(&target){self.status="Enter a full ordinary path outside recovery folders.".into();return}
-        self.review=Some(Review{entry,target,action});
+        match Review::capture(entry,target,action){
+            Ok(review) if action==Action::Copy=>self.start_work(review),
+            Ok(review)=>self.review=Some(review),
+            Err(e)=>self.status=e,
+        }
     }
     fn start_work(&mut self,review:Review){
         if self.working{return}
         let Some(slot)=super::RecoverySlot::acquire()else{self.status="A file operation is running. Try again.".into();return};
-        let Review{entry,target,action}=review;
+        let action=review.action;
         let owner=self.owner;let hwnd=self.hwnd;let result=self.result.clone();
         self.working=true;self.status=match action{
             Action::Copy=>"Copying and verifying primary data…",
@@ -438,13 +479,13 @@ impl Manager{
             Action::Cleanup=>"Verifying a separate copy before cleanup…",
         }.into();
         if std::thread::Builder::new().name("recovery-operation".into()).spawn(move||{
-            let outcome=match action{Action::Copy=>recover(&entry,&target),Action::Restore=>restore_original(&entry,&target),Action::Cleanup=>cleanup_verified(&entry,&target)};
+            let outcome=review.execute();
             let (message,removed)=match outcome{
                 Ok(())=>(match action{
                     Action::Copy=>"Recovered copy verified. Original backup kept.",
                     Action::Restore=>"Original file restored to the reviewed path.",
                     Action::Cleanup=>"Backup removed. Verified comparison file kept.",
-                }.to_owned(),if action==Action::Copy{None}else{Some(entry.path.clone())}),
+                }.to_owned(),if action==Action::Copy{None}else{Some(review.entry.path.clone())}),
                 Err(e)=>(e,None),
             };
             *result.lock().unwrap()=Some(Outcome{message:message.clone(),removed});
@@ -511,7 +552,7 @@ impl Manager{
     fn draw_review(&self,c:&mut Canvas<'_>,f:&mut Frame<'_>,review:&Review){
         let(w,h)=f.size;let cleanup=review.action==Action::Cleanup;
         c.text_fit(if cleanup{"Permanently remove this backup?"}else{"Restore original file?"},Rect::new(20.0,12.0,w-40.0,38.0),Font::new(24.0,600),look::T1,Align::Start);
-        c.text_fit("Selected backup",Rect::new(20.0,56.0,w-40.0,23.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(&format!("Selected backup · {}",crate::size_text(review.entry.stamp.size)),Rect::new(20.0,56.0,w-40.0,23.0),look::BODY,look::T2,Align::Start);
         let mut y=81.0;
         for line in review_lines(&review.entry.path).unwrap_or_default(){
             c.text_fit(&line,Rect::new(24.0,y,w-48.0,20.0),look::BODY,look::T1,Align::Start);y+=20.0;
@@ -523,12 +564,12 @@ impl Manager{
         y+=12.0;
         let lines=if cleanup{[
             "Only this backup is removed (not sent to Recycle Bin).",
-            "The comparison file must have identical primary bytes and no named streams.",
+            "The reviewed comparison file must be unchanged, byte-equal and primary-only.",
             "ACL, timestamps and other metadata are not compared.",
             "Cancel if original metadata is important. Restore original preserves the object.",
         ]}else{[
             "The original file object will move; the backup name will disappear.",
-            "Only the same volume is supported. Existing names cannot be replaced.",
+            "Same volume and unchanged reviewed folder only. No name replacement.",
             "The plan is not proof of completion; check both paths above.",
             "Use Recover copy instead if you need to keep the backup.",
         ]};
@@ -667,6 +708,15 @@ impl App for Manager{
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn review_copy(entry:&Entry,target:&Path)->Result<(),String>{
+        Review::capture(entry.clone(),target.to_path_buf(),Action::Copy)?.execute()
+    }
+    fn review_restore(entry:&Entry,target:&Path)->Result<(),String>{
+        Review::capture(entry.clone(),target.to_path_buf(),Action::Restore)?.execute()
+    }
+    fn review_cleanup(entry:&Entry,target:&Path)->Result<(),String>{
+        Review::capture(entry.clone(),target.to_path_buf(),Action::Cleanup)?.execute()
+    }
     fn scratch(tag:&str)->PathBuf{
         let p=std::env::temp_dir().join(format!("winrust-recovery-{tag}-{}",std::process::id()));
         let _=fs::remove_dir_all(&p);fs::create_dir_all(&p).unwrap();p
@@ -689,11 +739,11 @@ mod tests{
         let c=scan(&d).unwrap();assert_eq!(c.entries.len(),2);
         let e=c.entries.iter().find(|e|e.path==f).unwrap();
         assert_eq!(e.hint,"C:\\fake\\original.txt");
-        let target=d.join("restored.txt");recover(e,&target).unwrap();
+        let target=d.join("restored.txt");review_copy(e,&target).unwrap();
         assert_eq!(fs::read(&target).unwrap(),b"old backup");assert_eq!(fs::read(&f).unwrap(),b"old backup");
-        fs::write(&target,b"competing").unwrap();assert!(recover(e,&target).is_err());assert_eq!(fs::read(&target).unwrap(),b"competing");
-        assert!(recover(e,&root.join("bad.txt")).is_err());
-        fs::write(&f,b"changed contents").unwrap();assert!(recover(e,&d.join("new.txt")).is_err());assert!(!d.join("new.txt").exists());
+        fs::write(&target,b"competing").unwrap();assert!(review_copy(e,&target).is_err());assert_eq!(fs::read(&target).unwrap(),b"competing");
+        assert!(review_copy(e,&root.join("bad.txt")).is_err());
+        fs::write(&f,b"changed contents").unwrap();assert!(review_copy(e,&d.join("new.txt")).is_err());assert!(!d.join("new.txt").exists());
         fs::remove_dir_all(d).unwrap();
     }
     #[test]
@@ -725,11 +775,11 @@ mod tests{
         let entry=get_entry(&root,&file);
         let dest=d.join("restored.txt");
         fs::write(&dest,b"competing arrival").unwrap();
-        assert!(restore_original(&entry,&dest).is_err());
+        assert!(review_restore(&entry,&dest).is_err());
         assert_eq!(fs::read(&dest).unwrap(),b"competing arrival");
         assert_eq!(fs::read(&file).unwrap(),b"backup data");
         fs::remove_file(&dest).unwrap();
-        restore_original(&entry,&dest).expect("handle rename must succeed on the local NTFS runner");
+        review_restore(&entry,&dest).expect("handle rename must succeed on the local NTFS runner");
         assert!(!file.exists());
         let after=replace_stamp(&dest).unwrap();
         assert_eq!((after.volume,after.index),(entry.stamp.volume,entry.stamp.index));
@@ -743,17 +793,17 @@ mod tests{
         let sibling=root.join("previous/0002.file");fs::write(&sibling,b"unrelated!").unwrap();
         let entry=get_entry(&root,&file);
         let peer=d.join("confirmed-copy.txt");
-        assert!(cleanup_verified(&entry,&peer).is_err(),"missing peer");
+        assert!(review_cleanup(&entry,&peer).is_err(),"missing peer");
         fs::write(&peer,b"backup DATA").unwrap();
-        assert!(cleanup_verified(&entry,&peer).is_err(),"same length, different bytes");
+        assert!(review_cleanup(&entry,&peer).is_err(),"same length, different bytes");
         assert_eq!(fs::read(&file).unwrap(),b"backup data");
         fs::write(&peer,b"backup data").unwrap();
-        assert!(cleanup_verified(&entry,&file).is_err(),"cannot compare to the backup itself");
-        assert!(cleanup_verified(&entry,&sibling).is_err(),"cannot use another recovery slot as the kept copy");
+        assert!(review_cleanup(&entry,&file).is_err(),"cannot compare to the backup itself");
+        assert!(review_cleanup(&entry,&sibling).is_err(),"cannot use another recovery slot as the kept copy");
         let lock=open_locked(&file).unwrap();
-        assert!(cleanup_verified(&entry,&peer).is_err(),"locked backup cannot be removed");
+        assert!(review_cleanup(&entry,&peer).is_err(),"locked backup cannot be removed");
         drop(lock);
-        cleanup_verified(&entry,&peer).expect("identical, unlinked primary-only files on a local NTFS volume");
+        review_cleanup(&entry,&peer).expect("identical, unlinked primary-only files on a local NTFS volume");
         assert!(!file.exists());assert_eq!(fs::read(&peer).unwrap(),b"backup data");
         assert_eq!(fs::read(&sibling).unwrap(),b"unrelated!");
         assert!(root.exists(),"no recursive purge, plan/root not removed");
@@ -765,12 +815,12 @@ mod tests{
         let peer=d.join("copy.txt");fs::write(&peer,b"backup data").unwrap();
         fs::write(stream_path(&peer),b"peer extra").unwrap();
         let entry=get_entry(&root,&file);
-        assert!(cleanup_verified(&entry,&peer).is_err());
+        assert!(review_cleanup(&entry,&peer).is_err());
         assert_eq!(fs::read(&file).unwrap(),b"backup data");
         fs::remove_file(stream_path(&peer)).unwrap();
         fs::write(stream_path(&file),b"original extra").unwrap();
         let entry=get_entry(&root,&file);
-        assert!(cleanup_verified(&entry,&peer).is_err());
+        assert!(review_cleanup(&entry,&peer).is_err());
         assert_eq!(fs::read(stream_path(&file)).unwrap(),b"original extra");
         assert_eq!(fs::read(&peer).unwrap(),b"backup data");
         fs::remove_dir_all(d).unwrap();
@@ -785,10 +835,66 @@ mod tests{
         fs::rename(old.join("0001.file"),&file).unwrap();
         let peer=d.join("copy.txt");fs::write(&peer,b"backup data").unwrap();
         assert_eq!(replace_stamp(&file).unwrap().index,entry.stamp.index);
-        assert!(restore_original(&entry,&d.join("restore.txt")).is_err());
-        assert!(cleanup_verified(&entry,&peer).is_err());
+        assert!(review_restore(&entry,&d.join("restore.txt")).is_err());
+        assert!(review_cleanup(&entry,&peer).is_err());
         assert_eq!(fs::read(&file).unwrap(),b"backup data");
         assert!(!d.join("restore.txt").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn reviewed_restore_refuses_replaced_target_parent(){
+        let(d,root,file)=sample("review-restore-parent");
+        let entry=get_entry(&root,&file);
+        let output=d.join("output");fs::create_dir(&output).unwrap();
+        let target=output.join("restored.txt");
+        let review=Review::capture(entry,target.clone(),Action::Restore).unwrap();
+        let old=d.join("old-output");fs::rename(&output,&old).unwrap();
+        fs::create_dir(&output).unwrap();
+        assert!(review.execute().is_err());
+        assert!(file.exists());assert!(!target.exists());
+        assert!(!old.join("restored.txt").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn reviewed_copy_and_cleanup_refuse_replaced_peer_parent(){
+        let(d,root,file)=sample("review-peer-parent");
+        let entry=get_entry(&root,&file);
+        let output=d.join("output");fs::create_dir(&output).unwrap();
+        let peer=output.join("copy.txt");fs::write(&peer,b"backup data").unwrap();
+        let target=output.join("new.txt");
+        let cleanup=Review::capture(entry.clone(),peer.clone(),Action::Cleanup).unwrap();
+        let copy=Review::capture(entry,target.clone(),Action::Copy).unwrap();
+        let old=d.join("old-output");fs::rename(&output,&old).unwrap();
+        fs::create_dir(&output).unwrap();
+        fs::rename(old.join("copy.txt"),&peer).unwrap();
+        assert!(cleanup.execute().is_err());assert!(copy.execute().is_err());
+        assert!(file.exists());assert!(peer.exists());assert!(!target.exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn reviewed_cleanup_refuses_replaced_peer_even_if_bytes_match(){
+        let(d,root,file)=sample("review-peer");
+        let entry=get_entry(&root,&file);
+        let peer=d.join("copy.txt");fs::write(&peer,b"backup data").unwrap();
+        let review=Review::capture(entry,peer.clone(),Action::Cleanup).unwrap();
+        let old=d.join("old-copy.txt");fs::rename(&peer,&old).unwrap();
+        fs::write(&peer,b"backup data").unwrap();
+        assert!(review.execute().is_err());
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        assert_eq!(fs::read(&peer).unwrap(),b"backup data");
+        assert_eq!(fs::read(&old).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn reviewed_cleanup_refuses_changed_peer_content(){
+        let(d,root,file)=sample("review-peer-change");
+        let entry=get_entry(&root,&file);
+        let peer=d.join("copy.txt");fs::write(&peer,b"backup data").unwrap();
+        let review=Review::capture(entry,peer.clone(),Action::Cleanup).unwrap();
+        fs::write(&peer,b"changed length and content").unwrap();
+        assert!(review.execute().is_err());
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        assert_eq!(fs::read(&peer).unwrap(),b"changed length and content");
         fs::remove_dir_all(d).unwrap();
     }
     #[test]
@@ -888,7 +994,7 @@ mod tests{
         let d=scratch("original");let root=d.join(ORIGINAL);fs::create_dir(&root).unwrap();
         fs::write(root.join("0012.file"),b"original").unwrap();fs::write(root.join("unrelated.txt"),b"untouched").unwrap();
         let c=scan(&root).unwrap();assert_eq!(c.entries.len(),1);assert_eq!(c.entries[0].kind,"Retained original");
-        recover(&c.entries[0],&d.join("restored.bin")).unwrap();
+        review_copy(&c.entries[0],&d.join("restored.bin")).unwrap();
         assert_eq!(fs::read(d.join("restored.bin")).unwrap(),b"original");
         assert_eq!(fs::read(root.join("0012.file")).unwrap(),b"original");
         fs::remove_dir_all(d).unwrap();
