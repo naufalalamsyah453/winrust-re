@@ -499,7 +499,7 @@ fn inspect_streams(file:&File,size:u64)->StreamState{
     }
 }
 /// Cleanup remains fail-closed for any extra or unverified streams.
-fn only_primary_stream(file:&File,size:u64)->bool{
+pub(super) fn only_primary_stream(file:&File,size:u64)->bool{
     inspect_streams(file,size)==StreamState::PrimaryOnly
 }
 fn volume_named_streams(file:&File)->Option<bool>{

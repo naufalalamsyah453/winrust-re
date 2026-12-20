@@ -1,7 +1,8 @@
-//! Read-only Windows Portable Devices browser (MTP/PTP and other WPD providers).
+//! Windows Portable Devices browser (MTP/PTP and other WPD providers).
 //! WPD object IDs are opaque, session-scoped UTF-16 identifiers, not file paths.
 //! All COM interfaces and the connection stay on one dedicated worker.
-//! Copy-out reads and verifies the default resource without modifying device objects.
+//! Browse/copy-out use read-only access. Copy-in opens a separate write session only
+//! after explicit review, creates a new object, and verifies its primary data.
 use std::{
     collections::HashSet,
     ptr::null_mut,
@@ -10,11 +11,11 @@ use std::{
     sync::{Arc,atomic::{AtomicBool,AtomicU8,AtomicU64,Ordering},mpsc::{self,Receiver,Sender}},
 };
 use windows::{
-    core::{GUID,PCWSTR,PWSTR,w},
+    core::{GUID,PCWSTR,PWSTR,Interface,w},
     Win32::{
         Devices::PortableDevices::*,
-        Foundation::GENERIC_READ,
-        System::Com::{CoCreateInstance,CoInitializeEx,CoTaskMemFree,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_MULTITHREADED,IStream,STGM_READ},
+        Foundation::{GENERIC_READ,GENERIC_WRITE},
+        System::Com::{CoCreateInstance,CoInitializeEx,CoTaskMemFree,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_MULTITHREADED,IStream,STGM_READ,STGC_DEFAULT},
     },
 };
 use winrust_ui::{
@@ -32,7 +33,7 @@ const BATCH:usize=16;
 const PAGE:usize=7;
 const MAX_COPY_BYTES:u64=16*1024*1024*1024;
 const COPY_CHUNK:usize=256*1024;
-use crate::jobs::{ExclusiveSlot,device_export::Target};
+use crate::jobs::{ExclusiveSlot,device_export::{Target,ImportSource,valid_leaf}};
 
 type WpdResult<T>=Result<T,String>;
 
@@ -119,15 +120,39 @@ fn source_stamp(v:&IPortableDeviceValues,id:&[u16],parent:&[u16])->Option<Source
 }
 
 #[derive(Clone,Debug)]
-struct Entry{id:Vec<u16>,name:String,kind:ObjectKind,size:Option<u64>,copy:Option<SourceStamp>}
+struct Entry{id:Vec<u16>,name:String,kind:ObjectKind,size:Option<u64>,copy:Option<SourceStamp>,collision_names:Option<Vec<String>>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct DisplayRow{name:String,kind:ObjectKind,size:Option<u64>,copyable:bool}
 impl From<&Entry> for DisplayRow{
     fn from(e:&Entry)->Self{Self{name:e.name.clone(),kind:e.kind.clone(),size:e.size,copyable:e.copy.is_some()}}
 }
+// The provider's shortened display labels are not sufficient to rule out
+// collisions. Refuse a folder containing unknown or non-ASCII sibling names
+// rather than guessing the provider's case/normalization rules.
+fn exact_names(kind:&ObjectKind,original:Option<&[u16]>,label:Option<&[u16]>)->Option<Vec<String>>{
+    if label.is_none()||*kind==ObjectKind::File&&original.is_none(){return None}
+    let mut names=Vec::new();
+    for raw in [original,label].into_iter().flatten(){
+        let name=String::from_utf16(raw).ok()?;
+        if !name.is_ascii()||!valid_leaf(&name){return None}
+        names.push(name);
+    }
+    (!names.is_empty()).then_some(names)
+}
 struct Catalog{entries:Vec<Entry>,partial:bool}
 impl Catalog{
     fn empty()->Self{Self{entries:Vec::new(),partial:false}}
+    fn require_free_name(&self,name:&str)->WpdResult<()>{
+        if self.partial{return Err("The device folder listing is incomplete. Copy-in refused.".into())}
+        let stem=std::path::Path::new(name).file_stem().and_then(|s|s.to_str()).ok_or("Invalid filename.")?;
+        for entry in &self.entries{
+            let names=entry.collision_names.as_ref().ok_or("A device item has an ambiguous original name. Copy-in refused.")?;
+            if names.iter().any(|n|n.eq_ignore_ascii_case(name)||n.eq_ignore_ascii_case(stem)){
+                return Err("The device already reports this name. Nothing replaced.".into())
+            }
+        }
+        Ok(())
+    }
 }
 
 fn discover()->WpdResult<Catalog>{
@@ -152,40 +177,47 @@ fn discover()->WpdResult<Catalog>{
         let title=if ok&&len as usize<=name.len(){
             name.iter().position(|&c|c==0).map(|n|display_name(&name[..n],"Unnamed portable device")).unwrap_or_else(||"Unnamed portable device".into())
         }else{"Unnamed portable device".into()};
-        entries.push(Entry{id,name:title,kind:ObjectKind::Device,size:None,copy:None});
+        entries.push(Entry{id,name:title,kind:ObjectKind::Device,size:None,copy:None,collision_names:None});
     }
     Ok(Catalog{entries,partial:false})
 }
 
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct UploadFolder{id:Vec<u16>,parent:Vec<u16>,persistent:Vec<u16>,name:String}
+
 struct Device(IPortableDevice);
 impl Drop for Device{fn drop(&mut self){let _=unsafe{self.0.Close()};}}
 impl Device{
-    fn open(id:&[u16])->WpdResult<Self>{
+    fn open(id:&[u16])->WpdResult<Self>{Self::open_access(id,false)}
+    fn open_access(id:&[u16],write:bool)->WpdResult<Self>{
         if !valid_id(id){return Err("Invalid device identifier.".into())}
-        let client:IPortableDeviceValues=api(unsafe{CoCreateInstance(&PortableDeviceValues,None,CLSCTX_INPROC_SERVER)},"Create read-only client")?;
+        let client:IPortableDeviceValues=api(unsafe{CoCreateInstance(&PortableDeviceValues,None,CLSCTX_INPROC_SERVER)},"Create device client")?;
         unsafe{
             api(client.SetStringValue(&WPD_CLIENT_NAME,w!("WinRust Explorer")),"Set client name")?;
             api(client.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION,1),"Set client version")?;
             api(client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION,0),"Set client version")?;
             api(client.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION,0),"Set client revision")?;
-            api(client.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS,GENERIC_READ.0),"Request read-only access")?;
+            api(client.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS,GENERIC_READ.0|if write{GENERIC_WRITE.0}else{0}),"Request reviewed access")?;
         }
         let device:IPortableDevice=api(unsafe{CoCreateInstance(&PortableDeviceFTM,None,CLSCTX_INPROC_SERVER)},"Create device session")?;
         let idw=nul(id);
-        api(unsafe{device.Open(PCWSTR(idw.as_ptr()),&client)},"Open device read-only")?;
+        api(unsafe{device.Open(PCWSTR(idw.as_ptr()),&client)},if write{"Open device for reviewed copy-in"}else{"Open device read-only"})?;
         Ok(Self(device))
     }
 
-    fn check_source(&self,expected:&SourceStamp)->WpdResult<()>{
+    fn read_source(&self,id:&[u16],parent:&[u16])->WpdResult<SourceStamp>{
         let content=api(unsafe{self.0.Content()},"Read source content")?;
         let properties=api(unsafe{content.Properties()},"Read source properties")?;
         let keys:IPortableDeviceKeyCollection=api(unsafe{CoCreateInstance(&PortableDeviceKeyCollection,None,CLSCTX_INPROC_SERVER)},"Create source query")?;
         for k in [&WPD_OBJECT_ID,&WPD_OBJECT_PARENT_ID,&WPD_OBJECT_PERSISTENT_UNIQUE_ID,&WPD_OBJECT_ORIGINAL_FILE_NAME,&WPD_OBJECT_CONTENT_TYPE,&WPD_OBJECT_SIZE]{
             api(unsafe{keys.Add(k)},"Add source query")?;
         }
-        let idw=nul(&expected.id);
+        let idw=nul(id);
         let values=api(unsafe{properties.GetValues(PCWSTR(idw.as_ptr()),&keys)},"Recheck source identity")?;
-        if source_stamp(&values,&expected.id,&expected.parent).as_ref()!=Some(expected){return Err("The selected device file or its metadata changed. Refresh and review again.".into())}
+        source_stamp(&values,id,parent).ok_or_else(||"The device file identity, name, or size could not be verified.".into())
+    }
+    fn check_source(&self,expected:&SourceStamp)->WpdResult<()>{
+        if &self.read_source(&expected.id,&expected.parent)?!=expected{return Err("The selected device file or its metadata changed. Refresh and review again.".into())}
         Ok(())
     }
 
@@ -225,6 +257,111 @@ impl Device{
         Ok(format!("Copied and byte-verified {} bytes to {}. WinRust did not modify the device source.",plan.source.size,plan.target.final_path.display()))
     }
 
+    fn upload_folder(&self,id:&[u16],parent:&[u16])->WpdResult<UploadFolder>{
+        if !valid_id(id)||!valid_id(parent)||id==parent{return Err("Invalid device folder identity.".into())}
+        let content=api(unsafe{self.0.Content()},"Open destination content")?;
+        let properties=api(unsafe{content.Properties()},"Open destination properties")?;
+        let keys:IPortableDeviceKeyCollection=api(unsafe{CoCreateInstance(&PortableDeviceKeyCollection,None,CLSCTX_INPROC_SERVER)},"Create destination query")?;
+        for k in [&WPD_OBJECT_ID,&WPD_OBJECT_PARENT_ID,&WPD_OBJECT_PERSISTENT_UNIQUE_ID,&WPD_OBJECT_NAME,&WPD_OBJECT_CONTENT_TYPE]{
+            api(unsafe{keys.Add(k)},"Add destination query")?;
+        }
+        let idw=nul(id);
+        let values=api(unsafe{properties.GetValues(PCWSTR(idw.as_ptr()),&keys)},"Recheck destination folder")?;
+        if property_string(&values,&WPD_OBJECT_ID).as_deref()!=Some(id)
+            ||property_string(&values,&WPD_OBJECT_PARENT_ID).as_deref()!=Some(parent)
+            ||unsafe{values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE)}.ok()!=Some(WPD_CONTENT_TYPE_FOLDER){
+            return Err("The destination is not the reviewed ordinary device folder.".into())
+        }
+        let persistent=property_string(&values,&WPD_OBJECT_PERSISTENT_UNIQUE_ID).ok_or("Cannot verify the destination folder's persistent identity.")?;
+        let name=String::from_utf16(&property_string(&values,&WPD_OBJECT_NAME).ok_or("Cannot identify destination folder name.")?)
+            .map_err(|_|"Invalid destination folder name.")?;
+        if !valid_leaf(&name){return Err("The destination folder name cannot be fully reviewed.".into())}
+        Ok(UploadFolder{id:id.to_vec(),parent:parent.to_vec(),persistent,name})
+    }
+
+    fn upload_preflight(&self,folder:&UploadFolder,name:&str)->WpdResult<Catalog>{
+        if &self.upload_folder(&folder.id,&folder.parent)?!=folder{
+            return Err("The reviewed destination folder changed. Nothing uploaded.".into())
+        }
+        let listing=self.children(&folder.id)?;
+        listing.require_free_name(name)?;
+        Ok(listing)
+    }
+
+    fn copy_in(&self,plan:&ImportPlan,p:&TransferProgress)->WpdResult<String>{
+        p.check()?;
+        let mut source=plan.source.begin()?;
+        let before=self.upload_preflight(&plan.folder,&plan.source.name)?;
+        p.check()?;
+        let content=api(unsafe{self.0.Content()},"Open destination content")?;
+        let values:IPortableDeviceValues=api(unsafe{CoCreateInstance(&PortableDeviceValues,None,CLSCTX_INPROC_SERVER)},"Create upload properties")?;
+        let parent=nul(&plan.folder.id);
+        let name=nul(&plan.source.name.encode_utf16().collect::<Vec<_>>());
+        let format=if plan.source.name.to_ascii_lowercase().ends_with(".txt"){WPD_OBJECT_FORMAT_TEXT}else{WPD_OBJECT_FORMAT_UNSPECIFIED};
+        unsafe{
+            api(values.SetStringValue(&WPD_OBJECT_PARENT_ID,PCWSTR(parent.as_ptr())),"Set exact destination")?;
+            api(values.SetStringValue(&WPD_OBJECT_NAME,PCWSTR(name.as_ptr())),"Set object name")?;
+            api(values.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME,PCWSTR(name.as_ptr())),"Set filename")?;
+            api(values.SetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE,plan.source.size),"Set file size")?;
+            api(values.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE,&WPD_CONTENT_TYPE_GENERIC_FILE),"Set generic content type")?;
+            api(values.SetGuidValue(&WPD_OBJECT_FORMAT,&format),"Set generic file format")?;
+        }
+        p.check()?;
+        let mut stream=None;let mut optimal=0;let mut cookie=PWSTR(null_mut());
+        let create=unsafe{content.CreateObjectWithPropertiesAndData(&values,&mut stream,&mut optimal,&mut cookie)};
+        // The optional cookie belongs to COM even if creation fails.
+        let _cookie=TaskStrings(vec![cookie]);
+        api(create,"Create new upload stream").map_err(|e|format!("{e} Inspect the device folder before retrying."))?;
+        let stream=stream.ok_or("Provider did not return an upload stream. Inspect the device folder.")?;
+        let data:IPortableDeviceDataStream=match api(stream.cast(),"Open new object data stream"){
+            Ok(data)=>data,Err(e)=>{let _=unsafe{stream.Revert()};return Err(format!("{e} Inspect the device folder; no commit requested."))}
+        };
+        // Revert only the not-yet-committed stream. Never call Delete or
+        // update an existing object, even when commit/readback is uncertain.
+        let precommit=(||->WpdResult<Catalog>{
+            let mut writer=ResourceWriter(&stream);
+            copy_exact(&mut source.file,&mut writer,plan.source.size,p)?;
+            source.check(&plan.source)?;
+            let latest=self.upload_preflight(&plan.folder,&plan.source.name)?;
+            source.check(&plan.source)?;
+            p.begin_finalize()?;
+            Ok(latest)
+        })();
+        let latest=match precommit{
+            Ok(list)=>list,
+            Err(e)=>{
+                let reverted=unsafe{stream.Revert()}.is_ok();
+                return Err(format!("{e} {} Inspect the device folder before retrying.",if reverted{"Uncommitted stream reverted."}else{"Stream revert could not be confirmed."}))
+            }
+        };
+        let after_commit=(||->WpdResult<()>{
+            api(unsafe{stream.Commit(STGC_DEFAULT)},"Commit new object")?;
+            let raw=api(unsafe{data.GetObjectID()},"Get new object ID")?;
+            let id=TaskStrings(vec![raw]).read(0).ok_or("Provider returned no valid new object ID.")?;
+            if before.entries.iter().chain(&latest.entries).any(|e|e.id==id){
+                return Err("Provider returned an existing object ID, not a new object.".into())
+            }
+            drop(data);drop(stream);
+            let actual=self.read_source(&id,&plan.folder.id)?;
+            if actual.name!=plan.source.name||actual.size!=plan.source.size||actual.content!=WPD_CONTENT_TYPE_GENERIC_FILE
+                ||before.entries.iter().chain(&latest.entries).filter_map(|e|e.copy.as_ref()).any(|e|e.persistent==actual.persistent){
+                return Err("The new object identity, name, type, or size does not match the reviewed upload.".into())
+            }
+            p.verifying.store(true,Ordering::Release);
+            let mut readback=self.resource(&actual)?;
+            source.file.seek(SeekFrom::Start(0)).map_err(|e|format!("Local readback seek failed: {e}"))?;
+            verify_exact(&mut readback,&mut source.file,plan.source.size,p)?;
+            self.check_source(&actual)?;
+            source.check(&plan.source)?;
+            if self.upload_folder(&plan.folder.id,&plan.folder.parent)?!=plan.folder{
+                return Err("The destination folder changed after commit.".into())
+            }
+            Ok(())
+        })();
+        after_commit.map_err(|e|format!("{e} An object may have been created on the device. Inspect the folder; WinRust will not delete or retry it."))?;
+        Ok(format!("Uploaded and byte-verified {} bytes: {}. The local source was not changed.",plan.source.size,plan.source.name))
+    }
+
     fn children(&self,parent:&[u16])->WpdResult<Catalog>{
         if !valid_id(parent){return Err("Invalid device folder identifier.".into())}
         let parentw=nul(parent);
@@ -258,11 +395,13 @@ impl Device{
                 }
                 let kind=classify(unsafe{v.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE)}.ok(),unsafe{v.GetGuidValue(&WPD_FUNCTIONAL_OBJECT_CATEGORY)}.ok());
                 if kind==ObjectKind::Other{out.partial=true;}
-                let name=property_string(&v,&WPD_OBJECT_ORIGINAL_FILE_NAME).or_else(||property_string(&v,&WPD_OBJECT_NAME))
-                    .map(|name|display_name(&name,"Unnamed object")).unwrap_or_else(||"Unnamed object".into());
+                let original=property_string(&v,&WPD_OBJECT_ORIGINAL_FILE_NAME);
+                let label=property_string(&v,&WPD_OBJECT_NAME);
+                let collision_names=exact_names(&kind,original.as_deref(),label.as_deref());
+                let name=original.or(label).map(|name|display_name(&name,"Unnamed object")).unwrap_or_else(||"Unnamed object".into());
                 let size=if kind==ObjectKind::File{unsafe{v.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE)}.ok()}else{None};
                 let copy=if kind==ObjectKind::File{source_stamp(&v,&id,parent)}else{None};
-                out.entries.push(Entry{id,name,kind,size,copy});
+                out.entries.push(Entry{id,name,kind,size,copy,collision_names});
             }
             if hr.0==1{break}
             if count<raw.0.len(){out.partial=true;break}
@@ -286,6 +425,20 @@ impl Read for ResourceReader{
         Ok(got as usize)
     }
 }
+struct ResourceWriter<'a>(&'a IStream);
+impl Write for ResourceWriter<'_>{
+    fn write(&mut self,buf:&[u8])->io::Result<usize>{
+        if buf.is_empty(){return Ok(0)}
+        let len=buf.len().min(u32::MAX as usize);
+        let mut written=0u32;
+        let hr=unsafe{self.0.Write(buf.as_ptr().cast(),len as u32,Some(&mut written))};
+        hr.ok().map_err(|e|io::Error::other(format!("Device stream write failed: 0x{:08X}",e.code().0 as u32)))?;
+        if written==0||written as usize>len{return Err(io::Error::other("Invalid device stream write length"))}
+        Ok(written as usize)
+    }
+    // Commit is an explicit, separately arbitrated operation, not a flush.
+    fn flush(&mut self)->io::Result<()>{Ok(())}
+}
 const RUNNING:u8=0;
 const CANCELLED:u8=1;
 const FINALIZING:u8=2;
@@ -294,10 +447,10 @@ impl TransferProgress{
     fn new(total:u64)->Self{Self{total,written:AtomicU64::new(0),verified:AtomicU64::new(0),verifying:AtomicBool::new(false),state:AtomicU8::new(RUNNING)}}
     fn cancel(&self)->bool{self.state.compare_exchange(RUNNING,CANCELLED,Ordering::AcqRel,Ordering::Acquire).is_ok()}
     fn check(&self)->WpdResult<()>{
-        if self.state.load(Ordering::Acquire)==RUNNING{Ok(())}else{Err("Copy-out canceled before final publication.".into())}
+        if self.state.load(Ordering::Acquire)!=CANCELLED{Ok(())}else{Err("Copy canceled before final publication.".into())}
     }
     fn begin_finalize(&self)->WpdResult<()>{
-        self.state.compare_exchange(RUNNING,FINALIZING,Ordering::AcqRel,Ordering::Acquire).map(|_|()).map_err(|_|"Copy-out canceled before final publication.".into())
+        self.state.compare_exchange(RUNNING,FINALIZING,Ordering::AcqRel,Ordering::Acquire).map(|_|()).map_err(|_|"Copy canceled before final publication.".into())
     }
 }
 fn check_eof(reader:&mut impl Read,p:&TransferProgress)->WpdResult<()>{
@@ -312,10 +465,10 @@ fn copy_exact(reader:&mut impl Read,writer:&mut impl Write,size:u64,p:&TransferP
     while remaining>0{
         p.check()?;
         let want=remaining.min(buffer.len() as u64) as usize;
-        let n=reader.read(&mut buffer[..want]).map_err(|e|format!("Device read failed: {e}"))?;
+        let n=reader.read(&mut buffer[..want]).map_err(|e|format!("Source read failed: {e}"))?;
         if n==0||n>want{return Err("Resource ended before the reviewed size or returned invalid data.".into())}
         p.check()?;
-        writer.write_all(&buffer[..n]).map_err(|e|format!("Local write failed: {e}"))?;
+        writer.write_all(&buffer[..n]).map_err(|e|format!("Destination write failed: {e}"))?;
         remaining-=n as u64;
         p.written.fetch_add(n as u64,Ordering::Release);
     }
@@ -340,28 +493,33 @@ fn verify_exact(remote:&mut impl Read,local:&mut impl Read,size:u64,p:&TransferP
     check_eof(local,p)
 }
 struct CopyPlan{token:u64,source:SourceStamp,target:Target}
+struct ImportPlan{token:u64,device_id:Vec<u16>,source:ImportSource,folder:UploadFolder}
+#[derive(Clone,Debug)]
+struct ImportPreview{token:u64,source:PathBuf,name:String,size:u64,folder:String,trail:String}
 #[derive(Clone,Debug)]
 struct CopyPreview{token:u64,name:String,size:u64,final_path:PathBuf,partial_path:PathBuf}
 enum Request{
     Devices,Refresh,Back,Open{revision:u64,index:usize},
     PrepareCopy{revision:u64,index:usize,folder:PathBuf},
     Export{token:u64,progress:Arc<TransferProgress>,slot:ExclusiveSlot},
+    PrepareImport{revision:u64,path:PathBuf},
+    Import{token:u64,progress:Arc<TransferProgress>,slot:ExclusiveSlot},
     DiscardReview,
 }
-enum Response{Listing(WpdResult<Snapshot>),Review(WpdResult<CopyPreview>),Export(WpdResult<String>)}
+enum Response{Listing(WpdResult<Snapshot>),Review(WpdResult<CopyPreview>),Export(WpdResult<String>),ImportReview(WpdResult<ImportPreview>),Import(WpdResult<String>,WpdResult<Snapshot>)}
 #[derive(Clone,Debug)]
-struct Snapshot{revision:u64,trail:Vec<String>,rows:Vec<DisplayRow>,partial:bool}
+struct Snapshot{revision:u64,trail:Vec<String>,rows:Vec<DisplayRow>,partial:bool,can_import:bool}
 impl Snapshot{
-    fn empty()->Self{Self{revision:0,trail:Vec::new(),rows:Vec::new(),partial:false}}
+    fn empty()->Self{Self{revision:0,trail:Vec::new(),rows:Vec::new(),partial:false,can_import:false}}
 }
 #[derive(Clone)]
-struct Folder{id:Vec<u16>,name:String}
-struct Session{device:Device,stack:Vec<Folder>}
-struct Browser{session:Option<Session>,catalog:Catalog,revision:u64,pending:Option<CopyPlan>,last_token:u64}
+struct Folder{id:Vec<u16>,name:String,kind:ObjectKind}
+struct Session{device:Device,device_id:Vec<u16>,stack:Vec<Folder>}
+struct Browser{session:Option<Session>,catalog:Catalog,revision:u64,pending:Option<CopyPlan>,pending_import:Option<ImportPlan>,last_token:u64}
 impl Browser{
-    fn new()->Self{Self{session:None,catalog:Catalog::empty(),revision:0,pending:None,last_token:0}}
+    fn new()->Self{Self{session:None,catalog:Catalog::empty(),revision:0,pending:None,pending_import:None,last_token:0}}
     fn reset(&mut self){
-        self.pending=None;
+        self.pending=None;self.pending_import=None;
         self.session=None;
         self.catalog=Catalog::empty();
     }
@@ -376,14 +534,14 @@ impl Browser{
         if let Some(s)=self.session.as_mut(){
             if !may_descend(&s.stack,&entry.id){return Err("This folder is already in the current path, or the navigation limit was reached.".into())}
             let catalog=s.device.children(&entry.id)?;
-            s.stack.push(Folder{id:entry.id,name:entry.name});
+            s.stack.push(Folder{id:entry.id,name:entry.name,kind:entry.kind});
             self.catalog=catalog;
         }else{
             if entry.kind!=ObjectKind::Device{return Err("The device listing changed.".into())}
             let device=Device::open(&entry.id)?;
             let id=root_id();
             let catalog=device.children(&id)?;
-            self.session=Some(Session{device,stack:vec![Folder{id,name:entry.name}]});
+            self.session=Some(Session{device,device_id:entry.id,stack:vec![Folder{id,name:entry.name,kind:ObjectKind::Device}]});
             self.catalog=catalog;
         }
         Ok(())
@@ -405,7 +563,7 @@ impl Browser{
         self.load_devices()
     }
     fn prepare_copy(&mut self,revision:u64,index:usize,folder:PathBuf)->WpdResult<CopyPreview>{
-        self.pending=None;
+        self.pending=None;self.pending_import=None;
         if revision!=self.revision{return Err("The listing changed before review. Refresh the device.".into())}
         let source=self.catalog.entries.get(index).and_then(|e|e.copy.clone()).ok_or("This file has no verifiable export identity, name or size.")?;
         let session=self.session.as_ref().ok_or("No device session is open.")?;
@@ -425,16 +583,46 @@ impl Browser{
         if session.stack.last().map(|f|&f.id)!=Some(&plan.source.parent){return Err("The selected folder changed.".into())}
         session.device.copy_out(&plan,&progress)
     }
+    fn prepare_import(&mut self,revision:u64,path:PathBuf)->WpdResult<ImportPreview>{
+        self.pending=None;self.pending_import=None;
+        if revision!=self.revision{return Err("The listing changed before review. Refresh the device.".into())}
+        let session=self.session.as_ref().ok_or("No device session is open.")?;
+        let [..,parent,folder]=session.stack.as_slice()else{return Err("Open an ordinary device folder first.".into())};
+        if folder.kind!=ObjectKind::Folder{return Err("Copy-in is supported only in ordinary device folders.".into())}
+        let source=ImportSource::review(&path)?;
+        let target=session.device.upload_folder(&folder.id,&parent.id)?;
+        let trail=session.stack.iter().map(|p|p.name.as_str()).collect::<Vec<_>>().join(" / ");
+        session.device.upload_preflight(&target,&source.name)?;
+        self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
+        let token=self.last_token;
+        let preview=ImportPreview{token,source:path,name:source.name.clone(),size:source.size,folder:target.name.clone(),trail};
+        self.pending_import=Some(ImportPlan{token,device_id:session.device_id.clone(),source,folder:target});
+        Ok(preview)
+    }
+    fn import(&mut self,token:u64,progress:Arc<TransferProgress>,_slot:ExclusiveSlot)->WpdResult<String>{
+        let plan=self.pending_import.take().filter(|p|p.token==token).ok_or("The copy-in review expired. Review again.")?;
+        if progress.total!=plan.source.size{return Err("The reviewed source size changed.".into())}
+        let session=self.session.as_ref().ok_or("The device session closed.")?;
+        if session.device_id!=plan.device_id||session.stack.last().map(|f|&f.id)!=Some(&plan.folder.id){
+            return Err("The selected device or folder changed.".into())
+        }
+        progress.check()?;
+        // The retained browsing session never receives write access. An
+        // independently opened session must confirm the exact same folder.
+        let write_device=Device::open_access(&plan.device_id,true)?;
+        write_device.copy_in(&plan,&progress)
+    }
     fn snapshot(&self)->Snapshot{
         Snapshot{
             revision:self.revision,
             trail:self.session.as_ref().map(|s|s.stack.iter().map(|p|p.name.clone()).collect()).unwrap_or_default(),
             rows:self.catalog.entries.iter().map(DisplayRow::from).collect(),
             partial:self.catalog.partial,
+            can_import:!self.catalog.partial&&self.session.as_ref().and_then(|s|s.stack.last()).is_some_and(|f|f.kind==ObjectKind::Folder),
         }
     }
     fn handle(&mut self,request:Request)->WpdResult<Snapshot>{
-        self.pending=None;
+        self.pending=None;self.pending_import=None;
         let result=match request{
             Request::Devices=>self.load_devices(),Request::Refresh=>self.refresh(),Request::Back=>self.back(),
             Request::Open{revision,index}=>self.open_row(revision,index),
@@ -478,10 +666,17 @@ fn worker(hwnd:isize,owner:isize,commands:Receiver<Request>,results:Sender<Respo
         let response=match request{
             Request::PrepareCopy{revision,index,folder}=>Response::Review(browser.prepare_copy(revision,index,folder)),
             Request::Export{token,progress,slot}=>Response::Export(browser.export(token,progress,slot)),
-            Request::DiscardReview=>{browser.pending=None;Response::Listing(Ok(browser.snapshot()))}
+            Request::PrepareImport{revision,path}=>Response::ImportReview(browser.prepare_import(revision,path)),
+            Request::Import{token,progress,slot}=>{
+                let result=browser.import(token,progress,slot);
+                // Always invalidate stale navigation rows after an upload attempt.
+                let listing=browser.handle(Request::Refresh);
+                Response::Import(result,listing)
+            }
+            Request::DiscardReview=>{browser.pending=None;browser.pending_import=None;Response::Listing(Ok(browser.snapshot()))}
             other=>Response::Listing(browser.handle(other)),
         };
-        if let Response::Export(result)=&response{
+        if let Response::Export(result)|Response::Import(result,_)=&response{
             let status=match result{Ok(text)|Err(text)=>text.clone()};
             crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,status);
             if result.is_ok(){winrust_ui::window::post(owner,crate::fm::live::MSG_RELOAD,0,0);}
@@ -501,6 +696,7 @@ const BACK:Id=13;
 const PREV:Id=14;
 const NEXT:Id=15;
 const STATUS:Id=16;
+const COPY_IN:Id=17;
 const ROW:Id=30;
 const COPY_ROW:Id=50;
 const REVIEW_CANCEL:Id=70;
@@ -511,11 +707,11 @@ const CANCEL_CLOSE:Id=73;
 struct DeviceDialog{
     hwnd:isize,owner:isize,tx:Option<Sender<Request>>,rx:Option<Receiver<Response>>,
     snapshot:Snapshot,page:usize,busy:bool,error:String,status:String,
-    near:Option<PathBuf>,picker:Option<Picker>,pick_source:Option<(u64,usize)>,
-    review:Option<CopyPreview>,review_fitted:bool,progress:Option<Arc<TransferProgress>>,allow_close:bool,
+    near:Option<PathBuf>,picker:Option<Picker>,pick_source:Option<(u64,usize)>,pick_import:Option<u64>,
+    review:Option<CopyPreview>,import_review:Option<ImportPreview>,review_fitted:bool,progress:Option<Arc<TransferProgress>>,progress_import:bool,allow_close:bool,
 }
 impl DeviceDialog{
-    fn new()->Self{Self{hwnd:0,owner:0,tx:None,rx:None,snapshot:Snapshot::empty(),page:0,busy:false,error:String::new(),status:String::new(),near:None,picker:None,pick_source:None,review:None,review_fitted:false,progress:None,allow_close:false}}
+    fn new()->Self{Self{hwnd:0,owner:0,tx:None,rx:None,snapshot:Snapshot::empty(),page:0,busy:false,error:String::new(),status:String::new(),near:None,picker:None,pick_source:None,pick_import:None,review:None,import_review:None,review_fitted:false,progress:None,progress_import:false,allow_close:false}}
     fn start_worker(&mut self){
         let Some(guard)=Flag::acquire(&WORKER_ACTIVE)else{self.error="A previous device request is still running. Close and reopen when it has finished.".into();return};
         let (tx,commands)=mpsc::channel();
@@ -551,16 +747,30 @@ impl DeviceDialog{
         self.snapshot.rows.get(index).filter(|r|r.copyable).map(|_|index)
     }
     fn choose_folder(&mut self,index:usize,cx:&mut Cx){
-        self.pick_source=Some((self.snapshot.revision,index));
+        self.pick_import=None;self.pick_source=Some((self.snapshot.revision,index));
         let near=self.near.as_ref().map(|p|p.join("placeholder"));
         self.picker=Some(Picker::new(Mode::Folder,near.as_deref(),None,cx).local_only());
+        cx.invalidate();
+    }
+    fn choose_upload(&mut self,cx:&mut Cx){
+        if self.busy||!self.snapshot.can_import||!self.error.is_empty(){return}
+        self.pick_source=None;self.pick_import=Some(self.snapshot.revision);
+        let near=self.near.as_ref().map(|p|p.join("placeholder"));
+        self.picker=Some(Picker::open_filtered(near.as_deref(),"Select local file to copy in","Text or binary (*.txt; *.bin)",&["txt","bin"],cx).local_only());
         cx.invalidate();
     }
     fn picker_choice(&mut self,choice:Option<Choice>,cx:&mut Cx){
         let Some(choice)=choice else{return};
         self.picker=None;
         let source=self.pick_source.take();
-        if let (Choice::Folder(folder),Some((revision,index)))=(choice,source){
+        if let Some(revision)=self.pick_import.take(){
+            if let Choice::Open(paths)=choice{
+                if let [path]=paths.as_slice(){
+                    self.near=path.parent().map(std::path::Path::to_owned);
+                    self.request(Request::PrepareImport{revision,path:path.clone()});
+                }
+            }
+        }else if let (Choice::Folder(folder),Some((revision,index)))=(choice,source){
             self.near=Some(folder.clone());
             self.request(Request::PrepareCopy{revision,index,folder});
         }
@@ -568,15 +778,15 @@ impl DeviceDialog{
     }
     fn confirm_copy(&mut self,cx:&mut Cx){
         if self.busy||!self.review_fitted{return}
-        let Some(review)=self.review.as_ref()else{return};
+        let (token,size,import)=if let Some(review)=&self.import_review{(review.token,review.size,true)}
+            else if let Some(review)=&self.review{(review.token,review.size,false)}else{return};
         let Some(slot)=ExclusiveSlot::acquire()else{
             self.status="A file operation is active. Try again when it finishes.".into();cx.invalidate();return
         };
-        let token=review.token;
-        let progress=Arc::new(TransferProgress::new(review.size));
-        self.progress=Some(progress.clone());
-        self.review=None;self.review_fitted=false;self.allow_close=false;
-        self.request(Request::Export{token,progress,slot});
+        let progress=Arc::new(TransferProgress::new(size));
+        self.progress=Some(progress.clone());self.progress_import=import;
+        self.review=None;self.import_review=None;self.review_fitted=false;self.allow_close=false;
+        self.request(if import{Request::Import{token,progress,slot}}else{Request::Export{token,progress,slot}});
         if !self.busy{self.progress=None;}
         cx.wake_in(100);cx.invalidate();
     }
@@ -587,13 +797,22 @@ impl DeviceDialog{
                 self.busy=false;
                 match response{
                     Response::Listing(result)=>{
-                        self.page=0;self.review=None;self.review_fitted=false;
+                        self.page=0;self.review=None;self.import_review=None;self.review_fitted=false;
                         match result{Ok(s)=>{self.snapshot=s;self.error.clear();},Err(e)=>{self.snapshot=Snapshot::empty();self.error=e;}}
                     }
                     Response::Review(result)=>match result{
                         Ok(preview)=>{self.review=Some(preview);self.review_fitted=false;cx.focus(REVIEW_CANCEL);}
                         Err(e)=>self.error=e,
                     },
+                    Response::ImportReview(result)=>match result{
+                        Ok(preview)=>{self.import_review=Some(preview);self.review_fitted=false;cx.focus(REVIEW_CANCEL);}
+                        Err(e)=>self.error=e,
+                    },
+                    Response::Import(result,listing)=>{
+                        self.progress=None;self.progress_import=false;self.allow_close=false;self.page=0;
+                        let outcome=match result{Ok(status)=>{self.status=status.clone();status},Err(e)=>{self.error=e.clone();e}};
+                        match listing{Ok(snapshot)=>self.snapshot=snapshot,Err(e)=>{self.snapshot=Snapshot::empty();self.error=format!("{outcome} Refresh failed: {e}");}}
+                    }
                     Response::Export(result)=>{
                         self.progress=None;self.allow_close=false;
                         match result{
@@ -605,7 +824,7 @@ impl DeviceDialog{
             }
             Err(mpsc::TryRecvError::Disconnected)=>{
                 self.busy=false;self.page=0;self.snapshot=Snapshot::empty();self.error="The portable device worker stopped. Inspect any partial file and reopen the browser.".into();
-                self.progress=None;self.review=None;self.review_fitted=false;
+                self.progress=None;self.review=None;self.import_review=None;self.review_fitted=false;
             }
             Err(mpsc::TryRecvError::Empty)=>{}
         }
@@ -634,11 +853,35 @@ impl DeviceDialog{
         button(c,f,REVIEW_CANCEL,Rect::new(20.0,h-48.0,100.0,32.0),"Cancel",Kind::Quiet);
         if self.review_fitted{button(c,f,REVIEW_GO,Rect::new(w-185.0,h-48.0,165.0,32.0),"Copy and verify",Kind::Accent);}
     }
+    fn draw_import_review(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
+        let(w,h)=f.size;
+        let Some(r)=self.import_review.as_ref()else{return};
+        c.text_fit("Review copy to device",Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
+        let fields=[("Local source (kept unchanged)",r.source.display().to_string()),("Selected device / folder",r.trail.clone()),("Exact destination folder / new filename",format!("{} / {}",r.folder,r.name))];
+        let font=Font::new(13.0,400);
+        let warning="Device-side changes are not atomic; do not modify this folder during upload.";
+        self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0)&&c.measure(warning,look::BODY)<=w-40.0;
+        for(i,(title,value))in fields.iter().enumerate(){
+            let y=66.0+i as f32*64.0;
+            c.text_fit(title,Rect::new(20.0,y,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(value,Rect::new(20.0,y+24.0,w-40.0,30.0),font,look::T1,Align::Start);
+        }
+        c.text_fit(&format!("{} bytes · .txt/.bin · primary data only",r.size),Rect::new(20.0,268.0,w-40.0,30.0),look::BODY,look::T1,Align::Start);
+        c.text_fit("Creates a new device object only. Name conflicts are refused.",Rect::new(20.0,307.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(warning,Rect::new(20.0,335.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        if !self.review_fitted{
+            c.text_fit("The full review does not fit. Enlarge this window or choose a shorter path.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        }else if !self.status.is_empty(){
+            c.text_fit(&self.status,Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        }
+        button(c,f,REVIEW_CANCEL,Rect::new(20.0,h-48.0,100.0,32.0),"Cancel",Kind::Quiet);
+        if self.review_fitted{button(c,f,REVIEW_GO,Rect::new(w-190.0,h-48.0,170.0,32.0),"Upload and verify",Kind::Accent);}
+    }
     fn draw_progress(&self,c:&mut Canvas<'_>,f:&mut Frame<'_>,p:&TransferProgress){
         let(w,h)=f.size;
         let state=p.state.load(Ordering::Acquire);
         let verifying=p.verifying.load(Ordering::Acquire);
-        let title=if state==CANCELLED{"Canceling copy-out…"}else if state==FINALIZING{"Publishing verified file…"}else if verifying{"Verifying copied bytes…"}else{"Copying from device…"};
+        let title=if state==CANCELLED{"Canceling copy…"}else if state==FINALIZING&&!self.progress_import{"Publishing verified file…"}else if verifying{"Verifying copied bytes…"}else if state==FINALIZING{"Committing new device object…"}else if self.progress_import{"Copying to device…"}else{"Copying from device…"};
         c.text_fit(title,Rect::new(20.0,24.0,w-40.0,40.0),Font::new(23.0,600),look::T1,Align::Start);
         for(i,(label,done))in [("Copied",p.written.load(Ordering::Acquire)),("Verified",p.verified.load(Ordering::Acquire))].into_iter().enumerate(){
             let y=100.0+i as f32*68.0;
@@ -649,7 +892,7 @@ impl DeviceDialog{
             if fraction>0.0{c.fill(Rect::new(track.x,track.y,track.w*fraction,track.h),4.0,look::accent());}
         }
         c.text_fit("Cancellation stops between provider calls; a blocked device call may take time.",Rect::new(20.0,260.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("No existing files are replaced. Unpublished data uses the .winrust-partial name.",Rect::new(20.0,290.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(if self.progress_import{"Cancellation ends before commit. An uncertain device result needs inspection."}else{"No existing files are replaced. Unpublished data uses the .winrust-partial name."},Rect::new(20.0,290.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         if state==RUNNING{button(c,f,CANCEL_COPY,Rect::new(20.0,h-48.0,110.0,32.0),"Cancel",Kind::Quiet);}
         if state!=FINALIZING{button(c,f,CANCEL_CLOSE,Rect::new(w-190.0,h-48.0,170.0,32.0),"Cancel & close",Kind::Quiet);}
     }
@@ -668,12 +911,14 @@ impl App for DeviceDialog{
         c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         if let Some(picker)=self.picker.as_mut(){picker.draw(c,f,Rect::new(0.0,0.0,w,h));return}
         if let Some(p)=&self.progress{self.draw_progress(c,f,p);return}
+        if self.import_review.is_some(){self.draw_import_review(c,f);return}
         if self.review.is_some(){self.draw_review(c,f);return}
         c.text_fit("Portable devices",Rect::new(20.0,12.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
-        c.text_fit("Browse or copy files out over WPD · device remains read-only",Rect::new(20.0,48.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Browse, copy out, or review a .txt/.bin upload",Rect::new(20.0,48.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
         if !self.busy&&self.tx.is_some(){
             button(c,f,DEVICES,Rect::new(20.0,80.0,104.0,30.0),"Devices",Kind::Quiet);
             if !self.snapshot.trail.is_empty(){button(c,f,BACK,Rect::new(132.0,80.0,80.0,30.0),"Back",Kind::Quiet);}
+            if self.snapshot.can_import&&self.error.is_empty(){button(c,f,COPY_IN,Rect::new(222.0,80.0,128.0,30.0),"Copy in…",Kind::Quiet);}
             button(c,f,REFRESH,Rect::new(w-120.0,80.0,100.0,30.0),"Refresh",Kind::Quiet);
         }
         let trail=if self.snapshot.trail.is_empty(){"Connected devices".into()}else{self.snapshot.trail.join("  /  ")};
@@ -710,7 +955,9 @@ impl App for DeviceDialog{
         }
         if !self.busy&&self.error.is_empty(){
             let status=if self.status.is_empty(){format!("{} item(s){}",self.snapshot.rows.len(),if self.snapshot.partial{" · incomplete/limited listing"}else{""})}else{self.status.clone()};
-            c.text_fit(&status,Rect::new(20.0,h-66.0,w-40.0,20.0),look::BODY,look::T2,Align::Start);
+            let area=Rect::new(20.0,h-66.0,w-40.0,20.0);
+            if !self.status.is_empty(){f.item(STATUS,area);f.tip(status.clone());}
+            c.text_fit(&status,area,look::BODY,look::T2,Align::Start);
             if self.page>0{button(c,f,PREV,Rect::new(20.0,h-38.0,94.0,28.0),"Previous",Kind::Quiet);}
             if self.page+1<self.pages(){button(c,f,NEXT,Rect::new(122.0,h-38.0,94.0,28.0),"Next",Kind::Quiet);}
             if self.pages()>1{c.text(&format!("Page {} of {}",self.page+1,self.pages()),Rect::new(224.0,h-38.0,160.0,28.0),look::BODY,look::T2,Align::Start);}
@@ -725,8 +972,8 @@ impl App for DeviceDialog{
             if id==CANCEL_CLOSE&&(p.cancel()||p.state.load(Ordering::Acquire)==CANCELLED){self.allow_close=true;cx.close_window();}
             return
         }
-        if self.review.is_some(){
-            match id{REVIEW_CANCEL=>{self.review=None;self.review_fitted=false;self.request(Request::DiscardReview);cx.invalidate();},REVIEW_GO=>self.confirm_copy(cx),_=>{}}
+        if self.review.is_some()||self.import_review.is_some(){
+            match id{REVIEW_CANCEL=>{self.review=None;self.import_review=None;self.review_fitted=false;self.request(Request::DiscardReview);cx.invalidate();},REVIEW_GO=>self.confirm_copy(cx),_=>{}}
             return
         }
         if id==CLOSE{cx.close_window();return}
@@ -734,6 +981,7 @@ impl App for DeviceDialog{
         match id{
             DEVICES=>self.request(Request::Devices),
             REFRESH=>self.request(Request::Refresh),
+            COPY_IN=>self.choose_upload(cx),
             BACK if !self.snapshot.trail.is_empty()=>self.request(Request::Back),
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT if self.page+1<self.pages()=>self.page+=1,
@@ -745,7 +993,7 @@ impl App for DeviceDialog{
     fn key(&mut self,vk:u32,mods:Mods,cx:&mut Cx)->bool{
         if let Some(picker)=self.picker.as_mut(){let (used,choice)=picker.key(vk,mods,cx);self.picker_choice(choice,cx);return used}
         if let Some(p)=self.progress.as_ref(){if vk==0x1b{p.cancel();cx.invalidate();return true}return false}
-        if self.review.is_some(){if vk==0x1b{self.review=None;self.review_fitted=false;self.request(Request::DiscardReview);cx.invalidate();return true}if vk==0x0d{return true}return false}
+        if self.review.is_some()||self.import_review.is_some(){if vk==0x1b{self.review=None;self.import_review=None;self.review_fitted=false;self.request(Request::DiscardReview);cx.invalidate();return true}if vk==0x0d{return true}return false}
         if vk==0x1b{cx.close_window();true}
         else if vk==0x74&&!self.busy{self.request(Request::Refresh);cx.invalidate();true}
         else{false}
@@ -776,6 +1024,47 @@ mod tests{
     use super::*;
 
     #[test]
+    fn upload_rejects_unknown_names_partial_lists_and_case_collisions(){
+        let original="Photo.TXT".encode_utf16().collect::<Vec<_>>();
+        let label="Photo".encode_utf16().collect::<Vec<_>>();
+        let names=exact_names(&ObjectKind::File,Some(&original),Some(&label)).unwrap();
+        assert!(exact_names(&ObjectKind::File,None,Some(&label)).is_none());
+        assert!(exact_names(&ObjectKind::Folder,None,Some(&"旅行".encode_utf16().collect::<Vec<_>>())).is_none());
+        let mut catalog=Catalog::empty();
+        assert!(catalog.require_free_name("data.bin").is_ok());
+        catalog.entries.push(Entry{id:vec![1],name:"Photo".into(),kind:ObjectKind::File,size:Some(3),copy:None,collision_names:Some(names)});
+        assert!(catalog.require_free_name("photo.txt").is_err());
+        assert!(catalog.require_free_name("photo.bin").is_err());
+        assert!(catalog.require_free_name("data.bin").is_ok());
+        catalog.entries[0].collision_names=None;
+        assert!(catalog.require_free_name("data.bin").is_err());
+        catalog.entries.clear();catalog.partial=true;
+        assert!(catalog.require_free_name("data.bin").is_err());
+    }
+
+    #[test]
+    fn upload_requires_current_folder_revision_and_open_session(){
+        let mut browser=Browser::new();
+        browser.revision=9;
+        assert!(browser.prepare_import(8,PathBuf::from("data.txt")).is_err());
+        assert!(browser.pending_import.is_none());
+        assert!(browser.prepare_import(9,PathBuf::from("data.txt")).is_err());
+        assert!(!browser.snapshot().can_import);
+        assert!(browser.pending_import.is_none());
+    }
+
+    #[test]
+    fn committed_upload_can_verify_but_no_longer_cancel(){
+        let data=b"data";
+        let progress=TransferProgress::new(data.len() as u64);
+        copy_exact(&mut &data[..],&mut Vec::new(),4,&progress).unwrap();
+        progress.begin_finalize().unwrap();
+        assert!(!progress.cancel());
+        verify_exact(&mut &data[..],&mut &data[..],4,&progress).unwrap();
+        assert_eq!(progress.verified.load(Ordering::Acquire),4);
+    }
+
+    #[test]
     fn wpd_ids_are_opaque_not_filesystem_paths(){
         let id:Vec<u16>=r"object/ID:?\123".encode_utf16().collect();
         assert!(valid_id(&id));
@@ -797,7 +1086,7 @@ mod tests{
 
     #[test]
     fn depth_and_cycles_are_rejected_before_navigation(){
-        let root=Folder{id:root_id(),name:"phone".into()};
+        let root=Folder{id:root_id(),name:"phone".into(),kind:ObjectKind::Device};
         assert!(!may_descend(&[root.clone()],&root.id));
         assert!(may_descend(&[root.clone()],[65u16].as_slice()));
         assert!(!may_descend(&vec![root;MAX_DEPTH],[65u16].as_slice()));
@@ -821,7 +1110,7 @@ mod tests{
     fn stale_selection_does_not_open_a_device_session(){
         let mut browser=Browser::new();
         browser.revision=4;
-        browser.catalog.entries.push(Entry{id:vec![65],name:"phone".into(),kind:ObjectKind::Device,size:None,copy:None});
+        browser.catalog.entries.push(Entry{id:vec![65],name:"phone".into(),kind:ObjectKind::Device,size:None,copy:None,collision_names:None});
         assert!(browser.handle(Request::Open{revision:3,index:0}).is_err());
         assert!(browser.session.is_none()&&browser.catalog.entries.is_empty());
     }

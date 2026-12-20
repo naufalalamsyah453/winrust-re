@@ -168,8 +168,10 @@ finalization, publish verified handle with no replacement and verify identity.
 Copied/verified byte progress, cooperative cancel between provider calls;
 partial sibling retained on interrupted/unconfirmed output. No source changes,
 path rollback, metadata restoration or overwrite. Eight new tests plus
-extended route regression; CI pending. Next: inspect CI, guarded WPD copy-in
-and remaining P0 code.
+extended route regression; Windows CI passed
+[50610862053](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50610862053).
+Guarded WPD copy-in first increment: in an ordinary verified device folder, Copy in selects one ASCII-named .txt/.bin local fixed-NTFS file up to 16 GiB via single-file local picker. Refuse aliases, reparse/protected/multi-link/encrypted sources, additional or unverified data streams, stale source or parent identity. Cancel-first fitted review displays full local source, device trail, exact destination folder/name and size; no write access before approval. The dedicated worker opens a separate read/write session only for that review, holds the shared exclusive slot and locked source/parent, rechecks folder object/parent/persistent identity and a complete bounded sibling catalog with exact ASCII names and case-insensitive name/stem conflict checks both before creation and before commit. Create a new generic WPD object/stream only, copy exact primary bytes, revert the uncommitted stream on cancellation/failure; atomically arbitrate Cancel vs Commit, verify the returned new object ID, original filename, parent, content type, size and persistent identity, and read back all bytes including EOF against the locked local source. No Delete, overwrite/update API, or blind retry/rollback. Post-commit verification is noncancelable; uncertain provider results require inspection; a provider may fail or change concurrently, and WPD does not provide an atomic sibling-name reservation. Refresh the browser after each attempt. Five new focused regressions across source locking, catalog conflict and review/verification state; Windows CI pending. Broader extensions/media formats, incomplete/non-ASCII device sibling catalogs, provider compatibility and batch/folder transfer remain open.
+Next: inspect copy-in CI and remaining P0 code.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1142,7 +1144,7 @@ Run one CI at a time; preserve the acceptance matrix below.
   reinterpret object IDs as local paths; exact ID and parent are verified,
   unsupported types and incomplete/limited lists are explicit. All COM
   interfaces remain on one worker; closing the window does not block on a
-  slow provider, and a pending worker prevents duplicate sessions. No device write, rename or delete. Six pure model/worker tests and one
+  slow provider, and a pending worker prevents duplicate sessions. The browsing session does not write, rename or delete. Six pure model/worker tests and one
   Explorer route test; Windows CI passed (50609015814). Single-file WPD-to-local
   guarded copy-out now supports known generic/image/video/audio/document types
   with safe original names, persistent ID and size up to 16 GiB. Native folder
@@ -1153,8 +1155,19 @@ Run one CI at a time; preserve the acceptance matrix below.
   late collision never replaces the existing target. Separate byte progress
   for copy and verification; cooperative cancellation, not a guarantee of
   interrupting a blocked driver or proving an atomic device-side snapshot. Eight new regressions plus route update;
-  CI pending. Next: guarded local-to-WPD copy-in, wider/batch transfers and
-  broader metadata/resource/provider support.
+  Windows CI passed (50610862053). Initial guarded copy-in is implemented for
+  one ordinary local NTFS .txt/.bin file, ASCII filename up to 180 UTF-16 units,
+  16 GiB, primary data only. Require fully reviewable source/parent identity,
+  complete bounded sibling names, and the selected WPD folder's own/parent/
+  persistent IDs. Open a separate write session only after explicit review;
+  hold the source and exclusive slot, recheck before Create and Commit. Revert
+  a failed/canceled uncommitted stream, return a new object ID after commit,
+  confirm object properties and compare all bytes and EOF against the source.
+  No update/delete or overwrite API. Uncertain commit/readback remains an
+  explicit failure requiring inspection, not automatic retry; WPD provider
+  concurrency and naming behavior are not transactional. Five focused tests;
+  CI pending. Next: broader formats, wider/batch transfers and broader
+  metadata/resource/provider support.
   Physical-phone MTP/PTP acceptance belongs to the owner after v0.8.36.
 - [ ] Network discovery/SMB: first increment replaces drive mapping with a
   WinRust dialog for explicit SMB shares using current Windows credentials;
@@ -1348,7 +1361,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | VSS folder Save copy | On a real client-accessible VSS snapshot of a scratch folder, restore to a new sibling and compare nested primary bytes, exact names and empty directories; original and provider remain unchanged. Test dotted folder names, empty folder, size/entry/depth cap, named directory/file streams, reparse/unavailable items, existing and late destination conflicts, provider disappearance and staging interruption. Check that partial/uncertain results are not reported as completion. Windows CI tests disposable local NTFS directory publication and refusal; a real VSS provider still requires acceptance. |
 | File History direct candidates and Save copy | Use a disposable Windows user and configured local drive with at least two saved versions of a scratch file. Verify exact names, sizes, newest-first dates, unsupported folder/remote cases, disconnected or reused drive letter, mismatched config pairs/user ID, denied or locked files, reparse points and different stems/extensions. Backup and configuration remain unchanged; verify VSS actions stay mapped and no incomplete discovery is described as absence of backups. Include removable drive testing. On a distinct NTFS target, save a selected old copy to a new sibling and compare primary bytes. Verify original and backup stay unchanged; reject same/existing output names, modified/replaced candidate, changed mapped directory or config, named streams, locked files and an unplugged/reused drive. Non-NTFS and over-limit candidates remain list-only. Confirm source/date/size and catalog warning in the review; no in-place restoration. |
 | SMB | Discover accessible shares and handle empty/incomplete provider results; map with existing credentials. Disconnect the specific drive with a test file open and verify refusal; retry after closing it. Verify saved profile removal only when selected. |
-| USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. No forced removal, no false success. |
+| USB and MTP | Physical removable device with a busy-file veto and successful removal; Windows/system drive refusal. Phone: enumerate device folders, copy out and in, cancellation/disconnect recovery. For copy-in use ordinary local .txt/.bin in a disposable device folder with complete short ASCII sibling names; test same-name/stem conflict, changed local file/parent, extra stream, cancel before commit, busy/denied provider, failed commit/readback, returned identity and byte comparison, refresh, then inspect source and any uncertain device object. Do not retry blindly. No forced removal, no false success. |
 | Native picker | Notepad Ctrl+O, multi-selection and Ctrl+Shift+S; navigate folders, change text/all-files filter, cancel using Escape or Close, and choose explicit system fallback. Verify a late file arrival is not overwritten, an existing target requires confirmation and a changed target is refused. Verify non-ASCII names, denied folder, close-tab/window Save As and small/high-DPI window layout. In PhotoView open a picture and a folder with several images, cancel without changing the current image, test an empty folder and fallback. In VideoView verify Browse Videos/Ctrl+O, supported file filter, Ctrl-click several videos in order, Ctrl+Shift+O folder selection, subtitle filter, Escape/window Close cancellation, system fallback (folder via a video), media change during open subtitle picker, normal/mini/fullscreen transitions and no transport keys reaching playback while browsing. In Settings Personalization verify Choose wallpaper starts near the last picture, supported filter, cancel/Escape/window Close without changes, single selection, missing/invalid file refusal, actual wallpaper and style preservation, explicit System dialog success/cancel/failure and native theme/DPI. |
 | Registry picker / export | Open a scratch .reg using the native picker; preview before any registry changes and cancel. Export a throwaway HKCU key to a new file, select an existing export and cancel, then approve replacement. Verify a late arrival or modified file is refused and the exported contents parse; use explicit system fallback. |
 | Administrator / UAC | From non-elevated Registry Editor invoke Run as administrator and deny the native Windows prompt; the original non-elevated window and registry remain unchanged. Approve via Windows and check the new process token. Repeat with standard-user credentials, existing administrator and differing policy, without changing policy or capturing credentials. No extra preflight or simulated consent UI. |
