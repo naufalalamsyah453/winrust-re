@@ -33,7 +33,7 @@ const BATCH:usize=16;
 const PAGE:usize=7;
 const MAX_COPY_BYTES:u64=16*1024*1024*1024;
 const COPY_CHUNK:usize=256*1024;
-use crate::jobs::{ExclusiveSlot,device_export::{Target,ImportSource,ImportFolder,LockedImport,ImportFormat,IMPORT_EXTENSIONS,MAX_TRANSFER_BATCH,MAX_BATCH_BYTES,valid_leaf}};
+use crate::jobs::{ExclusiveSlot,device_export::{Target,PublishedFile,NewLocalTree,ImportSource,ImportFolder,LockedImport,ImportFormat,IMPORT_EXTENSIONS,MAX_TRANSFER_BATCH,MAX_BATCH_BYTES,MAX_TREE_DIRS,valid_leaf}};
 
 type WpdResult<T>=Result<T,String>;
 
@@ -167,6 +167,33 @@ impl Catalog{
         sources.sort_by(|a,b|a.id.cmp(&b.id));
         Ok(sources)
     }
+    // Enumerate all children of a tree node, including directory entries.
+    // Nothing is silently skipped. Check the name of every eventual local
+    // item against both ordinary names and reserved partial filenames.
+    fn tree_children(&self,parent:&UploadFolder)->WpdResult<Vec<TreeChild>>{
+        if self.partial||self.entries.is_empty()||self.entries.len()>MAX_TRANSFER_BATCH+MAX_TREE_DIRS{
+            return Err("Tree nodes require a complete, nonempty and bounded listing. Empty folders are not supported yet.".into())
+        }
+        let mut children=Vec::new();
+        let mut names=HashSet::new();
+        for entry in &self.entries{
+            let child=match (&entry.kind,&entry.copy,&entry.folder){
+                (ObjectKind::Folder,None,Some(f)) if f.id==entry.id&&f.parent==parent.id&&f.name==entry.name=>TreeChild::Folder(f.clone()),
+                (ObjectKind::File,Some(f),None) if f.id==entry.id&&f.parent==parent.id=>TreeChild::File(f.clone()),
+                _=>return Err("Unsupported or unverifiable child in the device tree.".into())
+            };
+            let name=child.name();
+            if !name.is_ascii()||!valid_leaf(name)||!names.insert(name.to_ascii_lowercase()){
+                return Err("Unsafe or duplicate local destination name in device tree.".into())
+            }
+            if matches!(&child,TreeChild::File(_))&&!names.insert(format!("{}.winrust-partial",name.to_ascii_lowercase())){
+                return Err("File or partial-name collision in device tree.".into())
+            }
+            children.push(child);
+        }
+        children.sort_by(|a,b|a.id().cmp(b.id()));
+        Ok(children)
+    }
     fn require_confirmed(&self,confirmed:&[SourceStamp])->WpdResult<()>{
         if self.partial&&!confirmed.is_empty(){return Err("The device no longer reports a complete list of prior uploads.".into())}
         for expected in confirmed{
@@ -273,6 +300,58 @@ fn discover()->WpdResult<Catalog>{
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct UploadFolder{id:Vec<u16>,parent:Vec<u16>,persistent:Vec<u16>,name:String}
 struct CreatedFolder{parent:UploadFolder,folder:UploadFolder}
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum TreeChild{Folder(UploadFolder),File(SourceStamp)}
+impl TreeChild{
+    fn id(&self)->&[u16]{match self{Self::Folder(f)=>&f.id,Self::File(f)=>&f.id}}
+    fn persistent(&self)->&[u16]{match self{Self::Folder(f)=>&f.persistent,Self::File(f)=>&f.persistent}}
+    fn name(&self)->&str{match self{Self::Folder(f)=>&f.name,Self::File(f)=>&f.name}}
+}
+const MAX_TREE_DEPTH:usize=3; // root plus at most three subfolder levels
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct TreeFolder{stamp:UploadFolder,relative:PathBuf}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct TreeFile{stamp:SourceStamp,relative:PathBuf}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct TreeExport{root:UploadFolder,folders:Vec<TreeFolder>,files:Vec<TreeFile>,size:u64}
+impl TreeExport{
+    fn review(root:&UploadFolder,mut query:impl FnMut(&UploadFolder)->WpdResult<Vec<TreeChild>>)->WpdResult<Self>{
+        let mut output=Self{root:root.clone(),folders:vec![],files:vec![],size:0};
+        let mut ids=HashSet::new();
+        let mut persistent=HashSet::new();
+        ids.insert(root.id.clone());
+        ids.insert(root.parent.clone());
+        persistent.insert(root.persistent.clone());
+        let mut todo=vec![(root.clone(),PathBuf::new(),0usize)];
+        while let Some((folder,relative,depth))=todo.pop(){
+            if output.folders.len()>=MAX_TREE_DIRS||depth>MAX_TREE_DEPTH{
+                return Err("Device tree exceeds the eight-folder or three-subfolder-level limit.".into())
+            }
+            output.folders.push(TreeFolder{stamp:folder.clone(),relative:relative.clone()});
+            for child in query(&folder)?{
+                if !valid_id(child.id())||!valid_id(child.persistent())||!ids.insert(child.id().to_vec())||!persistent.insert(child.persistent().to_vec()){
+                    return Err("The device tree repeats an object or persistent identity.".into())
+                }
+                let path=relative.join(child.name());
+                match child{
+                    TreeChild::Folder(f)=>{
+                        if todo.len()+output.folders.len()>=MAX_TREE_DIRS||depth>=MAX_TREE_DEPTH{return Err("Device tree is too deep or contains too many folders.".into())}
+                        todo.push((f,path,depth+1));
+                    }
+                    TreeChild::File(f)=>{
+                        if output.files.len()>=MAX_TRANSFER_BATCH||f.size>MAX_COPY_BYTES{return Err("Device tree exceeds the eight-file or per-file size limit.".into())}
+                        output.size=output.size.checked_add(f.size).filter(|n|*n<=MAX_BATCH_BYTES).ok_or("Device tree exceeds 32 GiB.")?;
+                        output.files.push(TreeFile{stamp:f,relative:path});
+                    }
+                }
+            }
+        }
+        if output.files.is_empty(){return Err("Device tree has no supported files.".into())}
+        // Enumeration is deterministic: catalogs are sorted by opaque ID,
+        // and every parent appears before its children.
+        Ok(output)
+    }
+}
 
 fn verified_folder(v:&IPortableDeviceValues,id:&[u16],parent:&[u16])->Option<UploadFolder>{
     if !valid_id(id)||!valid_id(parent)||id==parent||property_string(v,&WPD_OBJECT_ID).as_deref()!=Some(id)
@@ -365,10 +444,11 @@ impl Device{
         Ok(ResourceReader{stream:stream.ok_or("No file data stream was returned.")?,_resources:resources})
     }
 
-    fn copy_out(&self,plan:&CopyItem,folder:Option<&FolderExport>,p:&TransferProgress)->WpdResult<String>{
+    fn copy_out(&self,plan:&CopyItem,folder:Option<&FolderExport>,p:&TransferProgress,mut guard:impl FnMut(Option<&std::path::Path>)->WpdResult<()>)->WpdResult<(String,PublishedFile)>{
         p.check()?;
         p.verifying.store(false,Ordering::Release);
         if let Some(folder)=folder{self.check_flat_folder(folder)?;}
+        guard(None)?;
         self.check_source(&plan.source)?;
         let mut reader=self.resource(&plan.source)?;
         p.check()?;
@@ -386,12 +466,13 @@ impl Device{
             drop(second);
             self.check_source(&plan.source)?;
             if let Some(folder)=folder{self.check_flat_folder(folder)?;}
+            guard(Some(&plan.target.partial_path))?;
             p.begin_finalize()?;
             Ok(())
         })();
         if let Err(e)=result{return Err(format!("{e} Incomplete/unpublished data retained at {}.",plan.target.partial_path.display()))}
-        stage.publish(plan.source.size)?;
-        Ok(format!("Copied and byte-verified {} bytes to {}. WinRust did not modify the device source.",plan.source.size,plan.target.final_path.display()))
+        let published=stage.publish(plan.source.size)?;
+        Ok((format!("Copied and byte-verified {} bytes to {}. WinRust did not modify the device source.",plan.source.size,plan.target.final_path.display()),published))
     }
 
     fn upload_folder(&self,id:&[u16],parent:&[u16])->WpdResult<UploadFolder>{
@@ -407,6 +488,58 @@ impl Device{
         verified_folder(&values,id,parent).ok_or_else(||"Cannot verify the ordinary device folder's exact identity, name or parent.".into())
     }
 
+    fn review_tree(&self,root:&UploadFolder)->WpdResult<TreeExport>{
+        TreeExport::review(root,|folder|{
+            if &self.upload_folder(&folder.id,&folder.parent)?!=folder{return Err("Device tree folder identity changed.".into())}
+            let entries=self.children(&folder.id)?.tree_children(folder)?;
+            if &self.upload_folder(&folder.id,&folder.parent)?!=folder{return Err("Device tree folder changed during enumeration.".into())}
+            Ok(entries)
+        })
+    }
+    fn export_tree(&self,plan:&TreeCopyPlan,current:&[u16],progress:&TransferProgress)->WpdResult<String>{
+        if plan.source.root.parent.as_slice()!=current{return Err("The reviewed tree parent changed.".into())}
+        progress.check()?;
+        self.check_tree(&plan.source)?;
+        // Preflight every file and tree node before creating any local path.
+        for file in &plan.source.files{progress.check()?;self.check_source(&file.stamp)?;}
+        let local=plan.destination.begin(||{
+            progress.check()?;
+            self.check_tree(&plan.source)?;
+            progress.begin_folder_create()
+        },||{progress.folder_created()?;progress.check()})?;
+        let mut confirmed=Vec::new();
+        let count=plan.source.files.len();
+        let result=(||->WpdResult<String>{
+            for (i,file) in plan.source.files.iter().enumerate(){
+                let attempt=(||->WpdResult<PublishedFile>{
+                    progress.check()?;
+                    let target=local.target(&plan.destination.root.join(&file.relative))?;
+                    let item=CopyItem{source:file.stamp.clone(),target};
+                    let (_,published)=self.copy_out(&item,None,progress,|partial|{
+                        self.check_tree(&plan.source)?;
+                        local.check(&confirmed,partial)
+                    })?;
+                    Ok(published)
+                })();
+                match attempt{
+                    Ok(published)=>{
+                        confirmed.push(published);
+                        progress.published()?;
+                        if let Err(e)=self.check_tree(&plan.source).and_then(|_|local.check(&confirmed,None)){
+                            return Err(format!("Copied and verified {}/{count} reviewed files. {e} No later files attempted.",i+1))
+                        }
+                    }
+                    Err(e)=>return Err(format!("Copied and verified {i}/{count} files. Stopped at {}: {e} No later files attempted.",file.relative.display()))
+                }
+            }
+            Ok(format!("Created {} and copied {count} byte-verified files ({} bytes), preserving the reviewed folder structure. The device was not changed.",plan.destination.root.display(),plan.source.size))
+        })();
+        result.map_err(|e|format!("{e} Created folders, confirmed files and any partial file remain at {}. No rollback or automatic retry.",plan.destination.root.display()))
+    }
+    fn check_tree(&self,expected:&TreeExport)->WpdResult<()>{
+        if &self.review_tree(&expected.root)?!=expected{return Err("The complete device tree or its metadata changed. Review again.".into())}
+        Ok(())
+    }
     fn check_flat_folder(&self,reviewed:&FolderExport)->WpdResult<()>{
         if self.upload_folder(&reviewed.folder.id,&reviewed.folder.parent)?!=reviewed.folder{
             return Err("The reviewed source folder changed. Review again.".into())
@@ -776,7 +909,8 @@ impl FolderExport{
         Ok(())
     }
 }
-struct CopyPlan{token:u64,size:u64,items:Vec<CopyItem>,folder:Option<FolderExport>}
+struct TreeCopyPlan{source:TreeExport,destination:NewLocalTree}
+struct CopyPlan{token:u64,size:u64,items:Vec<CopyItem>,folder:Option<FolderExport>,tree:Option<TreeCopyPlan>}
 struct ImportPlan{token:u64,device_id:Vec<u16>,size:u64,items:Vec<ImportSource>,folder:UploadFolder,source_folder:Option<ImportFolder>,new_folder:Option<String>}
 #[derive(Clone,Debug)]
 struct ImportItemPreview{source:PathBuf,name:String,size:u64,format:ImportFormat}
@@ -785,10 +919,10 @@ struct ImportPreview{token:u64,size:u64,items:Vec<ImportItemPreview>,folder:Stri
 #[derive(Clone,Debug)]
 struct CopyItemPreview{name:String,size:u64,final_path:PathBuf,partial_path:PathBuf}
 #[derive(Clone,Debug)]
-struct CopyPreview{token:u64,size:u64,items:Vec<CopyItemPreview>,folder:Option<String>}
+struct CopyPreview{token:u64,size:u64,items:Vec<CopyItemPreview>,folder:Option<String>,tree:bool}
 enum Request{
     Devices,Refresh,Back,Open{revision:u64,index:usize},
-    PrepareCopy{revision:u64,indices:Vec<usize>,folder:PathBuf},
+    PrepareCopy{revision:u64,indices:Vec<usize>,folder:PathBuf,tree:bool},
     Export{token:u64,progress:Arc<TransferProgress>,slot:ExclusiveSlot},
     PrepareImport{revision:u64,paths:Vec<PathBuf>},
     PrepareImportFolder{revision:u64,path:PathBuf,preserve:bool},
@@ -851,12 +985,38 @@ impl Browser{
         }
         self.load_devices()
     }
-    fn prepare_copy(&mut self,revision:u64,indices:&[usize],folder:PathBuf)->WpdResult<CopyPreview>{
+    fn prepare_copy(&mut self,revision:u64,indices:&[usize],folder:PathBuf,tree:bool)->WpdResult<CopyPreview>{
         self.pending=None;self.pending_import=None;
         if revision!=self.revision{return Err("The listing changed before review. Refresh the device.".into())}
         if indices.is_empty()||indices.len()>MAX_TRANSFER_BATCH{return Err("Select one to eight files.".into())}
         let session=self.session.as_ref().ok_or("No device session is open.")?;
         let current=&session.stack.last().ok_or("The device folder is unavailable.")?.id;
+        if tree{
+            if indices.len()!=1||self.catalog.partial{return Err("Select one fully listed device folder.".into())}
+            let entry=self.catalog.entries.get(indices[0]).filter(|e|e.kind==ObjectKind::Folder).ok_or("Select an ordinary device folder.")?;
+            let root=entry.folder.as_ref().filter(|f|&f.parent==current&&f.id==entry.id&&f.name==entry.name&&f.name.is_ascii())
+                .ok_or("The selected folder has no exact reviewable name or identity.")?;
+            if !may_descend(&session.stack,&root.id){return Err("The selected folder repeats an ancestor.".into())}
+            let source=session.device.review_tree(root)?;
+            let dirs=source.folders.iter().map(|dir|dir.relative.clone()).collect::<Vec<_>>();
+            let files=source.files.iter().map(|file|file.relative.clone()).collect::<Vec<_>>();
+            let destination=NewLocalTree::review(&folder,&root.name,&dirs,&files)?;
+            let mut previews=Vec::with_capacity(source.files.len());
+            for file in &source.files{
+                session.device.check_source(&file.stamp)?;
+                let final_path=destination.root.join(&file.relative);
+                let partial_path=final_path.with_file_name(format!("{}.winrust-partial",file.stamp.name));
+                previews.push(CopyItemPreview{name:file.relative.display().to_string(),size:file.stamp.size,final_path,partial_path});
+            }
+            session.device.check_tree(&source)?;
+            let label=format!("{} / {}",session.stack.iter().map(|p|p.name.as_str()).collect::<Vec<_>>().join(" / "),root.name);
+            if !reviewable_trail(&label){return Err("The displayed device folder trail cannot be safely reviewed.".into())}
+            self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
+            let token=self.last_token;
+            let size=source.size;
+            self.pending=Some(CopyPlan{token,size,items:vec![],folder:None,tree:Some(TreeCopyPlan{source,destination})});
+            return Ok(CopyPreview{token,size,items:previews,folder:Some(label),tree:true})
+        }
         let folder_export=if indices.len()==1{
             if let Some(entry)=self.catalog.entries.get(indices[0]).filter(|e|e.kind==ObjectKind::Folder){
                 if self.catalog.partial{return Err("The parent listing is incomplete. Refresh before copying folder contents.".into())}
@@ -888,19 +1048,20 @@ impl Browser{
         // Ancestor labels are display context; the leaf is the exact verified
         // ASCII folder name, never a synthesized filesystem path.
         let folder_label=folder_export.as_ref().map(|f|format!("{} / {}",session.stack.iter().map(|p|p.name.as_str()).collect::<Vec<_>>().join(" / "),f.folder.name));
-        if folder_label.as_ref().is_some_and(|label|label.chars().any(|c|c.is_control()||matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))){
+        if folder_label.as_ref().is_some_and(|label|!reviewable_trail(label)){
             return Err("The displayed device folder trail cannot be safely reviewed.".into())
         }
         self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
         let token=self.last_token;
-        self.pending=Some(CopyPlan{token,size,items,folder:folder_export});
-        Ok(CopyPreview{token,size,items:previews,folder:folder_label})
+        self.pending=Some(CopyPlan{token,size,items,folder:folder_export,tree:None});
+        Ok(CopyPreview{token,size,items:previews,folder:folder_label,tree:false})
     }
     fn export(&mut self,token:u64,progress:Arc<TransferProgress>,_slot:ExclusiveSlot)->WpdResult<String>{
         let plan=self.pending.take().filter(|p|p.token==token).ok_or("The copy review expired. Review again.")?;
-        if progress.total!=plan.size||progress.items!=plan.items.len(){return Err("The reviewed resource count or size changed.".into())}
+        if progress.total!=plan.size||progress.items!=plan.tree.as_ref().map(|tree|tree.source.files.len()).unwrap_or(plan.items.len()){return Err("The reviewed resource count or size changed.".into())}
         let session=self.session.as_ref().ok_or("The device session closed.")?;
         let current=&session.stack.last().ok_or("The device folder is unavailable.")?.id;
+        if let Some(tree)=&plan.tree{return session.device.export_tree(tree,current,&progress)}
         if let Some(folder)=&plan.folder{
             progress.check()?;
             if &folder.folder.parent!=current{return Err("The reviewed source folder's parent changed.".into())}
@@ -920,8 +1081,8 @@ impl Browser{
         }
         let count=plan.items.len();
         for (i,item) in plan.items.iter().enumerate(){
-            match session.device.copy_out(item,plan.folder.as_ref(),&progress){
-                Ok(status)=>{
+            match session.device.copy_out(item,plan.folder.as_ref(),&progress,|_|Ok(())){
+                Ok((status,_))=>{
                     progress.published()?;
                     if count==1&&plan.folder.is_none(){return Ok(status)}
                 }
@@ -1051,6 +1212,9 @@ impl Browser{
         Ok(self.snapshot())
     }
 }
+fn reviewable_trail(label:&str)->bool{
+    !label.chars().any(|c|c.is_control()||matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+}
 fn may_descend(stack:&[Folder],id:&[u16])->bool{
     valid_id(id)&&stack.len()<MAX_DEPTH&&!stack.iter().any(|p|p.id.as_slice()==id)
 }
@@ -1082,7 +1246,7 @@ fn worker(hwnd:isize,owner:isize,commands:Receiver<Request>,results:Sender<Respo
     let mut browser=Browser::new();
     while let Ok(request)=commands.recv(){
         let response=match request{
-            Request::PrepareCopy{revision,indices,folder}=>Response::Review(browser.prepare_copy(revision,&indices,folder)),
+            Request::PrepareCopy{revision,indices,folder,tree}=>Response::Review(browser.prepare_copy(revision,&indices,folder,tree)),
             Request::Export{token,progress,slot}=>Response::Export(browser.export(token,progress,slot)),
             Request::PrepareImport{revision,paths}=>Response::ImportReview(browser.prepare_import(revision,&paths,None,false)),
             Request::PrepareImportFolder{revision,path,preserve}=>Response::ImportReview(browser.prepare_import(revision,&[],Some(path),preserve)),
@@ -1130,6 +1294,7 @@ const CANCEL_COPY:Id=72;
 const CANCEL_CLOSE:Id=73;
 const REVIEW_PREV:Id=74;
 const REVIEW_NEXT:Id=75;
+const TREE_COPY_ROW:Id=80;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum ImportChoice{Files,Contents,PreserveFolder}
@@ -1137,7 +1302,7 @@ struct DeviceDialog{
     hwnd:isize,owner:isize,tx:Option<Sender<Request>>,rx:Option<Receiver<Response>>,
     snapshot:Snapshot,page:usize,busy:bool,error:String,status:String,
     selecting:bool,selected:Vec<usize>,
-    near:Option<PathBuf>,picker:Option<Picker>,pick_source:Option<(u64,Vec<usize>)>,pick_import:Option<(u64,ImportChoice)>,
+    near:Option<PathBuf>,picker:Option<Picker>,pick_source:Option<(u64,Vec<usize>,bool)>,pick_import:Option<(u64,ImportChoice)>,
     review:Option<CopyPreview>,import_review:Option<ImportPreview>,review_fitted:bool,review_page:usize,review_seen:Vec<bool>,progress:Option<Arc<TransferProgress>>,progress_import:bool,allow_close:bool,
 }
 impl DeviceDialog{
@@ -1182,6 +1347,11 @@ impl DeviceDialog{
         let index=self.page.checked_mul(PAGE)?.checked_add(item)?;
         self.snapshot.rows.get(index).filter(|r|r.kind==ObjectKind::Folder&&r.folder_copyable).map(|_|index)
     }
+    fn tree_copy_index(&self,id:Id)->Option<usize>{
+        let item=id.checked_sub(TREE_COPY_ROW)?;
+        if item as usize>=PAGE{return None}
+        self.folder_copy_index(FOLDER_COPY_ROW+item)
+    }
     fn clear_selection(&mut self){self.selecting=false;self.selected.clear();}
     fn toggle_batch(&mut self){
         if self.busy||!self.error.is_empty(){return}
@@ -1204,13 +1374,14 @@ impl DeviceDialog{
         }
         self.selected.push(index);self.status.clear();
     }
-    fn choose_folder(&mut self,indices:Vec<usize>,cx:&mut Cx){
+    fn choose_folder(&mut self,indices:Vec<usize>,cx:&mut Cx,tree:bool){
+        if tree&&(indices.len()!=1||!indices.first().and_then(|i|self.snapshot.rows.get(*i)).is_some_and(|r|r.kind==ObjectKind::Folder&&r.folder_copyable)){return}
         if self.busy||!self.error.is_empty()||indices.is_empty()||indices.len()>MAX_TRANSFER_BATCH
             ||indices.iter().any(|&i|!self.snapshot.rows.get(i).is_some_and(|r|r.copyable&&(indices.len()==1||r.batchable)
                 ||indices.len()==1&&!self.selecting&&!self.snapshot.partial&&!self.snapshot.trail.is_empty()&&r.kind==ObjectKind::Folder&&r.folder_copyable)){return}
-        self.pick_import=None;self.pick_source=Some((self.snapshot.revision,indices));
+        self.pick_import=None;self.pick_source=Some((self.snapshot.revision,indices,tree));
         let near=self.near.as_ref().map(|p|p.join("placeholder"));
-        self.picker=Some(Picker::folder_with_title(near.as_deref(),"Select local destination folder",cx).local_only());
+        self.picker=Some(Picker::folder_with_title(near.as_deref(),if tree{"Select parent for a new local folder tree"}else{"Select local destination folder"},cx).local_only());
         cx.invalidate();
     }
     fn choose_upload(&mut self,cx:&mut Cx,mode:ImportChoice){
@@ -1242,9 +1413,9 @@ impl DeviceDialog{
                 }
                 _=>{}
             }
-        }else if let (Choice::Folder(folder),Some((revision,indices)))=(choice,source){
+        }else if let (Choice::Folder(folder),Some((revision,indices,tree)))=(choice,source){
             self.near=Some(folder.clone());
-            self.request(Request::PrepareCopy{revision,indices,folder});
+            self.request(Request::PrepareCopy{revision,indices,folder,tree});
         }
         cx.invalidate();
     }
@@ -1321,12 +1492,12 @@ impl DeviceDialog{
         let Some(r)=self.review.as_ref()else{return};
         let Some(item)=r.items.get(self.review_page)else{self.review_fitted=false;return};
         let count=r.items.len();
-        let title=if r.folder.is_some(){format!("Review folder contents · {} of {count}",self.review_page+1)}
+        let title=if r.tree{format!("Review folder tree · {} of {count}",self.review_page+1)}else if r.folder.is_some(){format!("Review folder contents · {} of {count}",self.review_page+1)}
             else if count>1{format!("Review copy from device · {} of {count}",self.review_page+1)}else{"Review copy from device".into()};
         c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
         let mut fields=Vec::new();
         if let Some(folder)=&r.folder{fields.push(("Device folder",folder.clone()));}
-        fields.extend([("Device filename",item.name.clone()),("New local file",item.final_path.display().to_string()),("Temporary name (retained if interrupted)",item.partial_path.display().to_string())]);
+        fields.extend([(if r.tree{"Relative device file path"}else{"Device filename"},item.name.clone()),("New local file",item.final_path.display().to_string()),("Temporary name (retained if interrupted)",item.partial_path.display().to_string())]);
         let font=Font::new(13.0,400);
         let summary=if count>1{format!("{} bytes · {} total bytes · primary data only",item.size,r.size)}else{format!("{} bytes · primary data only",item.size)};
         self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0)&&c.measure(&summary,look::BODY)<=w-40.0;
@@ -1338,7 +1509,7 @@ impl DeviceDialog{
         }
         c.text_fit(&summary,Rect::new(20.0,268.0,w-40.0,30.0),look::BODY,look::T1,Align::Start);
         c.text_fit("No overwrite. Read the device twice to verify the copied bytes.",Rect::new(20.0,307.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
-        c.text_fit(if r.folder.is_some(){"Copy all files into the chosen existing folder; no subfolders created."}
+        c.text_fit(if r.tree{"Creates a new folder tree; no merging. Created folders and files stay on stop."}else if r.folder.is_some(){"Copy all files into the chosen existing folder; no subfolders created."}
             else if count>1{"Device remains read-only. Completed files remain if a later copy stops."}else{"The device remains read-only. Cancellation may leave the partial file."},Rect::new(20.0,335.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         if !self.review_fitted{
             c.text_fit("The complete path does not fit. Enlarge the window or select a shorter folder.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
@@ -1395,7 +1566,7 @@ impl DeviceDialog{
         let(w,h)=f.size;
         let state=p.state.load(Ordering::Acquire);
         let verifying=p.verifying.load(Ordering::Acquire);
-        let title=if state==CREATING_FOLDER{"Creating and verifying new folder…"}else if state==CANCELLED{"Canceling copy…"}else if state==FINALIZING&&p.items>1&&p.stop_after_current.load(Ordering::Acquire){"Finishing current file, then stopping…"}else if state==FINALIZING&&!self.progress_import{"Publishing verified file…"}else if verifying{"Verifying copied bytes…"}else if state==FINALIZING{"Committing new device object…"}else if self.progress_import{"Copying to device…"}else{"Copying from device…"};
+        let title=if state==CREATING_FOLDER{if self.progress_import{"Creating and verifying new folder…"}else{"Creating and verifying local directory…"}}else if state==CANCELLED{"Canceling copy…"}else if state==FINALIZING&&p.items>1&&p.stop_after_current.load(Ordering::Acquire){"Finishing current file, then stopping…"}else if state==FINALIZING&&!self.progress_import{"Publishing verified file…"}else if verifying{"Verifying copied bytes…"}else if state==FINALIZING{"Committing new device object…"}else if self.progress_import{"Copying to device…"}else{"Copying from device…"};
         c.text_fit(title,Rect::new(20.0,24.0,w-40.0,40.0),Font::new(23.0,600),look::T1,Align::Start);
         if p.items>1{c.text_fit(&format!("{} of {} files {}",p.completed.load(Ordering::Acquire),p.items,if self.progress_import{"uploaded and verified"}else{"published and verified"}),Rect::new(20.0,67.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
         for(i,(label,done))in [("Copied",p.written.load(Ordering::Acquire)),("Verified",p.verified.load(Ordering::Acquire))].into_iter().enumerate(){
@@ -1409,7 +1580,7 @@ impl DeviceDialog{
         c.text_fit("Cancellation stops between provider calls; a blocked device call may take time.",Rect::new(20.0,260.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         c.text_fit(if self.progress_import{
             if state==CREATING_FOLDER{"Stop after folder creation, before uploading any files."}else if p.items>1{"Stop after current commit/readback; inspect any uncertain device object."}else{"Cancellation ends before commit. An uncertain device result needs inspection."}
-        }else{"No existing files are replaced. Unpublished data uses the .winrust-partial name."},Rect::new(20.0,290.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        }else if state==CREATING_FOLDER{"Stop after the current directory creation; no files copied yet."}else{"No existing files are replaced. Unpublished data uses the .winrust-partial name."},Rect::new(20.0,290.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         if state==RUNNING{button(c,f,CANCEL_COPY,Rect::new(20.0,h-48.0,110.0,32.0),"Cancel",Kind::Quiet);}
         else if state==CREATING_FOLDER&&!p.stop_after_current.load(Ordering::Acquire){
             button(c,f,CANCEL_COPY,Rect::new(20.0,h-48.0,220.0,32.0),"Stop after folder creation",Kind::Quiet);
@@ -1475,7 +1646,7 @@ impl App for DeviceDialog{
                 let row=Rect::new(20.0,150.0+i as f32*41.0,w-40.0,38.0);
                 let folder_action=!self.selecting&&!self.snapshot.partial&&!self.snapshot.trail.is_empty()&&r.kind==ObjectKind::Folder&&r.folder_copyable;
                 if r.kind.navigable()&&!self.selecting{
-                    let open_area=if folder_action{Rect::new(row.x,row.y,row.w-126.0,row.h)}else{row};
+                    let open_area=if folder_action{Rect::new(row.x,row.y,row.w-232.0,row.h)}else{row};
                     let hot=f.focusable(ROW+i as Id,open_area);
                     f.hand();f.tip(r.name.clone());
                     c.fill(row,7.0,look::CARD.fade(0.5+0.5*hot.hover));
@@ -1488,13 +1659,14 @@ impl App for DeviceDialog{
                     button(c,f,COPY_ROW+i as Id,Rect::new(row.x+row.w-99.0,row.y+5.0,94.0,28.0),label,if selected{Kind::Accent}else{Kind::Quiet});
                 }
                 if folder_action{
-                    button(c,f,FOLDER_COPY_ROW+i as Id,Rect::new(row.x+row.w-121.0,row.y+5.0,116.0,28.0),"Copy contents",Kind::Quiet);
+                    button(c,f,FOLDER_COPY_ROW+i as Id,Rect::new(row.x+row.w-229.0,row.y+5.0,116.0,28.0),"Copy contents",Kind::Quiet);
+                    button(c,f,TREE_COPY_ROW+i as Id,Rect::new(row.x+row.w-109.0,row.y+5.0,104.0,28.0),"Copy folder",Kind::Quiet);
                 }
-                let detail=if folder_action{"Folder · files only".into()}
+                let detail=if folder_action{"Folder".into()}
                     else if r.kind==ObjectKind::File&&!r.copyable{"File · export unavailable".into()}
                     else if self.selecting&&r.copyable&&!r.batchable{"Individual copy only".into()}
                     else{match r.size{Some(n)=>format!("{} · {} bytes",r.kind.label(),n),None=>r.kind.label().into()}};
-                let reserve=if folder_action{134.0}else if actionable{108.0}else{26.0};
+                let reserve=if folder_action{238.0}else if actionable{108.0}else{26.0};
                 c.text_fit(&r.name,Rect::new(row.x+12.0,row.y,row.w-reserve-193.0,row.h),look::BODY,look::T1,Align::Start);
                 c.text_fit(&detail,Rect::new(row.x+row.w-reserve-181.0,row.y,181.0,row.h),Font::new(12.0,400),look::T2,Align::End);
                 if r.kind.navigable()&&!self.selecting&&!folder_action{c.text("›",Rect::new(row.x+row.w-22.0,row.y,18.0,row.h),look::BODY,look::T2,Align::Center);}
@@ -1538,7 +1710,7 @@ impl App for DeviceDialog{
         if self.selecting&&self.error.is_empty()&&!matches!(id,SELECT_BATCH|COPY_SELECTED|PREV|NEXT)&&self.copy_index(id).is_none(){return}
         match id{
             SELECT_BATCH=>self.toggle_batch(),
-            COPY_SELECTED if self.selecting&&self.selected.len()>=2=>self.choose_folder(self.selected.clone(),cx),
+            COPY_SELECTED if self.selecting&&self.selected.len()>=2=>self.choose_folder(self.selected.clone(),cx,false),
             DEVICES=>self.request(Request::Devices),
             REFRESH=>self.request(Request::Refresh),
             COPY_IN=>self.choose_upload(cx,ImportChoice::Files),
@@ -1547,8 +1719,9 @@ impl App for DeviceDialog{
             BACK if !self.snapshot.trail.is_empty()=>self.request(Request::Back),
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT if self.page+1<self.pages()=>self.page+=1,
-            _=>{if let Some(index)=self.copy_index(id){if self.selecting{self.toggle_selected(index);}else{self.choose_folder(vec![index],cx);}}
-                else if let Some(index)=self.folder_copy_index(id){self.choose_folder(vec![index],cx);}
+            _=>{if let Some(index)=self.copy_index(id){if self.selecting{self.toggle_selected(index);}else{self.choose_folder(vec![index],cx,false);}}
+                else if let Some(index)=self.folder_copy_index(id){self.choose_folder(vec![index],cx,false);}
+                else if let Some(index)=self.tree_copy_index(id){self.choose_folder(vec![index],cx,true);}
                 else if let Some(index)=self.open_index(id){self.request(Request::Open{revision:self.snapshot.revision,index});}}
         }
         cx.invalidate();
@@ -1682,6 +1855,60 @@ mod tests{
     }
 
     #[test]
+    fn tree_manifest_preserves_relative_paths_and_checks_every_child(){
+        let root=reviewed_test_folder();
+        let sub=UploadFolder{id:vec![902],parent:root.id.clone(),persistent:vec![102],name:"Nested".into()};
+        let mut nested_file=batch_stamp(3,"three.bin",3);nested_file.parent=sub.id.clone();
+        let top=batch_stamp(1,"one.bin",2);
+        let query=|folder:&UploadFolder|->WpdResult<Vec<TreeChild>>{
+            if folder==&root{
+                let mut catalog=flat_catalog(&[top.clone()]);
+                catalog.entries.push(catalog_folder(&sub));
+                catalog.tree_children(folder)
+            }else{
+                flat_catalog(&[nested_file.clone()]).tree_children(folder)
+            }
+        };
+        let tree=TreeExport::review(&root,|folder|query(folder)).unwrap();
+        assert_eq!(tree.size,5);
+        assert_eq!(tree.folders.iter().map(|f|f.relative.clone()).collect::<Vec<_>>(),vec![PathBuf::new(),PathBuf::from("Nested")]);
+        assert_eq!(tree.files.iter().map(|f|f.relative.clone()).collect::<Vec<_>>(),vec![PathBuf::from("one.bin"),PathBuf::from("Nested").join("three.bin")]);
+        let mut added=nested_file.clone();added.id=vec![4];added.persistent=vec![4,1];added.name="four.bin".into();
+        let changed=TreeExport::review(&root,|folder|{
+            if folder==&root{query(folder)}else{flat_catalog(&[nested_file.clone(),added.clone()]).tree_children(folder)}
+        }).unwrap();
+        assert_ne!(tree,changed);
+    }
+
+    #[test]
+    fn tree_listing_refuses_partial_empty_and_directory_partial_name_collisions(){
+        let root=reviewed_test_folder();
+        let top=batch_stamp(1,"one.bin",2);
+        let sub=UploadFolder{id:vec![902],parent:root.id.clone(),persistent:vec![102],name:"ONE.BIN.winrust-partial".into()};
+        let mut catalog=flat_catalog(&[top]);
+        catalog.entries.push(catalog_folder(&sub));
+        assert!(catalog.tree_children(&root).is_err());
+        assert!(Catalog::empty().tree_children(&root).is_err());
+        let mut incomplete=flat_catalog(&[batch_stamp(2,"two.bin",3)]);
+        incomplete.partial=true;
+        assert!(incomplete.tree_children(&root).is_err());
+    }
+
+    #[test]
+    fn tree_review_refuses_persistent_reuse_and_depth_and_total_size_overflow(){
+        let root=reviewed_test_folder();
+        let mut duplicate=batch_stamp(1,"one.bin",2);
+        duplicate.persistent=root.persistent.clone();
+        assert!(TreeExport::review(&root,|folder|flat_catalog(&[duplicate.clone()]).tree_children(folder)).is_err());
+        assert!(TreeExport::review(&root,|folder|{
+            let next=folder.id[0]+1;
+            let sub=UploadFolder{id:vec![next+100],parent:folder.id.clone(),persistent:vec![next+100,1],name:"Nested".into()};
+            Catalog{entries:vec![catalog_folder(&sub)],partial:false}.tree_children(folder)
+        }).is_err());
+        assert!(TreeExport::review(&root,|folder|flat_catalog(&[batch_stamp(1,"a.bin",MAX_COPY_BYTES),batch_stamp(2,"b.bin",MAX_COPY_BYTES),batch_stamp(3,"c.bin",1)]).tree_children(folder)).is_err());
+    }
+
+    #[test]
     fn flat_folder_requires_every_child_to_be_supported_and_bounded(){
         let folder=reviewed_test_folder();
         let a=batch_stamp(1,"a.bin",1);
@@ -1732,10 +1959,13 @@ mod tests{
         assert_eq!(dialog.folder_copy_index(FOLDER_COPY_ROW),None);
         dialog.snapshot.trail=vec!["Phone".into(),"Storage".into()];
         assert_eq!(dialog.folder_copy_index(FOLDER_COPY_ROW),Some(0));
+        assert_eq!(dialog.tree_copy_index(TREE_COPY_ROW),Some(0));
+        assert_eq!(dialog.tree_copy_index(FOLDER_COPY_ROW),None);
         assert_eq!(dialog.open_index(ROW),Some(0));
         assert_eq!(dialog.copy_index(COPY_ROW),None);
         dialog.snapshot.partial=true;
         assert_eq!(dialog.folder_copy_index(FOLDER_COPY_ROW),None);
+        assert_eq!(dialog.tree_copy_index(TREE_COPY_ROW),None);
         dialog.snapshot.partial=false;dialog.selecting=true;
         assert_eq!(dialog.folder_copy_index(FOLDER_COPY_ROW),None);
         dialog.selecting=false;dialog.busy=true;
@@ -1806,7 +2036,7 @@ mod tests{
         dialog.clear_selection();
         assert!(dialog.selected.is_empty()&&!dialog.selecting);
         let item=CopyItemPreview{name:"file.bin".into(),size:1,final_path:PathBuf::from("out"),partial_path:PathBuf::from("partial")};
-        dialog.review=Some(CopyPreview{token:1,size:2,items:vec![item.clone(),item],folder:None});
+        dialog.review=Some(CopyPreview{token:1,size:2,items:vec![item.clone(),item],folder:None,tree:false});
         dialog.review_seen=vec![true,false];dialog.review_fitted=true;
         assert!(!dialog.review_ready());
         dialog.move_review(true);

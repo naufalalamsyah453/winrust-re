@@ -66,7 +66,7 @@ pub(crate) struct Stage{
     partial_path:PathBuf,
 }
 impl Stage{
-    pub(crate) fn publish(self,expected:u64)->Result<(),String>{
+    pub(crate) fn publish(self,expected:u64)->Result<PublishedFile,String>{
         let stamp=replace_stamp_handle(&self.file).filter(|s|s.volume==self.volume&&s.size==expected)
             .ok_or_else(||format!("Partial file identity or size changed. Inspect {}.",self.partial_path.display()))?;
         if !destination_free(&self.final_path){return Err(format!("Final name became occupied. Verified data retained at {}.",self.partial_path.display()))}
@@ -76,11 +76,141 @@ impl Stage{
         // identity confirmation after releasing its exclusive share mode.
         let Stage{file,_locks,final_path,partial_path,..}=self;
         drop(file);
-        let checked=replace_stamp(&final_path).is_some_and(|s|s.volume==stamp.volume&&s.index==stamp.index&&s.size==stamp.size&&s.write==stamp.write);
-        if checked{Ok(())}else{Err(format!("Rename returned success, but final identity could not be confirmed. Inspect {} and {}. No rollback was attempted.",final_path.display(),partial_path.display()))}
+        let checked=replace_stamp(&final_path).filter(|s|s.volume==stamp.volume&&s.index==stamp.index&&s.size==stamp.size&&s.write==stamp.write);
+        if let Some(stamp)=checked{Ok(PublishedFile{path:final_path,stamp})}else{Err(format!("Rename returned success, but final identity could not be confirmed. Inspect {} and {}. No rollback was attempted.",final_path.display(),partial_path.display()))}
     }
 }
 
+
+/// A file is only counted after its no-replace publication and identity check.
+pub(crate) struct PublishedFile{path:PathBuf,stamp:super::ReplaceStamp}
+impl PublishedFile{
+    fn check(&self)->Result<(),String>{
+        if replace_stamp(&self.path).as_ref()!=Some(&self.stamp){return Err(format!("A previously published file changed: {}",self.path.display()))}
+        Ok(())
+    }
+}
+
+/// Review a wholly new local root; no path under the proposed root is created
+/// until confirmation. Relative directory paths are ordered parent-first.
+#[derive(Debug)]
+pub(crate) struct NewLocalTree{
+    pub(crate) root:PathBuf,
+    parent:QueueDir,
+    directories:Vec<PathBuf>,
+}
+fn valid_relative(path:&Path)->bool{
+    !path.as_os_str().is_empty()&&path.components().all(|c|match c{
+        std::path::Component::Normal(n)=>n.to_str().is_some_and(|n|n.is_ascii()&&valid_leaf(n)),
+        _=>false,
+    })
+}
+impl NewLocalTree{
+    pub(crate) fn review(parent:&Path,name:&str,directories:&[PathBuf],files:&[PathBuf])->Result<Self,String>{
+        if !parent.to_str().is_some_and(reviewable_text)||!name.is_ascii()||!valid_leaf(name){
+            return Err("Select a reviewable destination and an exact ASCII device folder name.".into())
+        }
+        let root=parent.join(name);
+        if protected(&root){return Err("Choose an ordinary destination outside protected locations.".into())}
+        let (locks,id)=recovery::lock_external_parent(&root)?;
+        if protected(&id.canonical)||!locks.last().is_some_and(cut_ntfs)||!destination_free(&root){
+            return Err("The new folder already exists, cannot be verified, or is not on local NTFS. No merge or replacement.".into())
+        }
+        if directories.is_empty()||!directories[0].as_os_str().is_empty()||directories.len()>MAX_TREE_DIRS
+            ||files.is_empty()||files.len()>MAX_TRANSFER_BATCH{return Err("Unsupported tree size.".into())}
+        let mut dirs=HashSet::new();
+        let mut names=HashSet::new();
+        dirs.insert(String::new());
+        for rel in directories.iter().skip(1){
+            if !valid_relative(rel)||!dirs.contains(&rel.parent().and_then(Path::to_str).unwrap_or("").to_ascii_lowercase()){
+                return Err("Unsafe or out-of-order directory path.".into())
+            }
+            let leaf=rel.to_str().ok_or("Unreviewable directory path.")?.to_ascii_lowercase();
+            if !dirs.insert(leaf.clone())||!names.insert(leaf)||protected(&root.join(rel)){
+                return Err("Duplicate or protected directory path.".into())
+            }
+        }
+        for rel in files{
+            if !valid_relative(rel)||!dirs.contains(&rel.parent().and_then(Path::to_str).unwrap_or("").to_ascii_lowercase()){
+                return Err("Unsafe relative file or missing parent.".into())
+            }
+            let key=rel.to_str().ok_or("Unreviewable file path.")?.to_ascii_lowercase();
+            if !names.insert(key.clone())||!names.insert(format!("{key}.winrust-partial"))||protected(&root.join(rel)){
+                return Err("File, directory or partial-name collision.".into())
+            }
+        }
+        Ok(Self{root,parent:id,directories:directories.to_vec()})
+    }
+
+    pub(crate) fn begin(&self,mut before:impl FnMut()->Result<(),String>,mut after:impl FnMut()->Result<(),String>)->Result<LocalTree,String>{
+        let (locks,id)=recovery::lock_external_parent(&self.root)?;
+        if id!=self.parent||!locks.last().is_some_and(cut_ntfs)||!destination_free(&self.root){
+            return Err("The reviewed local parent changed or new folder name is occupied. Nothing created.".into())
+        }
+        let mut tree=LocalTree{_parent_locks:locks,dirs:Vec::new()};
+        let result=(||->Result<(),String>{
+            for relative in &self.directories{
+                let path=if relative.as_os_str().is_empty(){self.root.clone()}else{self.root.join(relative)};
+                let parent=path.parent().ok_or("Missing directory parent.")?;
+                let expected=if relative.as_os_str().is_empty(){&self.parent}else{
+                    &tree.dirs.iter().find(|dir|dir.path.as_path()==parent).ok_or("Missing created parent.")?.id
+                };
+                let (parent_locks,actual)=recovery::lock_external_parent(&path)?;
+                if &actual!=expected||!parent_locks.last().is_some_and(cut_ntfs)||!destination_free(&path){
+                    return Err("A reviewed directory parent changed or the proposed name is occupied.".into())
+                }
+                tree.check(&[],None)?;
+                before()?;
+                // Atomic no-replace creation. A failed/uncertain call is never
+                // retried or followed by pathname deletion.
+                std::fs::create_dir(&path).map_err(|e|format!("Cannot create new directory {}: {e}",path.display()))?;
+                let (dir_locks,dir_id)=recovery::lock_external_parent(&path.join("winrust-folder-review.bin"))?;
+                let expected_path=expected.canonical.join(path.file_name().ok_or("Missing directory name.")?);
+                if dir_id.canonical!=expected_path||dir_id.volume!=expected.volume||dir_id.index==expected.index
+                    ||tree.dirs.iter().any(|dir|dir.id.volume==dir_id.volume&&dir.id.index==dir_id.index)
+                    ||!dir_locks.last().is_some_and(cut_ntfs){
+                    return Err("The created directory identity could not be confirmed.".into())
+                }
+                tree.dirs.push(LocalDirectory{path,id:dir_id,_locks:dir_locks});
+                // The completed namespace must contain only the folders just
+                // created; no extraneous files are accepted.
+                tree.check(&[],None)?;
+                after()?;
+            }
+            Ok(())
+        })();
+        result.map_err(|e|format!("{e} No files copied. Inspect {} for any newly created directories; no rollback or deletion.",self.root.display()))?;
+        Ok(tree)
+    }
+}
+pub(crate) const MAX_TREE_DIRS:usize=8;
+struct LocalDirectory{path:PathBuf,id:QueueDir,_locks:Vec<File>}
+pub(crate) struct LocalTree{_parent_locks:Vec<File>,dirs:Vec<LocalDirectory>}
+impl LocalTree{
+    pub(crate) fn target(&self,path:&Path)->Result<Target,String>{
+        let parent=path.parent().ok_or("Missing local file parent.")?;
+        let dir=self.dirs.iter().find(|dir|dir.path.as_path()==parent).ok_or("File is outside the created tree.")?;
+        let target=Target::review(parent,path.file_name().and_then(|n|n.to_str()).ok_or("Invalid filename.")?)?;
+        if target.parent!=dir.id{return Err("Created directory identity changed.".into())}
+        Ok(target)
+    }
+    pub(crate) fn check(&self,confirmed:&[PublishedFile],partial:Option<&Path>)->Result<(),String>{
+        for file in confirmed{file.check()?;}
+        for dir in &self.dirs{
+            let (_locks,id)=recovery::lock_external_parent(&dir.path.join("winrust-folder-review.bin"))?;
+            if id!=dir.id{return Err("A created local directory changed.".into())}
+            let mut expected:HashSet<PathBuf>=self.dirs.iter().filter(|d|d.path.parent()==Some(dir.path.as_path())).map(|d|d.path.clone()).collect();
+            expected.extend(confirmed.iter().filter(|f|f.path.parent()==Some(dir.path.as_path())).map(|f|f.path.clone()));
+            if let Some(partial)=partial.filter(|p|p.parent()==Some(dir.path.as_path())){expected.insert(partial.to_owned());}
+            for entry in std::fs::read_dir(&dir.path).map_err(|e|format!("Cannot list created directory: {e}"))?{
+                let path=entry.map_err(|e|format!("Incomplete new directory listing: {e}"))?.path();
+                if !expected.remove(&path){return Err(format!("Unexpected entry in created directory: {}",path.display()))}
+            }
+            if !expected.is_empty(){return Err("A created directory or published file is missing.".into())}
+        }
+        Ok(())
+    }
+}
 
 const MAX_IMPORT_DATA:u64=16*1024*1024*1024;
 pub(crate) const MAX_TRANSFER_BATCH:usize=8;
@@ -334,6 +464,52 @@ mod tests{
         }
     }
     impl Drop for Scratch{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+
+    #[test]
+    fn local_tree_review_never_creates_and_refuses_colliding_or_missing_paths(){
+        let dir=Scratch::new();
+        let dirs=vec![PathBuf::new(),PathBuf::from("Nested")];
+        let files=vec![PathBuf::from("top.bin"),PathBuf::from("Nested").join("child.bin")];
+        let reviewed=NewLocalTree::review(&dir.0,"Album",&dirs,&files).unwrap();
+        assert!(!reviewed.root.exists());
+        assert!(NewLocalTree::review(&dir.0,"Album",&dirs,&[PathBuf::from("Other").join("file.bin")]).is_err());
+        assert!(NewLocalTree::review(&dir.0,"Album",&dirs,&[PathBuf::from("NESTED")]).is_err());
+        assert!(NewLocalTree::review(&dir.0,"Album",&[PathBuf::new(),PathBuf::from("top.bin.winrust-partial")],&[PathBuf::from("top.bin")]).is_err());
+        fs::create_dir(&reviewed.root).unwrap();
+        assert!(reviewed.begin(||Ok(()),||Ok(())).is_err());
+        assert!(NewLocalTree::review(&dir.0,"Album",&dirs,&files).is_err());
+    }
+
+    #[test]
+    fn local_tree_holds_exact_directories_and_counts_only_published_files(){
+        let dir=Scratch::new();
+        let dirs=vec![PathBuf::new(),PathBuf::from("Nested")];
+        let relative=PathBuf::from("Nested").join("child.bin");
+        let reviewed=NewLocalTree::review(&dir.0,"Album",&dirs,&[relative.clone()]).unwrap();
+        let tree=reviewed.begin(||Ok(()),||Ok(())).unwrap();
+        let path=reviewed.root.join(relative);
+        let target=tree.target(&path).unwrap();
+        tree.check(&[],None).unwrap();
+        let mut stage=target.begin().unwrap();
+        stage.file.write_all(b"data").unwrap();
+        stage.file.sync_all().unwrap();
+        tree.check(&[],Some(&target.partial_path)).unwrap();
+        let published=stage.publish(4).unwrap();
+        tree.check(&[published],None).unwrap();
+        fs::write(reviewed.root.join("unexpected.txt"),b"extra").unwrap();
+        assert!(tree.check(&[],None).is_err());
+    }
+
+    #[test]
+    fn local_tree_cancellation_during_creation_retains_only_completed_directories(){
+        let dir=Scratch::new();
+        let dirs=vec![PathBuf::new(),PathBuf::from("Nested")];
+        let reviewed=NewLocalTree::review(&dir.0,"Album",&dirs,&[PathBuf::from("Nested").join("child.bin")]).unwrap();
+        assert!(reviewed.begin(||Ok(()),||Err("stop after directory".into())).is_err());
+        assert!(reviewed.root.is_dir());
+        assert!(!reviewed.root.join("Nested").exists());
+        assert_eq!(fs::read_dir(&reviewed.root).unwrap().count(),0);
+    }
 
     #[test]
     fn import_extension_picker_and_worker_admission_match(){
