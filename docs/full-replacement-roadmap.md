@@ -57,14 +57,21 @@ revalidate them under held directory/file handles before any mutation. Refuse
 a replaced folder, replaced comparison file even if its bytes match, or changed
 comparison stamp. Four regression tests; Windows CI [50558229524](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50558229524)
 passed; publish skipped; desktop acceptance pending.
-Latest increment: recovery copy-out creation/modified timestamp preservation.
+Recovery copy-out creation/modified timestamp preservation (commit `8b5ec28`).
 Compare and flush primary bytes first; capture timestamps on locked source,
 apply only to newly created output and check on the same handle after flushing.
 Status explicitly separates verified bytes from matched or unverified timestamps;
-batch mapping records each result. No access-time, named streams, ACL, attributes
-or EA preservation. New timestamp tests and batch assertions; CI and desktop
-acceptance pending. Next: inspect CI, extend conflict/recovery metadata coverage;
-test shell popup and Recycle Bin on real Windows.
+batch mapping records each result. Windows CI
+[50560147649](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50560147649)
+passed; publish skipped; desktop acceptance pending.
+Latest increment: safe basic flags and source stream inspection. Preserve only
+hidden/archive/not-indexed flags on the new output, verify after timestamp changes,
+report exact basic match/unverified. Inspect bounded source stream table before and
+after copying; report extra streams omitted or inspection unavailable, not a full
+metadata copy. Refuse encrypted source copy-out; retain original restore path.
+Four new regression tests and batch assertions; Windows CI and desktop acceptance
+pending. Next: inspect CI, extend bounded ADS preservation and conflict/recovery
+coverage; test shell popup and Recycle Bin on real Windows.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -243,11 +250,31 @@ Run one CI at a time; preserve the acceptance matrix below.
   both after flush, refuse special/unknown times; rounding/unavailable/failed
   metadata is reported separately from verified primary bytes. No metadata
   changes to the backup; last-access time is not preserved (reads can affect it).
-  No restoration of ACLs, named streams, attributes or EAs. The report records
-  per-file timestamp status, not full-fidelity metadata restoration. Tests check
-  both exact times after closing/reopening the disposable NTFS output, unchanged
-  source times and bytes, refusal on a read-only handle and invalid values, and
-  batch mapping plus persisted output times; CI pending.
+  The report records per-file timestamp status, not full-fidelity metadata
+  restoration. Tests check both exact times after closing/reopening the
+  disposable NTFS output, unchanged source times and bytes, refusal on a
+  read-only handle and invalid values, and batch mapping plus persisted output
+  times; Windows CI passed (50560147649), publish skipped.
+  Basic flag and stream inspection increment: preserve only hidden, archive
+  and not-content-indexed bits on verified newly-created outputs. Use
+  [FILE_BASIC_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_basic_info)
+  with other time fields zero and NORMAL alone for clearing ordinary flags;
+  refuse to modify output flags if unsupported bits would need rewriting.
+  Check basic flag matches after setting timestamps; hidden outputs can remain
+  hidden in a normal folder view. Inspect bounded 4 KiB
+  [FILE_STREAM_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_stream_info)
+  on the source handle before and after copy, validating offsets, lengths,
+  alignment and the single size-matched primary entry. Report primary-only at
+  inspection, additional streams omitted or unavailable; never copy an ADS by
+  name or infer full metadata safety. Cleanup remains fail-closed for extra or
+  unverified streams. Encrypted source copy-out is refused at review/worker
+  (all batch sources checked before the output map); original-object same-volume
+  restore remains available. No ACL, EA, access-time, named stream, compression
+  or other storage-flag preservation. Tests cover basic flags on an actual NTFS
+  fixture, named-stream reporting with original ADS retained, malformed table
+  refusal, encrypted-stamp review refusal, and batch mapping results. Actual
+  EFS, mixed volume behavior and non-NTFS timestamp/flag handling need real
+  Windows acceptance; CI pending.
   Verify real UI rendering,
   actual separate-volume paths and Windows filesystem-specific behavior.
 - [ ] Transfer progress parity: real bytes/time, pause/resume, safely queue
@@ -1095,7 +1122,7 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 | Same-volume nested folder Cut/Move | Repeat nested merge with Cut, verify original file identities and streams survive rename, previous destinations are backed up, and unique/new/empty folders move. A full move removes only verified empty source directories; a skipped conflict remains in source and the cut clipboard is retained. Test all-empty matching trees, cancellation, late source/destination arrivals, busy directory, replaced source directory, reverse rollback and recovery map. Verify partial/uncertain status rather than false success when cleanup is blocked. |
 | Cross-volume file Cut/Move replacement | Use two actual fixed volumes and scratch files from one directory, with conflicting and nonconflicting names. Verify dialog explains source disk space is not freed; choose Move (keep both backups), compare primary stream bytes and retained source object identities, inspect both recovery maps and previous destination files. Test an equal-length corrupted staging file, cancelled verification, out-of-space, locked files, late source name or recovery slot, changed destination, source and destination rollback and clipboard retention on partial results. Verify normal Windows review remains available and multiple source directories do not offer the bounded file replacement. |
 | Cross-volume nested folder Cut/Move merge | Use two actual fixed volumes; one matching folder with repeated leaf names across subfolders, mixed Replace/Skip choices, new and empty directories. Verify both recovery maps and original file identities, byte comparison, prior destinations and empty-directory cleanup. Full completion removes the old empty tree but source volume retains original files in recovery; a skip leaves its original source and retains clipboard. Test all-empty trees, cancelled verification, late destination, recreated nested source, late source directory contents, rollback and cleanup veto. Unsupported roots, type collisions, reparse points and over-limit trees use explicit Windows review. |
-| Recovery Manager | From More in the parent or recovery folder, inspect previous/incoming and retained-original slots, search hints, copy plan/hint text, recover a file to an explicit unused path. Verify original and recovered bytes, creation/modified times on NTFS and explicit non-verified reporting on unsupported/rounding filesystems, refusal of an existing output, changed/replaced source and slot folder, links, missing/partial plan, virtual folders and a failed copy. Confirm/cancel exact reviewed paths; replace the reviewed destination folder or comparison file between review and action (including equal primary data) and verify rejection; restore one original on same volume and verify identity and named streams. Cleanup requires a distinct equal comparison copy outside recovery; test equal-length mismatch, locked source, missing copy, named streams on either file, and retained sibling/plan. No recursive or automated purge, metadata not compared. Batch: review 2–16 filtered entries, test changed folder/source, collision at preflight and during copy, mapping with verified count and Stop, all originals retained; try starting a transfer during recovery and vice versa. |
+| Recovery Manager | From More in the parent or recovery folder, inspect previous/incoming and retained-original slots, search hints, copy plan/hint text, recover a file to an explicit unused path. Verify original and recovered bytes, creation/modified times and supported basic flags on NTFS, hidden output visibility, ADS omission/unknown reporting, encrypted-source copy refusal, and explicit non-verified reporting on unsupported/rounding filesystems, refusal of an existing output, changed/replaced source and slot folder, links, missing/partial plan, virtual folders and a failed copy. Confirm/cancel exact reviewed paths; replace the reviewed destination folder or comparison file between review and action (including equal primary data) and verify rejection; restore one original on same volume and verify identity and named streams. Cleanup requires a distinct equal comparison copy outside recovery; test equal-length mismatch, locked source, missing copy, named streams on either file, and retained sibling/plan. No recursive or automated purge, metadata not compared. Batch: review 2–16 filtered entries, test changed folder/source, collision at preflight and during copy, mapping with verified count and Stop, all originals retained; try starting a transfer during recovery and vice versa. |
 | Large folder merge | Use scratch trees around 1,024, 10,000 and 42,807 files including many subfolders, large files, duplicate leaf names, matching folders, and mixed conflicts. Record scan/staging/verification/finalization times and peak memory, search for paths, test filtered Keep/Replace and page navigation, and verify byte/item counts and recovery maps. Test changed siblings and ancestors, late arrivals, cancellation during staging, rollback and cap/path-budget refusal. No publishing until physical-volume and real desktop checks pass. |
 | Folder context menu Paste | Copy an ordinary file/folder, right-click a different single folder and choose Paste into folder; repeat after Cut. Verify the destination (not its parent), progress-bar reopen, conflict choices and correct clipboard clearing. Test empty/text-only clipboard, multi-select, ordinary file, archive, Recycle Bin, and disappearing target; check both taskbar-owned and fallback menu. |
 | Serial copy queue | While a large local copy runs, queue small test files via paste and drag. Confirm FIFO, one active job, status count, paged source/destination list, cancel a middle waiting entry, try a stale Skip next click while the queue advances, Back/Esc, and Clear waiting. Modify a waiting source or replace its destination directory: it must be skipped. Confirm only eligible 1–16-file clipboard Cut and 1–16-file Recycle review join the queue; permanent Delete and unsupported moves/deletes are refused while busy. |

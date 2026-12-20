@@ -203,7 +203,7 @@ fn compare_primary(left:&mut File,right:&mut File,size:u64)->io::Result<()>{
     if left.read(&mut a[..1])?!=0||right.read(&mut b[..1])?!=0{return Err(io::ErrorKind::InvalidData.into())}
     Ok(())
 }
-fn recover(entry:&Entry,target:&Path,reviewed_parent:&QueueDir)->Result<CopyTimeStatus,String>{
+fn recover(entry:&Entry,target:&Path,reviewed_parent:&QueueDir)->Result<CopyMetadata,String>{
     let _source_dirs=lock_entry_dirs(entry)?;
     let (_target_dirs,target_id)=lock_external_parent(target)?;
     if &target_id!=reviewed_parent{return Err(err("Destination folder changed. Review the recovery again."))}
@@ -244,12 +244,49 @@ impl CopyTimeStatus{
     fn report(self)->&'static str{
         match self{Self::Matched=>"creation/modified times matched on copy handle",Self::NotVerified=>"creation/modified times not verified"}
     }
-    fn single_message(self)->&'static str{
-        match self{Self::Matched=>"Copy verified; creation/modified times matched. Backup kept.",Self::NotVerified=>"Copy verified; timestamps not verified. Backup kept."}
+}
+// Only these ordinary flags can be safely applied by this copy-out path.
+// Never copy readonly/system, storage, sparse, compression or encryption
+// flags as if they were equivalent to actual filesystem state.
+const COPY_FLAGS:u32=0x2|0x20|0x2000; // hidden, archive, not content indexed
+const NORMAL_FLAG:u32=0x80;
+const ENCRYPTED_FLAG:u32=0x4000;
+fn copy_attributes(file:&File)->Option<u32>{
+    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut info)}==0{None}else{Some(info.dwFileAttributes)}
+}
+fn apply_copy_flags(file:&File,expected:u32)->bool{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO,FileBasicInfo,SetFileInformationByHandle};
+    if expected&!COPY_FLAGS!=0{return false}
+    let Some(current)=copy_attributes(file)else{return false};
+    if current&COPY_FLAGS==expected{return true}
+    // Do not clear or rewrite attributes outside the supported ordinary
+    // subset, including inherited compression/encryption on the output.
+    if current&!(COPY_FLAGS|NORMAL_FLAG)!=0{return false}
+    // Zero times leave them untouched. NORMAL alone clears basic flags.
+    let mut basic:FILE_BASIC_INFO=unsafe{std::mem::zeroed()};
+    basic.FileAttributes=if expected==0{NORMAL_FLAG}else{expected};
+    if unsafe{SetFileInformationByHandle(file.as_raw_handle(),FileBasicInfo,(&basic as *const FILE_BASIC_INFO).cast(),std::mem::size_of::<FILE_BASIC_INFO>() as u32)}==0{return false}
+    file.sync_all().is_ok()&&copy_attributes(file).is_some_and(|a|a&COPY_FLAGS==expected)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct CopyMetadata{times:CopyTimeStatus,flags_matched:bool,streams:StreamState}
+impl CopyMetadata{
+    fn report(self)->String{
+        format!("{} | {} | {}",self.times.report(),
+            if self.flags_matched{"hidden/archive/not-indexed flags matched"}else{"basic flags not verified"},self.streams.report())
+    }
+    fn single_message(self)->String{
+        format!("Data OK · dates {} · flags {} · {} · backup kept",
+            if self.times==CopyTimeStatus::Matched{"OK"}else{"unverified"},
+            if self.flags_matched{"OK"}else{"unverified"},self.streams.short())
     }
 }
-fn copy_verified(source:&mut File,size:u64,target:&Path)->Result<CopyTimeStatus,String>{
+fn copy_verified(source:&mut File,size:u64,target:&Path)->Result<CopyMetadata,String>{
     let times=CopyTimes::read(source);
+    let attrs=copy_attributes(source).ok_or_else(||err("Source attributes could not be checked. Backup kept."))?;
+    if attrs&ENCRYPTED_FLAG!=0{return Err(err("Encrypted backup: use Restore original or explicit Windows review. Copy-out could lose encryption."))}
+    let streams_before=inspect_streams(source,size);
     // create_new is the overwrite gate, not a separate existence check.
     let mut dest=OpenOptions::new().read(true).write(true).create_new(true).share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(target).map_err(|e|format!("Cannot create a NEW file: {e}"))?;
@@ -263,11 +300,17 @@ fn copy_verified(source:&mut File,size:u64,target:&Path)->Result<CopyTimeStatus,
     copy.map_err(|e|format!("Copy incomplete: {e}. A partial new file may remain; original backup unchanged."))?;
     // Source and output are still held by the same verified handles.
     // A timestamp mismatch is distinct from a failed primary-data copy.
+    let flags=attrs&COPY_FLAGS;
+    let flags_applied=copy_attributes(source).is_some_and(|a|a&COPY_FLAGS==flags)&&apply_copy_flags(&dest,flags);
     let status=match times{
         Some(expected) if CopyTimes::read(source)==Some(expected)&&expected.apply(&dest)=>CopyTimeStatus::Matched,
         _=>CopyTimeStatus::NotVerified,
     };
-    Ok(status)
+    // Verify flags again after timestamp changes; report neither storage
+    // flags nor named streams as copied by the primary-data path.
+    let flags_matched=flags_applied&&copy_attributes(&dest).is_some_and(|a|a&COPY_FLAGS==flags);
+    let streams=streams_before.combine(inspect_streams(source,size));
+    Ok(CopyMetadata{times:status,flags_matched,streams})
 }
 
 fn export_name(i:usize)->String{format!("Recovered {:04}.file",i+1)}
@@ -276,6 +319,7 @@ struct ExportPlan{items:Vec<Entry>,folder:PathBuf,id:QueueDir}
 impl ExportPlan{
     fn capture(items:Vec<Entry>,folder:PathBuf)->Result<Self,String>{
         if !(2..=EXPORT_LIMIT).contains(&items.len()){return Err(err("Filter to 2–16 backup files."))}
+        if items.iter().any(|e|e.stamp.attributes&ENCRYPTED_FLAG!=0){return Err(err("Encrypted backup selected. Use Restore original or explicit Windows review."))}
         if review_lines(&folder).is_none()||items.iter().any(|e|review_lines(&e.path).is_none()){
             return Err(err("A reviewed path is too long. Recover individual copies instead."))
         }
@@ -299,7 +343,10 @@ impl ExportPlan{
         let mut source_dirs=Vec::new();let mut sources=Vec::new();
         for item in &self.items{
             if cancel.load(Relaxed){return Ok(0)}
-            source_dirs.push(lock_entry_dirs(item)?);sources.push(checked_backup(item,false)?);
+            source_dirs.push(lock_entry_dirs(item)?);
+            let source=checked_backup(item,false)?;
+            if copy_attributes(&source).is_none_or(|a|a&ENCRYPTED_FLAG!=0){return Err(err("Encrypted or unverified backup attributes. No export started."))}
+            sources.push(source);
         }
         self.check_names()?;
         if cancel.load(Relaxed){return Ok(0)}
@@ -307,7 +354,7 @@ impl ExportPlan{
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(self.folder.join(EXPORT_MAP))
             .map_err(|e|format!("Cannot create new export list: {e}"))?;
         let planned=(||->io::Result<()>{
-            writeln!(map,"WinRust recovery export — primary data; creation/modified timestamp result per verified file. Other metadata not copied. PLANNED is not proof of completion.")?;
+            writeln!(map,"WinRust recovery export — primary data; basic times and flags, source stream inspection result per verified file. Named streams and other metadata not copied. PLANNED is not proof of completion.")?;
             for (i,item) in self.items.iter().enumerate(){
                 writeln!(map,"PLANNED {} <- {:?} | {} bytes | untrusted hint: {:?}",export_name(i),item.path,item.stamp.size,item.hint)?;
             }
@@ -317,11 +364,11 @@ impl ExportPlan{
         let mut done=0;
         for (i,(item,source)) in self.items.iter().zip(sources.iter_mut()).enumerate(){
             if cancel.load(Relaxed){break}
-            let times=copy_verified(source,item.stamp.size,&self.folder.join(export_name(i)))
+            let metadata=copy_verified(source,item.stamp.size,&self.folder.join(export_name(i)))
                 .map_err(|e|format!("{done}/{} verified. {e}",self.items.len()))?;
             done+=1;
             progress(done);
-            writeln!(map,"VERIFIED {} | {}",export_name(i),times.report()).and_then(|_|map.sync_all())
+            writeln!(map,"VERIFIED {} | {}",export_name(i),metadata.report()).and_then(|_|map.sync_all())
                 .map_err(|e|format!("{done}/{} copies verified, but export list update failed: {e}. Originals kept.",self.items.len()))?;
         }
         Ok(done)
@@ -367,18 +414,61 @@ pub(super) fn rename_locked(source:&File,target:&Path)->io::Result<()>{
     Ok(())
 }
 
-/// Check the stream table on the actual open file. Fail closed on unsupported
-/// filesystems, malformed information, large stream tables, or named streams.
-fn only_primary_stream(file:&File,size:u64)->bool{
-    use windows_sys::Win32::Storage::FileSystem::{FILE_STREAM_INFO,FileStreamInfo,GetFileInformationByHandleEx};
+/// Inspect FILE_STREAM_INFO on the actual handle, not path-derived guesses.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum StreamState{PrimaryOnly,Additional,Unavailable}
+impl StreamState{
+    fn report(self)->&'static str{
+        match self{Self::PrimaryOnly=>"source primary stream only at inspection",Self::Additional=>"additional streams not copied; source backup retained",Self::Unavailable=>"source stream information unavailable; extra streams not verified/copied"}
+    }
+    fn short(self)->&'static str{
+        match self{Self::PrimaryOnly=>"no extra streams",Self::Additional=>"extra streams omitted",Self::Unavailable=>"streams unverified"}
+    }
+    fn combine(self,other:Self)->Self{
+        match (self,other){
+            (Self::Additional,_)|(_,Self::Additional)=>Self::Additional,
+            (Self::PrimaryOnly,Self::PrimaryOnly)=>Self::PrimaryOnly,
+            _=>Self::Unavailable,
+        }
+    }
+}
+// FILE_STREAM_INFO: 4+4+8+8-byte fixed header, WCHAR name, 8-byte
+// aligned next-entry offsets. Read bounded byte slices: a returned
+// malformed/truncated table can never qualify as primary-only.
+fn classify_stream_table(buf:&[u8],size:u64)->StreamState{
+    use windows_sys::Win32::Storage::FileSystem::FILE_STREAM_INFO;
+    const HEADER:usize=std::mem::offset_of!(FILE_STREAM_INFO,StreamName);
+    const PRIMARY:[u8;14]=[58,0,58,0,36,0,68,0,65,0,84,0,65,0];
+    let mut offset=0usize;let mut primary=false;let mut additional=false;
+    loop{
+        let Some(row)=buf.get(offset..)else{return StreamState::Unavailable};
+        if row.len()<HEADER{return StreamState::Unavailable}
+        let next=u32::from_le_bytes(row[0..4].try_into().unwrap()) as usize;
+        let len=u32::from_le_bytes(row[4..8].try_into().unwrap()) as usize;
+        let stream_size=i64::from_le_bytes(row[8..16].try_into().unwrap());
+        let Some(end)=HEADER.checked_add(len)else{return StreamState::Unavailable};
+        if len==0||len%2!=0||end>row.len()||stream_size<0{return StreamState::Unavailable}
+        if row[HEADER..end]==PRIMARY{
+            if primary||stream_size as u64!=size{return StreamState::Unavailable}
+            primary=true;
+        }else{additional=true;}
+        if next==0{break}
+        if next%8!=0||next<end||next>=row.len(){return StreamState::Unavailable}
+        offset+=next;
+    }
+    if !primary{StreamState::Unavailable}else if additional{StreamState::Additional}else{StreamState::PrimaryOnly}
+}
+fn inspect_streams(file:&File,size:u64)->StreamState{
+    use windows_sys::Win32::Storage::FileSystem::{FileStreamInfo,GetFileInformationByHandleEx};
     let mut buf=[0u64;512];
-    if unsafe{GetFileInformationByHandleEx(file.as_raw_handle(),FileStreamInfo,buf.as_mut_ptr().cast(),4096)}==0{return false}
-    let info=unsafe{&*buf.as_ptr().cast::<FILE_STREAM_INFO>()};
-    let unnamed:Vec<u16>="::$DATA".encode_utf16().collect();
-    let offset=std::mem::offset_of!(FILE_STREAM_INFO,StreamName);
-    if info.NextEntryOffset!=0||info.StreamNameLength as usize!=unnamed.len()*2||info.StreamSize<0||info.StreamSize as u64!=size||offset+unnamed.len()*2>4096{return false}
-    let name=unsafe{std::slice::from_raw_parts(buf.as_ptr().cast::<u8>().add(offset).cast::<u16>(),unnamed.len())};
-    name==unnamed.as_slice()
+    if unsafe{GetFileInformationByHandleEx(file.as_raw_handle(),FileStreamInfo,buf.as_mut_ptr().cast(),4096)}==0{return StreamState::Unavailable}
+    // The array is initialized and eight-byte aligned; inspect only its bytes.
+    let bytes=unsafe{std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(),std::mem::size_of_val(&buf))};
+    classify_stream_table(bytes,size)
+}
+/// Cleanup still fails closed for any extra or unverified streams.
+fn only_primary_stream(file:&File,size:u64)->bool{
+    inspect_streams(file,size)==StreamState::PrimaryOnly
 }
 
 /// Only one inspected backup, only after explicit user authorization.
@@ -435,6 +525,9 @@ impl Review{
                 Some(stamp)
             }
             Action::Copy|Action::Restore=>{
+                if action==Action::Copy&&entry.stamp.attributes&ENCRYPTED_FLAG!=0{
+                    return Err(err("Encrypted backup: use Restore original or explicit Windows review."))
+                }
                 if action==Action::Restore&&target_id.volume!=entry.stamp.volume{
                     return Err(err("Restore original requires the same volume. Use Recover copy for another disk."))
                 }
@@ -444,7 +537,7 @@ impl Review{
         };
         Ok(Self{entry,target,action,target_id,peer_stamp})
     }
-    fn execute(&self)->Result<Option<CopyTimeStatus>,String>{
+    fn execute(&self)->Result<Option<CopyMetadata>,String>{
         match self.action{
             Action::Copy=>recover(&self.entry,&self.target,&self.target_id).map(Some),
             Action::Restore=>restore_original(&self.entry,&self.target,&self.target_id).map(|_|None),
@@ -526,11 +619,11 @@ impl Manager{
         if std::thread::Builder::new().name("recovery-operation".into()).spawn(move||{
             let outcome=review.execute();
             let (message,removed)=match outcome{
-                Ok(times)=>(match action{
-                    Action::Copy=>times.unwrap_or(CopyTimeStatus::NotVerified).single_message(),
-                    Action::Restore=>"Original file restored to the reviewed path.",
-                    Action::Cleanup=>"Backup removed. Verified comparison file kept.",
-                }.to_owned(),if action==Action::Copy{None}else{Some(review.entry.path.clone())}),
+                Ok(metadata)=>(match action{
+                    Action::Copy=>metadata.map(CopyMetadata::single_message).unwrap_or_else(||"Copy data verified; metadata unverified. Backup kept.".into()),
+                    Action::Restore=>"Original file restored to the reviewed path.".into(),
+                    Action::Cleanup=>"Backup removed. Verified comparison file kept.".into(),
+                },if action==Action::Copy{None}else{Some(review.entry.path.clone())}),
                 Err(e)=>(e,None),
             };
             *result.lock().unwrap()=Some(Outcome{message:message.clone(),removed});
@@ -560,9 +653,9 @@ impl Manager{
         if std::thread::Builder::new().name("recovery-export".into()).spawn(move||{
             let outcome=plan.execute(&cancel,|n|{progress.store(n,Relaxed);winrust_ui::window::post(hwnd,EXPORT_PROGRESS,0,0);});
             let message=match outcome{
-                Ok(n) if n==total=>format!("{n}/{total} copies verified; timestamp results in export list. Backups kept."),
+                Ok(n) if n==total=>format!("{n}/{total} copies verified; metadata results in export list. Backups kept."),
                 Ok(0)=>"Stopped before any verified copy. Backups kept.".into(),
-                Ok(n)=>format!("Stopped at {n}/{total}; timestamp results in list. Backups kept."),
+                Ok(n)=>format!("Stopped at {n}/{total}; metadata results in list. Backups kept."),
                 Err(e)=>e,
             };
             *result.lock().unwrap()=Some(Outcome{message:message.clone(),removed:None});
@@ -586,7 +679,7 @@ impl Manager{
         }
         y+=12.0;
         for line in ["All reviewed matches are copied to separate new files, with a text mapping list.",
-            "Primary data; creation/modified times where verified. Other metadata not copied.",
+            "Primary data, basic dates/flags; extra streams not copied. Hidden files stay hidden.",
             "No overwrite or removal. Failure stops export; new partial files may remain."]{
             c.text_fit(line,Rect::new(20.0,y,w-40.0,23.0),look::BODY,look::T2,Align::Start);y+=23.0;
         }
@@ -659,7 +752,7 @@ impl App for Manager{
         }else{c.text_fit("Select a file to recover. Plan hints are not proof of completion.",Rect::new(20.0,445.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);}
         field::field_with(c,f,TARGET,Rect::new(20.0,477.0,w-40.0,32.0),&mut self.target,"Full file path, or existing folder for batch copies",&FieldStyle::INPUT);
         c.text_fit("Copy/restore: unused file. Batch: existing folder. Cleanup: comparison file.",Rect::new(20.0,514.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("Copies: primary data + basic times only (no ACL/streams); backups kept.",Rect::new(20.0,537.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Copies: data + basic dates/flags only; no ACL/extra streams. Backups kept.",Rect::new(20.0,537.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&self.status,Rect::new(20.0,562.0,w-40.0,24.0),look::BODY,look::T1,Align::Start);
         button(c,f,CLOSE,Rect::new(20.0,h-38.0,90.0,30.0),if self.working{"Hide"}else{"Close"},Kind::Quiet);
         if self.working&&self.export_total>0&&!self.export_cancel.load(Relaxed){
@@ -827,12 +920,72 @@ mod tests{
         let entry=get_entry(&root,&file);
         let target=d.join("copy.txt");
         let review=Review::capture(entry,target.clone(),Action::Copy).unwrap();
-        assert_eq!(review.execute().unwrap(),Some(CopyTimeStatus::Matched));
+        assert_eq!(review.execute().unwrap().unwrap().times,CopyTimeStatus::Matched);
         assert_eq!(CopyTimes::read(&open_locked(&target).unwrap()),Some(expected));
         assert_eq!(CopyTimes::read(&open_locked(&file).unwrap()),Some(expected));
         assert_eq!(fs::read(&target).unwrap(),b"backup data");
         assert_eq!(fs::read(&file).unwrap(),b"backup data");
         fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn recovery_copy_matches_basic_flags_without_changing_source(){
+        let(d,root,file)=sample("copy-flags");
+        let expected=0x2|0x2000; // hidden + not indexed; archive cleared
+        {
+            let f=OpenOptions::new().read(true).write(true).open(&file).unwrap();
+            assert!(apply_copy_flags(&f,expected));
+        }
+        let source_flags=copy_attributes(&open_locked(&file).unwrap()).unwrap();
+        assert_eq!(source_flags&COPY_FLAGS,expected);
+        let entry=get_entry(&root,&file);
+        let target=d.join("copy.txt");
+        let metadata=Review::capture(entry,target.clone(),Action::Copy).unwrap().execute().unwrap().unwrap();
+        assert!(metadata.flags_matched);
+        assert_eq!(copy_attributes(&open_locked(&target).unwrap()).unwrap()&COPY_FLAGS,expected);
+        assert_eq!(copy_attributes(&open_locked(&file).unwrap()).unwrap(),source_flags);
+        assert_eq!(fs::read(&target).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn recovery_reports_named_streams_not_copied_and_keeps_backup(){
+        let(d,root,file)=sample("copy-streams");
+        fs::write(stream_path(&file),b"additional bytes").unwrap();
+        let entry=get_entry(&root,&file);
+        let source=open_locked(&file).unwrap();
+        assert_eq!(inspect_streams(&source,entry.stamp.size),StreamState::Additional);
+        assert!(!only_primary_stream(&source,entry.stamp.size));
+        drop(source);
+        let target=d.join("copy.txt");
+        let result=Review::capture(entry,target.clone(),Action::Copy).unwrap().execute().unwrap().unwrap();
+        assert_eq!(result.streams,StreamState::Additional);
+        assert!(fs::read(stream_path(&target)).is_err());
+        assert_eq!(fs::read(stream_path(&file)).unwrap(),b"additional bytes");
+        assert_eq!(fs::read(&target).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn encrypted_stamp_blocks_copy_review_and_batch_before_creating_output(){
+        let(d,output,mut items)=export_sample("encrypted-review");
+        items[0].stamp.attributes|=ENCRYPTED_FLAG;
+        let target=output.join("new.txt");
+        assert!(Review::capture(items[0].clone(),target.clone(),Action::Copy).is_err());
+        assert!(ExportPlan::capture(items,output.clone()).is_err());
+        assert!(!target.exists());assert_eq!(fs::read_dir(&output).unwrap().count(),0);
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn malformed_stream_table_never_certifies_primary_only(){
+        let mut buf=[0u8;64];
+        buf[4..8].copy_from_slice(&14u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&7i64.to_le_bytes());
+        buf[24..38].copy_from_slice(&[58,0,58,0,36,0,68,0,65,0,84,0,65,0]);
+        assert_eq!(classify_stream_table(&buf,7),StreamState::PrimaryOnly);
+        assert_eq!(classify_stream_table(&buf[..30],7),StreamState::Unavailable);
+        assert_eq!(classify_stream_table(&buf,8),StreamState::Unavailable);
+        for next in [8u32,39,64,u32::MAX]{
+            buf[0..4].copy_from_slice(&next.to_le_bytes());
+            assert_eq!(classify_stream_table(&buf,7),StreamState::Unavailable);
+        }
     }
     #[test]
     fn timestamp_write_refuses_read_only_handle_and_special_values(){
@@ -1017,7 +1170,7 @@ mod tests{
         for (i,item) in items.iter().enumerate(){
             assert_eq!(fs::read(output.join(export_name(i))).unwrap(),fs::read(&item.path).unwrap());
             assert!(map.contains(&format!("PLANNED {}",export_name(i))));
-            assert!(map.contains(&format!("VERIFIED {} | creation/modified times matched on copy handle",export_name(i))));
+            assert!(map.contains(&format!("VERIFIED {} | creation/modified times matched on copy handle | hidden/archive/not-indexed flags matched | source primary stream only at inspection",export_name(i))));
             let source=CopyTimes::read(&open_locked(&item.path).unwrap()).unwrap();
             assert_eq!(CopyTimes::read(&open_locked(&output.join(export_name(i))).unwrap()),Some(source));
         }
