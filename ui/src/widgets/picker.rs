@@ -107,6 +107,7 @@ pub struct Picker {
     default_ext: &'static str,
     extensions: &'static [&'static str],
     multiple: bool,
+    max_selection: usize,
     page: usize,
     rows: usize,
     pending: Option<Receiver<io::Result<Listing>>>,
@@ -131,7 +132,7 @@ impl Picker {
         if let Some(n) = suggested.and_then(Path::file_name) { name.set_text(&n.to_string_lossy()); }
         Self { mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
-            filter_name: "Text (*.txt)", title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }, default_ext: "txt", extensions: &["txt"], multiple: true,
+            filter_name: "Text (*.txt)", title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }, default_ext: "txt", extensions: &["txt"], multiple: true, max_selection: MAX_SELECTION,
             page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true }
     }
     /// Deterministic, in-memory picture picker for renderers and demo models.
@@ -164,6 +165,11 @@ impl Picker {
     }
     /// A restricted caller must not offer a Shell fallback when it can only accept local folders.
     pub fn local_only(mut self)->Self{self.allow_system=false;self}
+    /// Restricted callers can lower (never raise) the shared multiselect bound.
+    pub fn with_selection_limit(mut self,limit:usize)->Self{
+        self.max_selection=self.max_selection.min(limit.clamp(1,MAX_SELECTION));
+        self
+    }
     pub fn mode(&self)->Mode{self.mode}
     pub fn title(&self) -> &'static str { self.title }
     fn navigate(&mut self, dir: PathBuf, cx: &mut Cx) {
@@ -230,8 +236,8 @@ impl Picker {
         if self.mode == Mode::Folder { return; }
         if self.mode == Mode::Open && self.multiple && ctrl {
             if let Some(at) = self.chosen.iter().position(|&n| n == i) { self.chosen.remove(at); }
-            else if self.chosen.len() < MAX_SELECTION { self.chosen.push(i); }
-            else { self.error = format!("Select at most {MAX_SELECTION} files."); return; }
+            else if self.chosen.len() < self.max_selection { self.chosen.push(i); }
+            else { self.error = format!("Select at most {} files.",self.max_selection); return; }
         } else { self.chosen = vec![i]; }
         if self.chosen.len() == 1 { self.name.set_text(&self.entries[self.chosen[0]].name.to_string_lossy()); }
         else { self.name.set_text(""); }
@@ -243,6 +249,7 @@ impl Picker {
             self.error = "Use Go to navigate to the folder before confirming.".into(); return None;
         }
         if self.mode == Mode::Folder { return Some(Choice::Folder(self.dir.clone())); }
+        if self.chosen.len()>self.max_selection {self.error=format!("Select at most {} files.",self.max_selection);return None;}
         if !self.chosen.is_empty() {
             let paths: Vec<_> = self.chosen.iter().map(|&i| self.dir.join(&self.entries[i].name)).collect();
             return Some(match self.mode {
@@ -369,7 +376,8 @@ impl Picker {
         } else {
             c.text_fit(&self.dir.to_string_lossy(),Rect::new(x+12.0,foot+5.0,w-24.0,30.0),look::BODY,look::T2,Align::Start);
         }
-        let message=if !self.error.is_empty(){&self.error}else if self.mode==Mode::Open && self.multiple {"Ctrl-click to select multiple files."}else{""};
+        let multi_hint=format!("Ctrl-click to select up to {} files.",self.max_selection);
+        let message=if !self.error.is_empty(){self.error.as_str()}else if self.mode==Mode::Open && self.multiple {multi_hint.as_str()}else{""};
         c.text_fit(message,Rect::new(x+12.0,foot+36.0,w-24.0,24.0),Font::new(11.0,400),if self.error.is_empty(){look::T2}else{look::RED},Align::Start);
         if self.allow_system{button(c,f,SYSTEM,Rect::new(x+12.0,y+h-39.0,134.0,30.0),if self.mode==Mode::Folder{"System (pick file)"}else{"System dialog…"},Kind::Quiet);}
         button(c,f,CANCEL,Rect::new(x+w-198.0,y+h-39.0,80.0,30.0),"Cancel",Kind::Quiet);
@@ -460,6 +468,23 @@ mod tests {
         p.select(0,false,&mut cx);p.select(1,true,&mut cx);
         assert_eq!(p.accept(),Some(Choice::Open(vec![dir.join("a.MP4"),dir.join("b.mkv")])));
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn restricted_multiselect_never_accepts_more_than_its_limit(){
+        let mut cx=Cx::default();
+        let mut p=Picker::preview_images("Open files","Pictures",&["jpg","png","txt"],&mut cx).with_selection_limit(2);
+        p.multiple=true;
+        assert_eq!(p.visible.len(),3);
+        p.select(0,false,&mut cx);
+        p.select(1,true,&mut cx);
+        p.select(2,true,&mut cx);
+        assert_eq!(p.chosen.len(),2);
+        assert!(p.error.contains("at most 2"));
+        assert!(matches!(p.accept(),Some(Choice::Open(paths)) if paths.len()==2));
+        p.select(0,true,&mut cx);p.select(2,true,&mut cx);
+        assert_eq!(p.chosen.len(),2);
+        p.chosen.push(0); // even a stale model cannot bypass accept()
+        assert!(p.accept().is_none());
     }
     #[test]
     fn registry_picker_filters_and_defaults_to_reg_extension() {

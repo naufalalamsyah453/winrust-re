@@ -2,7 +2,7 @@
 //! An interrupted copy-out retains a clearly marked partial sibling; it never
 //! attempts pathname deletion or rollback. Copy-in locks the reviewed source.
 use super::{QueueDir,cut_ntfs,destination_free,replace_stamp,replace_stamp_handle,recovery};
-use std::{fs::{File,OpenOptions},io::{Read,Seek,SeekFrom},path::{Path,PathBuf},os::windows::fs::OpenOptionsExt};
+use std::{collections::HashSet,fs::{File,OpenOptions},io::{Read,Seek,SeekFrom},path::{Path,PathBuf},os::windows::fs::OpenOptionsExt};
 use windows_sys::Win32::{Foundation::{GENERIC_READ,GENERIC_WRITE},Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT}};
 
 fn reviewable_text(text:&str)->bool{
@@ -83,6 +83,8 @@ impl Stage{
 
 
 const MAX_IMPORT_DATA:u64=16*1024*1024*1024;
+pub(crate) const MAX_TRANSFER_BATCH:usize=8;
+pub(crate) const MAX_BATCH_BYTES:u64=32*1024*1024*1024;
 
 /// Keep the picker and this admission list aligned. Only a single ordinary
 /// file is admitted, never ADS, encrypted input, reparse points or aliases.
@@ -175,6 +177,48 @@ impl LockedImport{
     }
 }
 impl ImportSource{
+    /// The first bounded batch must come from one actual ordinary parent.
+    /// Refuse duplicate file identities and name/stem collisions before
+    /// requesting a write session, including names a WPD provider might
+    /// expose without extensions.
+    pub(crate) fn validate_batch(sources:&[Self])->Result<u64,String>{
+        let first=sources.first().ok_or("No files selected.")?;
+        if sources.len()>MAX_TRANSFER_BATCH{return Err("Select at most eight files.".into())}
+        let mut identities=HashSet::new();let mut names=HashSet::new();
+        let mut total=0u64;
+        for source in sources{
+            if source.parent!=first.parent||source.size!=source.stamp.size||source.size>MAX_IMPORT_DATA
+                ||!identities.insert((source.stamp.volume,source.stamp.index))||!valid_import_name(&source.name){
+                return Err("Select distinct ordinary files in one local folder.".into())
+            }
+            if sources.len()>1{
+                let name=source.name.to_ascii_lowercase();
+                let stem=Path::new(&name).file_stem().and_then(|s|s.to_str()).filter(|s|valid_leaf(s))
+                    .ok_or("A selected name has an ambiguous stem. Upload that file individually.")?.to_owned();
+                if !names.insert(name)||!names.insert(stem){
+                    return Err("Selected device filenames or stems conflict. Choose different files.".into())
+                }
+            }
+            total=total.checked_add(source.size).ok_or("Batch size overflow.")?;
+            if total>MAX_BATCH_BYTES{return Err("Select at most 32 GiB per batch.".into())}
+        }
+        Ok(total)
+    }
+
+    /// All reviewed files and their actual directory chains stay locked
+    /// through the sequential batch. No device write is attempted until
+    /// the complete lock set, including every reviewed header, succeeds.
+    pub(crate) fn lock_batch(sources:&[Self],mut checkpoint:impl FnMut()->Result<(),String>)->Result<Vec<LockedImport>,String>{
+        Self::validate_batch(sources)?;
+        let mut locked=Vec::with_capacity(sources.len());
+        for source in sources{
+            checkpoint()?;
+            locked.push(source.begin().map_err(|e|format!("{}: {e}",source.path.display()))?);
+        }
+        checkpoint()?;
+        Ok(locked)
+    }
+
     fn open(path:&Path)->Result<(File,Vec<File>,QueueDir,super::ReplaceStamp),String>{
         if !path.to_str().is_some_and(reviewable_text)||protected(path){
             return Err("Choose an ordinary local file with a fully reviewable path.".into())
@@ -279,6 +323,52 @@ mod tests{
         fs::write(&path,b"not a PNG").unwrap();
         assert!(ImportSource::review(&path).is_err());
         assert!(review.begin().is_err());
+    }
+
+    #[test]
+    fn batch_upload_rejects_ambiguous_names_duplicate_identity_and_foreign_parent(){
+        let dir=Scratch::new();
+        let a=dir.0.join("one.txt");fs::write(&a,b"a").unwrap();
+        let b=dir.0.join("two.bin");fs::write(&b,b"bb").unwrap();
+        let same=dir.0.join("one.bin");fs::write(&same,b"other").unwrap();
+        let c=dir.0.join("third.bin");fs::write(&c,b"c").unwrap();
+        let other=dir.0.join("other");fs::create_dir(&other).unwrap();
+        let foreign=other.join("three.txt");fs::write(&foreign,b"c").unwrap();
+        let review=|path:&Path|ImportSource::review(path).unwrap();
+        assert_eq!(ImportSource::validate_batch(&[review(&a),review(&b)]).unwrap(),3);
+        assert!(ImportSource::validate_batch(&[review(&a),review(&a)]).is_err());
+        assert!(ImportSource::validate_batch(&[review(&a),review(&same)]).is_err());
+        assert!(ImportSource::validate_batch(&[review(&a),review(&foreign)]).is_err());
+        assert!(ImportSource::validate_batch(&[]).is_err());
+        // Sparse-looking size fixtures are logical validation only; do not
+        // create huge files on the test runner.
+        let mut first=review(&a);first.size=MAX_IMPORT_DATA;first.stamp.size=MAX_IMPORT_DATA;
+        let mut second=review(&b);second.size=MAX_IMPORT_DATA;second.stamp.size=MAX_IMPORT_DATA;
+        let third=review(&c);
+        assert!(ImportSource::validate_batch(&[first,second,third]).is_err());
+    }
+
+    #[test]
+    fn batch_upload_locks_all_sources_and_drops_earlier_locks_on_refusal(){
+        let dir=Scratch::new();
+        let a=dir.0.join("a.txt");let b=dir.0.join("b.bin");
+        fs::write(&a,b"first").unwrap();fs::write(&b,b"second").unwrap();
+        let reviews=[ImportSource::review(&a).unwrap(),ImportSource::review(&b).unwrap()];
+        let held=ImportSource::lock_batch(&reviews,||Ok(())).unwrap();
+        assert_eq!(held.len(),2);
+        assert!(fs::write(&a,b"external").is_err());
+        assert!(fs::write(&b,b"external").is_err());
+        drop(held);
+        fs::write(&b,b"changed length").unwrap();
+        assert!(ImportSource::lock_batch(&reviews,||Ok(())).is_err());
+        assert_eq!(fs::read(&a).unwrap().as_slice(),b"first");
+        // A failed second lock releases the first, rather than leaving the
+        // application or user's files locked.
+        fs::write(&a,b"available again").unwrap();
+        let fresh=[ImportSource::review(&a).unwrap(),ImportSource::review(&b).unwrap()];
+        let mut calls=0;
+        assert!(ImportSource::lock_batch(&fresh,||{calls+=1;if calls==2{Err("canceled".into())}else{Ok(())}}).is_err());
+        assert!(fs::write(&a,b"not locked").is_ok());
     }
 
     #[test]
