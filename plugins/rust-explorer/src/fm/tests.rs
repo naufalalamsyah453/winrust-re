@@ -1216,6 +1216,18 @@ fn eject_is_asked_of_the_machine_and_the_user_is_told_what_happens() {
 }
 
 #[test]
+fn eject_routes_the_reviewed_fixed_usb_stamp(){
+    let mut t=T::new("folder");
+    let k=t.fm.places.drives.iter().position(|d|d.removable).unwrap();
+    let stamp=crate::eject::RemovalStamp::demo_fixed_usb('E');
+    t.fm.places.drives[k].removal=Some(stamp.clone());
+    t.click(ID_EJECT+k as Id,Button::Left);
+    let root=t.fm.places.drives[k].root.clone();
+    assert_eq!(t.calls(),[format!("{:?}",Do::Eject(root,stamp))]);
+    assert_eq!(t.toasts.len(),1);
+}
+
+#[test]
 fn eject_refuses_an_unidentified_removable_volume(){
     let mut t=T::new("folder");
     let k=t.fm.places.drives.iter().position(|d|d.removable).unwrap();
@@ -1226,7 +1238,7 @@ fn eject_refuses_an_unidentified_removable_volume(){
 }
 
 #[test]
-fn eject_never_runs_for_a_fixed_disk_or_right_click() {
+fn eject_never_runs_for_an_ordinary_fixed_disk_or_right_click() {
     let mut t=T::new("folder");
     let fixed=t.fm.places.drives.iter().position(|d|!d.removable).unwrap();
     let removable=t.fm.places.drives.iter().position(|d|d.removable).unwrap();

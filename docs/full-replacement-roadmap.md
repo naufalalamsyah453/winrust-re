@@ -119,8 +119,16 @@ volume GUID/disk number, checks visible local disk identities and Windows disk
 twice, rejects stale/missing stamps and unknown or same-device other drive letters.
 Reserve the shared scheduler slot from request admission through worker exit,
 including spawn failure, so Explorer transfers/recovery/eject cannot race.
-Three new tests plus extended scheduler/route regressions; CI pending. Next:
-inspect CI, continue fixed USB/multi-volume consent and remaining P0 code.
+Three new tests plus extended scheduler/route regressions; Windows CI passed
+[50582123948](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50582123948),
+publish skipped. Fixed USB follow-up: classify only a matching physical disk
+with a complete USB bus descriptor and exclude the Windows disk. Freeze class
+with GUID/disk number; enumerate volume GUIDs and disk extents twice before
+eject, including letterless volumes. Require one selected extent and a
+known Windows volume; refuse siblings, ambiguous or unavailable topology,
+bounded-enumeration overflow and changed identity. Five new regression tests;
+CI pending. Next: inspect this CI, continue explicit multi-volume review/consent
+and remaining P0 code.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1102,10 +1110,18 @@ Run one CI at a time; preserve the acceptance matrix below.
   visible drive-letter topology checks, reject unknown local disks and other
   visible volumes on the same disk. Exclusive shared admission slot prevents
   transfers/recovery/another eject while Windows processes removal; release on
-  all worker exits and spawn failure. Checks still only cover visible drive letters;
-  they are not atomic with PnP or external processes. Fixed USB disks, mount-only
-  volumes and multi-volume selection/review remain unimplemented. Three new
-  regressions plus strengthened scheduler/route tests; Windows CI pending.
+  all worker exits and spawn failure. Three regressions plus strengthened scheduler/route
+  tests; Windows CI passed (50582123948). Fixed USB single-volume increment uses
+  the physical disk's verified USB bus descriptor, excludes the Windows disk,
+  and includes the class in the reviewed stamp. Double-check volume GUID
+  enumeration and bounded disk extents, including volumes without a drive letter;
+  refuse unknown/incomplete enumeration, sibling volumes and spanned selected
+  volumes. Five new tests; CI pending. Removable-media path still has the initial
+  visible-letter checks only. Multi-volume review and consent, unmounted partition
+  coverage and broader device compatibility remain open. USB bridges reporting other
+  bus types or volumes that cannot be queried without elevation are conservatively
+  refused. Checks are not atomic with PnP or external processes; PnP veto stays
+  authoritative.
   Owner runs physical USB and veto/in-use tests after release.
 - [ ] Open/save/select-folder dialog integrations for supported applications.
   Shared themed filesystem picker (Open, Save, Folder modes) is introduced;

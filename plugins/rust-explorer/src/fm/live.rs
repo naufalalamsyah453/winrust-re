@@ -574,7 +574,8 @@ fn drives() -> Vec<DriveInfo> {
             let (name, fs) = if ok != 0 { (crate::wstr(label.as_ptr()), crate::wstr(fs.as_ptr())) } else { (String::new(), String::new()) };
             let (mut free, mut total) = (0u64, 0u64);
             let cap = GetDiskFreeSpaceExW(rootw.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) != 0 && total > 0;
-            let removable = ty == 2;
+            let removal=crate::eject::capture(std::path::Path::new(&root));
+            let removable = ty == 2 || removal.is_some();
             // a fixed disk is a hard disk when its volume says seeking costs time (the copier asks the same), else a flash disk
             let kind = if removable { DriveKind::Usb } else if crate::jobs::seek_penalty(std::path::Path::new(&root)) { DriveKind::Hdd } else { DriveKind::Ssd };
             let base =if !name.is_empty() {
@@ -584,7 +585,6 @@ fn drives() -> Vec<DriveInfo> {
             } else {
                 t!("Локальный диск", "Local Disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘").into()
             };
-            let removal=if removable{crate::eject::capture(std::path::Path::new(&root))}else{None};
             out.push(DriveInfo {
                 root: PathBuf::from(root),
                 label: format!("{base} ({letter}:)"),
