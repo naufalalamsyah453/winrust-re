@@ -46,6 +46,81 @@ fn parent_stamp(path:&Path)->io::Result<ParentStamp>{
     Ok(ParentStamp{volume:i.dwVolumeSerialNumber,index,created:(u64::from(i.ftCreationTime.dwHighDateTime)<<32)|u64::from(i.ftCreationTime.dwLowDateTime)})
 }
 
+/// Explicitly reviewed new directory on an ordinary local fixed drive.
+/// Keep the parent chain locked against rename/reparse substitution while
+/// creating the directory; never merge with or delete existing paths.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct FolderTarget{parent:PathBuf,canonical:PathBuf,stamp:ParentStamp,path:PathBuf}
+fn safe_folder_leaf(name:&str)->bool{
+    if name.is_empty()||name.encode_utf16().count()>180||name.ends_with(['.',' '])||name.chars().any(|c|
+        c.is_control()||matches!(c,'\\'|'/'|':'|'*'|'?'|'"'|'<'|'>'|'|'|'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return false}
+    let stem=name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    !matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$"|"$RECYCLE")&&!name.eq_ignore_ascii_case("$Recycle.Bin")&&!name.eq_ignore_ascii_case("System Volume Information")
+        &&!["COM","LPT"].iter().any(|p|stem.strip_prefix(*p).is_some_and(|s|matches!(s,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")))
+}
+fn parent_chain(path:&Path)->io::Result<Vec<File>>{
+    use std::{path::{Component,Prefix},os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
+    let Some(Component::Prefix(prefix))=path.components().next()else{return Err(io::Error::other("Choose a local fixed drive."))};
+    let letter=match prefix.kind(){Prefix::Disk(letter)|Prefix::VerbatimDisk(letter)=>letter,_=>return Err(io::Error::other("Choose a local fixed drive."))};
+    if !path.is_absolute()||!letter.is_ascii_alphabetic()||unsafe{GetDriveTypeW(crate::wide(&format!("{}:\\",letter as char)).as_ptr())}!=3
+        ||!path.components().all(|c|match c{Component::Prefix(_)|Component::RootDir=>true,Component::Normal(n)=>n.to_str().is_some_and(safe_folder_leaf),_=>false}){
+        return Err(io::Error::other("Choose a reviewable ordinary local fixed-drive folder."))
+    }
+    let mut locks=Vec::new();
+    let chain=path.ancestors().filter(|p|p.is_absolute()).collect::<Vec<_>>();
+    for dir in chain.into_iter().rev(){
+        let f=OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(dir)?;
+        let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+        if unsafe{GetFileInformationByHandle(f.as_raw_handle().cast(),&mut i)}==0||i.dwFileAttributes&16==0||i.dwFileAttributes&0x400!=0{
+            return Err(io::Error::other("Folder path contains a link or unverifiable directory."))
+        }
+        locks.push(f);
+    }
+    Ok(locks)
+}
+fn folder_free(path:&Path)->io::Result<()>{
+    match std::fs::symlink_metadata(path){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+        Err(e)=>Err(e),
+        Ok(_)=>Err(io::Error::other("A file or folder with this name already exists.")),
+    }
+}
+impl FolderTarget{
+    pub fn path(&self)->&Path{&self.path}
+    pub fn capture(parent:&Path,name:&str)->io::Result<Self>{
+        if !safe_folder_leaf(name){return Err(io::Error::other("Enter a safe folder name, not a path."))}
+        let _locks=parent_chain(parent)?;
+        let stamp=parent_stamp(parent)?;
+        let canonical=std::fs::canonicalize(parent)?;
+        if parent_stamp(&canonical)?!=stamp{return Err(io::Error::other("Destination folder identity changed."))}
+        let path=parent.join(name);
+        folder_free(&path)?;
+        Ok(Self{parent:parent.to_owned(),canonical,stamp,path})
+    }
+    pub fn create(self)->io::Result<PathBuf>{
+        let _locks=parent_chain(&self.parent)?;
+        if parent_stamp(&self.parent)?!=self.stamp||std::fs::canonicalize(&self.parent)?!=self.canonical{
+            return Err(io::Error::other("Destination folder changed after review. Nothing created."))
+        }
+        folder_free(&self.path)?;
+        std::fs::create_dir(&self.path)?;
+        let confirmed=(||->io::Result<()>{
+            let _child_locks=parent_chain(&self.path)?;
+            let child=parent_stamp(&self.path)?;
+            if child.volume!=self.stamp.volume||child.index==self.stamp.index
+                ||std::fs::canonicalize(&self.path)?!=self.canonical.join(self.path.file_name().ok_or_else(||io::Error::other("Missing folder name"))?)
+                ||std::fs::read_dir(&self.path)?.next().is_some(){
+                return Err(io::Error::other("The new directory identity or empty state could not be verified."))
+            }
+            Ok(())
+        })();
+        confirmed.map_err(|e|io::Error::other(format!("{e} Inspect {}; no automatic retry or deletion.",self.path.display())))?;
+        Ok(self.path)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetStamp { volume: u32, index: u64, size: u64, write: u64, created: u64 }
 
@@ -167,4 +242,35 @@ fn write_existing(f: &mut File, old: &[u8], data: &[u8]) -> io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+    #[test]
+    fn folder_leaf_rejects_aliases_paths_and_hidden_direction_changes(){
+        for name in ["","..",".","CON.txt","LPT¹","COM9.foo","bad.","bad ","a:b","a/b",r"a\b","$Recycle.Bin","System Volume Information","a\u{202e}b","a\0b"]{
+            assert!(!safe_folder_leaf(name),"{name:?}");
+        }
+        for name in ["New folder","Folder 2","Proyek café","写真"]{assert!(safe_folder_leaf(name),"{name}");}
+    }
+    #[test]
+    fn folder_review_does_not_create_and_never_replaces_a_late_arrival(){
+        let dir=std::env::temp_dir().join(format!("wr-folder-review-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let review=FolderTarget::capture(&dir,"fresh").unwrap();
+        assert!(!review.path().exists());
+        drop(review);
+        assert!(!dir.join("fresh").exists());
+        let review=FolderTarget::capture(&dir,"fresh").unwrap();
+        std::fs::write(dir.join("fresh"),b"late").unwrap();
+        assert!(review.create().is_err());
+        assert_eq!(std::fs::read(dir.join("fresh")).unwrap(),b"late");
+        let review=FolderTarget::capture(&dir,"created").unwrap();
+        assert_eq!(review.create().unwrap(),dir.join("created"));
+        assert!(dir.join("created").is_dir());
+        assert!(FolderTarget::capture(&dir,"created").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -1,5 +1,6 @@
 //! Shared themed filesystem picker, drawn in the caller's existing window.
-//! No shell namespace hooks, process-wide association changes or file writes.
+//! No shell namespace hooks or process-wide association changes. Save and
+//! opt-in destination pickers can explicitly review and create one folder.
 use std::{
     fs, io,
     path::{Component, Path, PathBuf, Prefix},
@@ -23,6 +24,11 @@ const NEXT: Id = 239;
 const ACCEPT: Id = 240;
 const CANCEL: Id = 241;
 const SYSTEM: Id = 242;
+const NEW_FOLDER: Id = 243;
+const FOLDER_NAME: Id = 244;
+const FOLDER_REVIEW: Id = 246;
+const FOLDER_CANCEL: Id = 247;
+const FOLDER_CREATE: Id = 248;
 const FIRST: Id = 250;
 const MAX_ENTRIES: usize = 8192;
 const MAX_SELECTION: usize = 64;
@@ -117,6 +123,12 @@ pub struct Picker {
     // The render/demo harness can use an in-memory picture listing without reading the real filesystem.
     preview: bool,
     allow_system: bool,
+    allow_new_folder:bool,
+    folder_name:Option<TextField>,
+    folder_review:Option<winrust_common::guarded_save::FolderTarget>,
+    folder_capture:Option<Receiver<io::Result<winrust_common::guarded_save::FolderTarget>>>,
+    folder_create:Option<Receiver<io::Result<PathBuf>>>,
+    folder_fitted:bool,
 }
 impl Picker {
     pub fn new(mode: Mode, near: Option<&Path>, suggested: Option<&Path>, cx: &mut Cx) -> Self {
@@ -133,7 +145,7 @@ impl Picker {
         Self { mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
             filter_name: "Text (*.txt)", title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }, default_ext: "txt", extensions: &["txt"], multiple: true, max_selection: MAX_SELECTION,
-            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true }
+            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false }
     }
     /// Deterministic, in-memory picture picker for renderers and demo models.
     /// Never starts a scan or checks files on the machine, even when navigating.
@@ -176,6 +188,10 @@ impl Picker {
         self.max_selection=self.max_selection.min(limit.clamp(1,MAX_SELECTION));
         self
     }
+    /// Enable reviewed creation only when this picker selects a destination.
+    pub fn with_new_folder(mut self)->Self{if self.mode!=Mode::Open{self.allow_new_folder=true;}self}
+    fn folder_active(&self)->bool{self.folder_name.is_some()||self.folder_review.is_some()||self.folder_capture.is_some()||self.folder_create.is_some()}
+    fn can_new_folder(&self)->bool{self.allow_new_folder&&!self.preview&&self.ready&&!self.loading()&&self.address.text.as_str()==self.dir.to_string_lossy().as_ref()}
     pub fn mode(&self)->Mode{self.mode}
     pub fn title(&self) -> &'static str { self.title }
     fn navigate(&mut self, dir: PathBuf, cx: &mut Cx) {
@@ -205,8 +221,24 @@ impl Picker {
         cx.invalidate();
     }
     /// Caller keeps the wake timer armed until the scan has finished.
-    pub fn loading(&self) -> bool { self.pending.is_some() }
+    pub fn loading(&self) -> bool { self.pending.is_some()||self.folder_capture.is_some()||self.folder_create.is_some() }
     pub fn poll(&mut self, cx: &mut Cx) {
+        if let Some(rx)=&self.folder_capture{
+            match rx.try_recv(){
+                Ok(result)=>{self.folder_capture=None;match result{Ok(target)=>{self.folder_review=Some(target);self.folder_fitted=false;cx.focus(FOLDER_CANCEL);},Err(e)=>{self.error=format!("Cannot review new folder: {e}");cx.focus(FOLDER_NAME);}}cx.invalidate();}
+                Err(TryRecvError::Disconnected)=>{self.folder_capture=None;self.error="Folder review stopped.".into();cx.focus(FOLDER_NAME);cx.invalidate();}
+                Err(TryRecvError::Empty)=>{}
+            }
+            return
+        }
+        if let Some(rx)=&self.folder_create{
+            match rx.try_recv(){
+                Ok(result)=>{self.folder_create=None;self.folder_review=None;self.folder_name=None;self.folder_fitted=false;match result{Ok(path)=>{self.navigate(path,cx);cx.focus(if self.mode==Mode::Save{NAME}else{ADDRESS});},Err(e)=>{self.error=format!("Cannot confirm new folder: {e}");cx.focus(ADDRESS);}}cx.invalidate();}
+                Err(TryRecvError::Disconnected)=>{self.folder_create=None;self.folder_review=None;self.folder_name=None;self.folder_fitted=false;self.error="Folder creation worker stopped. Inspect the current directory before retrying.".into();cx.invalidate();}
+                Err(TryRecvError::Empty)=>{}
+            }
+            return
+        }
         let Some(rx) = &self.pending else { return };
         let result = match rx.try_recv() {
             Ok(r) => r,
@@ -250,6 +282,7 @@ impl Picker {
         self.error.clear();
     }
     fn accept(&mut self) -> Option<Choice> {
+        if self.folder_active(){return None}
         if !self.ready { self.error = "Choose a readable folder first.".into(); return None; }
         if self.address.text.as_str() != self.dir.to_string_lossy().as_ref() {
             self.error = "Use Go to navigate to the folder before confirming.".into(); return None;
@@ -278,7 +311,34 @@ impl Picker {
             Mode::Folder => unreachable!(),
         })
     }
+    fn begin_folder(&mut self,cx:&mut Cx){
+        if !self.can_new_folder()||self.folder_active(){return}
+        self.error.clear();self.folder_name=Some(TextField::new());self.folder_fitted=false;cx.focus(FOLDER_NAME);cx.invalidate();
+    }
+    fn review_folder(&mut self,cx:&mut Cx){
+        if self.preview||!self.allow_new_folder||self.folder_review.is_some()||self.folder_capture.is_some()||self.folder_create.is_some(){return}
+        let Some(name)=self.folder_name.as_ref().map(|field|field.text.clone())else{return};
+        if !valid_leaf(&name){self.error="Enter a valid folder name, not a path.".into();cx.invalidate();return}
+        let parent=self.dir.clone();let(tx,rx)=mpsc::channel();
+        self.error.clear();
+        if std::thread::Builder::new().name("winrust-folder-review".into()).spawn(move||{let _=tx.send(winrust_common::guarded_save::FolderTarget::capture(&parent,&name));}).is_ok(){self.folder_capture=Some(rx);cx.wake_in(50);}
+        else{self.error="Could not start folder review.".into();}
+        cx.invalidate();
+    }
+    fn create_folder(&mut self,cx:&mut Cx){
+        if self.preview||!self.allow_new_folder||!self.folder_fitted||self.folder_create.is_some(){return}
+        let Some(target)=self.folder_review.take()else{return};
+        self.folder_fitted=false;let(tx,rx)=mpsc::channel();
+        if std::thread::Builder::new().name("winrust-folder-create".into()).spawn(move||{let _=tx.send(target.create());}).is_ok(){self.folder_create=Some(rx);cx.wake_in(50);}
+        else{self.error="Could not start directory creation.".into();self.folder_name=None;cx.focus(ADDRESS);}
+        cx.invalidate();
+    }
+    fn cancel_folder(&mut self,cx:&mut Cx){
+        if self.folder_create.is_some(){return}
+        self.folder_name=None;self.folder_review=None;self.folder_capture=None;self.folder_fitted=false;self.error.clear();cx.focus(ADDRESS);cx.invalidate();
+    }
     fn field(&mut self, id: Id) -> Option<&mut TextField> {
+        if self.folder_active(){return if id==FOLDER_NAME&&self.folder_review.is_none()&&self.folder_capture.is_none()&&self.folder_create.is_none(){self.folder_name.as_mut()}else{None}}
         match id { ADDRESS => Some(&mut self.address), NAME if self.mode != Mode::Folder => Some(&mut self.name), _ => None }
     }
     pub fn down(&mut self, id: Id, x: f32, cx: &mut Cx) {
@@ -297,7 +357,12 @@ impl Picker {
     }
     pub fn click(&mut self, id: Id, b: Button, cx: &mut Cx) -> Option<Choice> {
         if b != Button::Left { return None; }
+        if self.folder_active(){
+            match id{FOLDER_CANCEL=>self.cancel_folder(cx),FOLDER_REVIEW if self.folder_review.is_none()=>self.review_folder(cx),FOLDER_CREATE=>self.create_folder(cx),_=>{}}
+            return None
+        }
         let result = match id {
+            NEW_FOLDER=>{self.begin_folder(cx);None},
             CANCEL => Some(Choice::Cancel),
             SYSTEM if self.allow_system => Some(Choice::System),
             GO => { self.navigate(PathBuf::from(self.address.text.trim()), cx); None }
@@ -319,6 +384,13 @@ impl Picker {
         result
     }
     pub fn key(&mut self, vk: u32, mods: Mods, cx: &mut Cx) -> (bool, Option<Choice>) {
+        if self.folder_active(){
+            if vk==0x1b{self.cancel_folder(cx);return (true,None)}
+            if cx.focus==Some(FOLDER_NAME){if let Some(field)=self.field(FOLDER_NAME){let ev=field::key(field,cx,vk,mods,now_ms());if ev==Ev::Enter{self.review_folder(cx);}cx.invalidate();return (ev.used(),None)}}
+            if vk==0x0d&&self.folder_review.is_some(){if cx.focus==Some(FOLDER_CREATE){self.create_folder(cx)}else if cx.focus==Some(FOLDER_CANCEL){self.cancel_folder(cx)}return (true,None)}
+            if self.folder_capture.is_some()||self.folder_create.is_some(){return (true,None)}
+            return (false,None)
+        }
         if vk == 0x1b { return (true, Some(Choice::Cancel)); }
         if let Some(id) = cx.focus {
             if let Some(f) = self.field(id) {
@@ -335,6 +407,7 @@ impl Picker {
         (false, None)
     }
     pub fn wheel(&mut self, dy: f32, cx: &mut Cx) {
+        if self.folder_active(){return}
         if dy > 0.0 { self.page = self.page.saturating_sub(1); }
         if dy < 0.0 { self.page = (self.page + 1).min(self.pages() - 1); }
         cx.invalidate();
@@ -344,7 +417,29 @@ impl Picker {
     pub fn draw(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, area: Rect) {
         let (x, y, w, h) = (area.x, area.y, area.w, area.h);
         c.fill(area, 0.0, look::WELL);
-        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-32.0,30.0), Font::new(20.0,600),look::T1,Align::Start);
+        if self.folder_active(){
+            c.text_fit("New folder",Rect::new(x+16.0,y+4.0,w-32.0,30.0),Font::new(20.0,600),look::T1,Align::Start);
+            if self.folder_create.is_some()||self.folder_capture.is_some(){
+                c.text_fit(if self.folder_create.is_some(){"Creating and verifying the new folder…"}else{"Checking the destination folder…"},Rect::new(x+16.0,y+52.0,w-32.0,36.0),look::BODY,look::T1,Align::Start);
+            }else if let Some(target)=&self.folder_review{
+                let value=target.path().display().to_string();let font=Font::new(13.0,400);
+                self.folder_fitted=w>=300.0&&h>=210.0&&c.measure(&value,font)<=w-32.0;
+                c.text_fit("Create this exact new directory:",Rect::new(x+16.0,y+52.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+                c.text_fit(&value,Rect::new(x+16.0,y+80.0,w-32.0,36.0),font,look::T1,Align::Start);
+                c.text_fit(if self.folder_fitted{"Existing files or folders are never replaced."}else{"Enlarge the window to review the complete path."},Rect::new(x+16.0,y+120.0,w-32.0,24.0),look::BODY,look::T2,Align::Start);
+                if self.folder_fitted{button(c,f,FOLDER_CREATE,Rect::new(x+w-124.0,y+h-39.0,112.0,30.0),"Create folder",Kind::Accent);}
+            }else if let Some(name)=self.folder_name.as_mut(){
+                c.text_fit(&self.dir.to_string_lossy(),Rect::new(x+16.0,y+44.0,w-32.0,30.0),look::BODY,look::T2,Align::Start);
+                field::field(c,f,FOLDER_NAME,Rect::new(x+16.0,y+80.0,w-32.0,34.0),name,"Folder name");
+                c.text_fit(&self.error,Rect::new(x+16.0,y+120.0,w-32.0,26.0),look::BODY,look::RED,Align::Start);
+                if h>=210.0{button(c,f,FOLDER_REVIEW,Rect::new(x+w-124.0,y+h-39.0,112.0,30.0),"Review",Kind::Accent);}
+            }
+            if self.folder_create.is_none(){button(c,f,FOLDER_CANCEL,Rect::new(x+12.0,y+h-39.0,80.0,30.0),"Cancel",Kind::Quiet);}
+            return
+        }
+        let create=self.can_new_folder();
+        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{140.0}else{32.0},30.0), Font::new(20.0,600),look::T1,Align::Start);
+        if create{button(c,f,NEW_FOLDER,Rect::new(x+w-122.0,y+4.0,110.0,30.0),"New folder",Kind::Quiet);}
         button(c,f,HOME,Rect::new(x+12.0,y+40.0,62.0,30.0),"Home",Kind::Quiet);
         button(c,f,UP,Rect::new(x+80.0,y+40.0,46.0,30.0),"Up",Kind::Quiet);
         field::field(c,f,ADDRESS,Rect::new(x+132.0,y+40.0,w-202.0,30.0),&mut self.address,"Folder path");
@@ -551,4 +646,32 @@ fn restricted_picker_refuses_the_system_fallback_command(){
     let mut cx=Cx::default();
     let mut picker=Picker::preview_images("Test","Images",&["jpg"],&mut cx).local_only();
     assert!(picker.click(SYSTEM,Button::Left,&mut cx).is_none());
+}
+
+
+#[cfg(test)]
+#[test]
+fn folder_creation_is_opt_in_and_modal_without_touching_disk(){
+    let mut cx=Cx::default();
+    let dir=PathBuf::from(r"C:\Example");
+    let make=|mode|{let mut p=Picker::blank(mode,dir.clone(),None);p.ready=true;p.address.set_text(&dir.to_string_lossy());p};
+    let mut open=make(Mode::Open).with_new_folder();
+    assert!(open.click(NEW_FOLDER,Button::Left,&mut cx).is_none());
+    assert!(!open.folder_active());
+    let mut folder=make(Mode::Folder);
+    assert!(!folder.can_new_folder());
+    folder=folder.with_new_folder();
+    assert!(folder.can_new_folder());
+    let mut save=make(Mode::Save);
+    assert!(save.can_new_folder());
+    assert!(save.click(NEW_FOLDER,Button::Left,&mut cx).is_none());
+    assert!(save.folder_active());
+    assert!(save.accept().is_none());
+    assert!(save.click(ACCEPT,Button::Left,&mut cx).is_none());
+    assert!(save.click(FOLDER_CREATE,Button::Left,&mut cx).is_none());
+    assert!(save.folder_create.is_none());
+    assert_eq!(save.key(0x1b,Mods::default(),&mut cx),(true,None));
+    assert!(!save.folder_active());
+    save.preview=true;
+    assert!(!save.can_new_folder());
 }

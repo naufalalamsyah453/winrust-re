@@ -1498,7 +1498,7 @@ impl DeviceDialog{
                 ||indices.len()==1&&!self.selecting&&!self.snapshot.partial&&!self.snapshot.trail.is_empty()&&r.kind==ObjectKind::Folder&&r.folder_copyable)){return}
         self.pick_import=None;self.pick_source=Some((self.snapshot.revision,indices,tree));
         let near=self.near.as_ref().map(|p|p.join("placeholder"));
-        self.picker=Some(Picker::folder_with_title(near.as_deref(),if tree{"Select parent for a new local folder tree"}else{"Select local destination folder"},cx).local_only());
+        self.picker=Some(Picker::folder_with_title(near.as_deref(),if tree{"Select parent for a new local folder tree"}else{"Select local destination folder"},cx).local_only().with_new_folder());
         cx.invalidate();
     }
     fn choose_upload(&mut self,cx:&mut Cx,mode:ImportChoice){
