@@ -120,11 +120,11 @@ fn source_stamp(v:&IPortableDeviceValues,id:&[u16],parent:&[u16])->Option<Source
 }
 
 #[derive(Clone,Debug)]
-struct Entry{id:Vec<u16>,name:String,kind:ObjectKind,size:Option<u64>,copy:Option<SourceStamp>,collision_names:Option<Vec<String>>}
+struct Entry{id:Vec<u16>,name:String,kind:ObjectKind,size:Option<u64>,copy:Option<SourceStamp>,folder:Option<UploadFolder>,collision_names:Option<Vec<String>>}
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct DisplayRow{name:String,kind:ObjectKind,size:Option<u64>,copyable:bool,batchable:bool}
+struct DisplayRow{name:String,kind:ObjectKind,size:Option<u64>,copyable:bool,batchable:bool,folder_copyable:bool}
 impl From<&Entry> for DisplayRow{
-    fn from(e:&Entry)->Self{Self{name:e.name.clone(),kind:e.kind.clone(),size:e.copy.as_ref().map(|s|s.size).or(e.size),copyable:e.copy.is_some(),batchable:e.copy.as_ref().is_some_and(|s|s.name.is_ascii())}}
+    fn from(e:&Entry)->Self{Self{name:e.name.clone(),kind:e.kind.clone(),size:e.copy.as_ref().map(|s|s.size).or(e.size),copyable:e.copy.is_some(),batchable:e.copy.as_ref().is_some_and(|s|s.name.is_ascii()),folder_copyable:e.folder.as_ref().is_some_and(|f|f.name.is_ascii()&&f.name==e.name)}}
 }
 // The provider's shortened display labels are not sufficient to rule out
 // collisions. Refuse a folder containing unknown or non-ASCII sibling names
@@ -142,6 +142,26 @@ fn exact_names(kind:&ObjectKind,original:Option<&[u16]>,label:Option<&[u16]>)->O
 struct Catalog{entries:Vec<Entry>,partial:bool}
 impl Catalog{
     fn empty()->Self{Self{entries:Vec::new(),partial:false}}
+    // A folder copy must represent every immediate child, never a silently
+    // filtered subset. Nested folders, empty/partial or oversized catalogs
+    // and unsupported children are refused before any local file is created.
+    fn flat_sources(&self,folder:&UploadFolder)->WpdResult<Vec<SourceStamp>>{
+        if self.partial||self.entries.is_empty()||self.entries.len()>MAX_TRANSFER_BATCH{
+            return Err("Copy contents requires a complete, nonempty folder of at most eight files.".into())
+        }
+        let mut sources=Vec::with_capacity(self.entries.len());
+        for entry in &self.entries{
+            let source=entry.copy.as_ref().filter(|s|entry.kind==ObjectKind::File&&s.id==entry.id
+                &&s.parent==folder.id&&s.persistent!=folder.persistent&&s.name.is_ascii())
+                .ok_or("Folder contains a nested folder or an unsupported, ambiguous or unverifiable item. Nothing copied.")?;
+            sources.push(source.clone());
+        }
+        validate_copy_sources(&sources)?;
+        // Provider enumeration order is not identity. Canonicalize by opaque ID
+        // so a reordered but otherwise identical complete listing is accepted.
+        sources.sort_by(|a,b|a.id.cmp(&b.id));
+        Ok(sources)
+    }
     fn require_confirmed(&self,confirmed:&[SourceStamp])->WpdResult<()>{
         if self.partial&&!confirmed.is_empty(){return Err("The device no longer reports a complete list of prior uploads.".into())}
         for expected in confirmed{
@@ -186,13 +206,23 @@ fn discover()->WpdResult<Catalog>{
         let title=if ok&&len as usize<=name.len(){
             name.iter().position(|&c|c==0).map(|n|display_name(&name[..n],"Unnamed portable device")).unwrap_or_else(||"Unnamed portable device".into())
         }else{"Unnamed portable device".into()};
-        entries.push(Entry{id,name:title,kind:ObjectKind::Device,size:None,copy:None,collision_names:None});
+        entries.push(Entry{id,name:title,kind:ObjectKind::Device,size:None,copy:None,folder:None,collision_names:None});
     }
     Ok(Catalog{entries,partial:false})
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct UploadFolder{id:Vec<u16>,parent:Vec<u16>,persistent:Vec<u16>,name:String}
+
+fn verified_folder(v:&IPortableDeviceValues,id:&[u16],parent:&[u16])->Option<UploadFolder>{
+    if !valid_id(id)||!valid_id(parent)||id==parent||property_string(v,&WPD_OBJECT_ID).as_deref()!=Some(id)
+        ||property_string(v,&WPD_OBJECT_PARENT_ID).as_deref()!=Some(parent)
+        ||unsafe{v.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE)}.ok()!=Some(WPD_CONTENT_TYPE_FOLDER){return None}
+    let persistent=property_string(v,&WPD_OBJECT_PERSISTENT_UNIQUE_ID)?;
+    let name=String::from_utf16(&property_string(v,&WPD_OBJECT_NAME)?).ok()?;
+    if !valid_leaf(&name){return None}
+    Some(UploadFolder{id:id.to_vec(),parent:parent.to_vec(),persistent,name})
+}
 
 // WPD media content/format IDs are chosen from the reviewed signature,
 // not guessed by the provider. PDF/ZIP remain generic primary-data files.
@@ -275,9 +305,10 @@ impl Device{
         Ok(ResourceReader{stream:stream.ok_or("No file data stream was returned.")?,_resources:resources})
     }
 
-    fn copy_out(&self,plan:&CopyItem,p:&TransferProgress)->WpdResult<String>{
+    fn copy_out(&self,plan:&CopyItem,folder:Option<&FolderExport>,p:&TransferProgress)->WpdResult<String>{
         p.check()?;
         p.verifying.store(false,Ordering::Release);
+        if let Some(folder)=folder{self.check_flat_folder(folder)?;}
         self.check_source(&plan.source)?;
         let mut reader=self.resource(&plan.source)?;
         p.check()?;
@@ -294,6 +325,7 @@ impl Device{
             verify_exact(&mut second,&mut stage.file,plan.source.size,p)?;
             drop(second);
             self.check_source(&plan.source)?;
+            if let Some(folder)=folder{self.check_flat_folder(folder)?;}
             p.begin_finalize()?;
             Ok(())
         })();
@@ -312,16 +344,18 @@ impl Device{
         }
         let idw=nul(id);
         let values=api(unsafe{properties.GetValues(PCWSTR(idw.as_ptr()),&keys)},"Recheck destination folder")?;
-        if property_string(&values,&WPD_OBJECT_ID).as_deref()!=Some(id)
-            ||property_string(&values,&WPD_OBJECT_PARENT_ID).as_deref()!=Some(parent)
-            ||unsafe{values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE)}.ok()!=Some(WPD_CONTENT_TYPE_FOLDER){
-            return Err("The destination is not the reviewed ordinary device folder.".into())
+        verified_folder(&values,id,parent).ok_or_else(||"Cannot verify the ordinary device folder's exact identity, name or parent.".into())
+    }
+
+    fn check_flat_folder(&self,reviewed:&FolderExport)->WpdResult<()>{
+        if self.upload_folder(&reviewed.folder.id,&reviewed.folder.parent)?!=reviewed.folder{
+            return Err("The reviewed source folder changed. Review again.".into())
         }
-        let persistent=property_string(&values,&WPD_OBJECT_PERSISTENT_UNIQUE_ID).ok_or("Cannot verify the destination folder's persistent identity.")?;
-        let name=String::from_utf16(&property_string(&values,&WPD_OBJECT_NAME).ok_or("Cannot identify destination folder name.")?)
-            .map_err(|_|"Invalid destination folder name.")?;
-        if !valid_leaf(&name){return Err("The destination folder name cannot be fully reviewed.".into())}
-        Ok(UploadFolder{id:id.to_vec(),parent:parent.to_vec(),persistent,name})
+        reviewed.check_catalog(&self.children(&reviewed.folder.id)?)?;
+        if self.upload_folder(&reviewed.folder.id,&reviewed.folder.parent)?!=reviewed.folder{
+            return Err("The reviewed source folder changed during enumeration. Review again.".into())
+        }
+        Ok(())
     }
 
     fn upload_preflight(&self,folder:&UploadFolder,name:&str)->WpdResult<Catalog>{
@@ -472,7 +506,8 @@ impl Device{
                 let name=original.or(label).map(|name|display_name(&name,"Unnamed object")).unwrap_or_else(||"Unnamed object".into());
                 let size=if kind==ObjectKind::File{unsafe{v.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE)}.ok()}else{None};
                 let copy=if kind==ObjectKind::File{source_stamp(&v,&id,parent)}else{None};
-                out.entries.push(Entry{id,name,kind,size,copy,collision_names});
+                let folder=if kind==ObjectKind::Folder{verified_folder(&v,&id,parent)}else{None};
+                out.entries.push(Entry{id,name,kind,size,copy,folder,collision_names});
             }
             if hr.0==1{break}
             if count<raw.0.len(){out.partial=true;break}
@@ -608,7 +643,14 @@ fn validate_copy_sources(sources:&[SourceStamp])->WpdResult<u64>{
     Ok(total)
 }
 struct CopyItem{source:SourceStamp,target:Target}
-struct CopyPlan{token:u64,size:u64,items:Vec<CopyItem>}
+struct FolderExport{folder:UploadFolder,sources:Vec<SourceStamp>}
+impl FolderExport{
+    fn check_catalog(&self,catalog:&Catalog)->WpdResult<()>{
+        if catalog.flat_sources(&self.folder)?!=self.sources{return Err("The source folder contents changed. No later files copied; review again.".into())}
+        Ok(())
+    }
+}
+struct CopyPlan{token:u64,size:u64,items:Vec<CopyItem>,folder:Option<FolderExport>}
 struct ImportPlan{token:u64,device_id:Vec<u16>,size:u64,items:Vec<ImportSource>,folder:UploadFolder}
 #[derive(Clone,Debug)]
 struct ImportItemPreview{source:PathBuf,name:String,size:u64,format:ImportFormat}
@@ -617,7 +659,7 @@ struct ImportPreview{token:u64,size:u64,items:Vec<ImportItemPreview>,folder:Stri
 #[derive(Clone,Debug)]
 struct CopyItemPreview{name:String,size:u64,final_path:PathBuf,partial_path:PathBuf}
 #[derive(Clone,Debug)]
-struct CopyPreview{token:u64,size:u64,items:Vec<CopyItemPreview>}
+struct CopyPreview{token:u64,size:u64,items:Vec<CopyItemPreview>,folder:Option<String>}
 enum Request{
     Devices,Refresh,Back,Open{revision:u64,index:usize},
     PrepareCopy{revision:u64,indices:Vec<usize>,folder:PathBuf},
@@ -686,35 +728,63 @@ impl Browser{
         self.pending=None;self.pending_import=None;
         if revision!=self.revision{return Err("The listing changed before review. Refresh the device.".into())}
         if indices.is_empty()||indices.len()>MAX_TRANSFER_BATCH{return Err("Select one to eight files.".into())}
-        let sources=indices.iter().map(|index|self.catalog.entries.get(*index).and_then(|e|e.copy.clone())
-            .ok_or_else(||"A selected file has no verifiable export identity, name or size.".to_owned())).collect::<WpdResult<Vec<_>>>()?;
-        let size=validate_copy_sources(&sources)?;
         let session=self.session.as_ref().ok_or("No device session is open.")?;
+        let current=&session.stack.last().ok_or("The device folder is unavailable.")?.id;
+        let folder_export=if indices.len()==1{
+            if let Some(entry)=self.catalog.entries.get(indices[0]).filter(|e|e.kind==ObjectKind::Folder){
+                if self.catalog.partial{return Err("The parent listing is incomplete. Refresh before copying folder contents.".into())}
+                let stamp=entry.folder.as_ref().filter(|f|&f.parent==current&&f.id==entry.id&&f.name==entry.name&&f.name.is_ascii())
+                    .ok_or("The selected folder has no exact reviewable name or persistent identity.")?;
+                if !may_descend(&session.stack,&stamp.id)||session.device.upload_folder(&stamp.id,current)?!=*stamp{
+                    return Err("The selected folder identity changed. Refresh before copying.".into())
+                }
+                let sources=session.device.children(&stamp.id)?.flat_sources(stamp)?;
+                Some(FolderExport{folder:stamp.clone(),sources})
+            }else{None}
+        }else{None};
+        let sources=if let Some(reviewed)=&folder_export{reviewed.sources.clone()}else{
+            indices.iter().map(|index|self.catalog.entries.get(*index).and_then(|e|e.copy.clone())
+                .ok_or_else(||"A selected file has no verifiable export identity, name or size.".to_owned())).collect::<WpdResult<Vec<_>>>()?
+        };
+        let size=validate_copy_sources(&sources)?;
         let mut items:Vec<CopyItem>=Vec::with_capacity(sources.len());
         let mut previews=Vec::with_capacity(sources.len());
         for source in sources{
-            if session.stack.last().map(|f|&f.id)!=Some(&source.parent){return Err("The selected folder changed.".into())}
+            if folder_export.as_ref().map(|f|&f.folder.id).unwrap_or(current)!=&source.parent{return Err("The selected folder changed.".into())}
             session.device.check_source(&source)?;
             let target=Target::review(&folder,&source.name)?;
             if items.first().is_some_and(|i|!i.target.same_parent(&target)){return Err("The destination folder changed during review.".into())}
             previews.push(CopyItemPreview{name:source.name.clone(),size:source.size,final_path:target.final_path.clone(),partial_path:target.partial_path.clone()});
             items.push(CopyItem{source,target});
         }
+        if let Some(reviewed)=&folder_export{session.device.check_flat_folder(reviewed)?;}
+        // Ancestor labels are display context; the leaf is the exact verified
+        // ASCII folder name, never a synthesized filesystem path.
+        let folder_label=folder_export.as_ref().map(|f|format!("{} / {}",session.stack.iter().map(|p|p.name.as_str()).collect::<Vec<_>>().join(" / "),f.folder.name));
+        if folder_label.as_ref().is_some_and(|label|label.chars().any(|c|c.is_control()||matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))){
+            return Err("The displayed device folder trail cannot be safely reviewed.".into())
+        }
         self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
         let token=self.last_token;
-        self.pending=Some(CopyPlan{token,size,items});
-        Ok(CopyPreview{token,size,items:previews})
+        self.pending=Some(CopyPlan{token,size,items,folder:folder_export});
+        Ok(CopyPreview{token,size,items:previews,folder:folder_label})
     }
     fn export(&mut self,token:u64,progress:Arc<TransferProgress>,_slot:ExclusiveSlot)->WpdResult<String>{
         let plan=self.pending.take().filter(|p|p.token==token).ok_or("The copy review expired. Review again.")?;
         if progress.total!=plan.size||progress.items!=plan.items.len(){return Err("The reviewed resource count or size changed.".into())}
         let session=self.session.as_ref().ok_or("The device session closed.")?;
+        let current=&session.stack.last().ok_or("The device folder is unavailable.")?.id;
+        if let Some(folder)=&plan.folder{
+            progress.check()?;
+            if &folder.folder.parent!=current{return Err("The reviewed source folder's parent changed.".into())}
+            session.device.check_flat_folder(folder)?;
+        }
         // Review and execution both preflight every item. Locks are reopened
         // and identities checked again immediately before each individual copy.
         for item in &plan.items{
             let checked=(||->WpdResult<()>{
                 progress.check()?;
-                if session.stack.last().map(|f|&f.id)!=Some(&item.source.parent){return Err("The selected folder changed.".into())}
+                if plan.folder.as_ref().map(|f|&f.folder.id).unwrap_or(current)!=&item.source.parent{return Err("The selected folder changed.".into())}
                 session.device.check_source(&item.source)?;
                 item.target.preflight()?;
                 Ok(())
@@ -723,15 +793,16 @@ impl Browser{
         }
         let count=plan.items.len();
         for (i,item) in plan.items.iter().enumerate(){
-            match session.device.copy_out(item,&progress){
+            match session.device.copy_out(item,plan.folder.as_ref(),&progress){
                 Ok(status)=>{
                     progress.published()?;
-                    if count==1{return Ok(status)}
+                    if count==1&&plan.folder.is_none(){return Ok(status)}
                 }
                 Err(e)=>return Err(format!("Copied and verified {i}/{count} files. Stopped at {}: {e} No later items attempted.",item.source.name)),
             }
         }
-        Ok(format!("Copied and byte-verified {count} files ({} bytes). The device sources were not changed.",plan.size))
+        let what=if plan.folder.is_some(){"Reviewed flat folder contents"}else{"Selected files"};
+        Ok(format!("{what}: copied and byte-verified {count} files ({} bytes). The device sources were not changed.",plan.size))
     }
     fn prepare_import(&mut self,revision:u64,paths:&[PathBuf])->WpdResult<ImportPreview>{
         self.pending=None;self.pending_import=None;
@@ -882,6 +953,7 @@ const SELECT_BATCH:Id=18;
 const COPY_SELECTED:Id=19;
 const ROW:Id=30;
 const COPY_ROW:Id=50;
+const FOLDER_COPY_ROW:Id=60;
 const REVIEW_CANCEL:Id=70;
 const REVIEW_GO:Id=71;
 const CANCEL_COPY:Id=72;
@@ -932,6 +1004,12 @@ impl DeviceDialog{
         let index=self.page.checked_mul(PAGE)?.checked_add(item)?;
         self.snapshot.rows.get(index).filter(|r|if self.selecting{r.batchable}else{r.copyable}).map(|_|index)
     }
+    fn folder_copy_index(&self,id:Id)->Option<usize>{
+        let item=id.checked_sub(FOLDER_COPY_ROW)? as usize;
+        if self.busy||self.selecting||!self.error.is_empty()||self.snapshot.partial||self.snapshot.trail.is_empty()||item>=PAGE{return None}
+        let index=self.page.checked_mul(PAGE)?.checked_add(item)?;
+        self.snapshot.rows.get(index).filter(|r|r.kind==ObjectKind::Folder&&r.folder_copyable).map(|_|index)
+    }
     fn clear_selection(&mut self){self.selecting=false;self.selected.clear();}
     fn toggle_batch(&mut self){
         if self.busy||!self.error.is_empty(){return}
@@ -956,7 +1034,8 @@ impl DeviceDialog{
     }
     fn choose_folder(&mut self,indices:Vec<usize>,cx:&mut Cx){
         if self.busy||!self.error.is_empty()||indices.is_empty()||indices.len()>MAX_TRANSFER_BATCH
-            ||indices.iter().any(|&i|!self.snapshot.rows.get(i).is_some_and(|r|r.copyable&&(indices.len()==1||r.batchable))){return}
+            ||indices.iter().any(|&i|!self.snapshot.rows.get(i).is_some_and(|r|r.copyable&&(indices.len()==1||r.batchable)
+                ||indices.len()==1&&!self.selecting&&!self.snapshot.partial&&!self.snapshot.trail.is_empty()&&r.kind==ObjectKind::Folder&&r.folder_copyable)){return}
         self.pick_import=None;self.pick_source=Some((self.snapshot.revision,indices));
         let near=self.near.as_ref().map(|p|p.join("placeholder"));
         self.picker=Some(Picker::new(Mode::Folder,near.as_deref(),None,cx).local_only());
@@ -1059,21 +1138,25 @@ impl DeviceDialog{
         let Some(r)=self.review.as_ref()else{return};
         let Some(item)=r.items.get(self.review_page)else{self.review_fitted=false;return};
         let count=r.items.len();
-        let title=if count>1{format!("Review copy from device · {} of {count}",self.review_page+1)}else{"Review copy from device".into()};
+        let title=if r.folder.is_some(){format!("Review folder contents · {} of {count}",self.review_page+1)}
+            else if count>1{format!("Review copy from device · {} of {count}",self.review_page+1)}else{"Review copy from device".into()};
         c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
-        let fields=[("Device filename",item.name.clone()),("New local file",item.final_path.display().to_string()),("Temporary name (retained if interrupted)",item.partial_path.display().to_string())];
+        let mut fields=Vec::new();
+        if let Some(folder)=&r.folder{fields.push(("Device folder",folder.clone()));}
+        fields.extend([("Device filename",item.name.clone()),("New local file",item.final_path.display().to_string()),("Temporary name (retained if interrupted)",item.partial_path.display().to_string())]);
         let font=Font::new(13.0,400);
         let summary=if count>1{format!("{} bytes · {} total bytes · primary data only",item.size,r.size)}else{format!("{} bytes · primary data only",item.size)};
         self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0)&&c.measure(&summary,look::BODY)<=w-40.0;
         if let Some(seen)=self.review_seen.get_mut(self.review_page){*seen=self.review_fitted;}
         for(i,(title,value))in fields.iter().enumerate(){
-            let y=66.0+i as f32*64.0;
+            let y=58.0+i as f32*(if r.folder.is_some(){51.0}else{64.0});
             c.text_fit(title,Rect::new(20.0,y,w-40.0,22.0),look::BODY,look::T2,Align::Start);
-            c.text_fit(value,Rect::new(20.0,y+24.0,w-40.0,30.0),font,look::T1,Align::Start);
+            c.text_fit(value,Rect::new(20.0,y+22.0,w-40.0,26.0),font,look::T1,Align::Start);
         }
         c.text_fit(&summary,Rect::new(20.0,268.0,w-40.0,30.0),look::BODY,look::T1,Align::Start);
         c.text_fit("No overwrite. Read the device twice to verify the copied bytes.",Rect::new(20.0,307.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
-        c.text_fit(if count>1{"Device remains read-only. Completed files remain if a later copy stops."}else{"The device remains read-only. Cancellation may leave the partial file."},Rect::new(20.0,335.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(if r.folder.is_some(){"Copy all files into the chosen existing folder; no subfolders created."}
+            else if count>1{"Device remains read-only. Completed files remain if a later copy stops."}else{"The device remains read-only. Cancellation may leave the partial file."},Rect::new(20.0,335.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         if !self.review_fitted{
             c.text_fit("The complete path does not fit. Enlarge the window or select a shorter folder.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         }else if !self.status.is_empty(){
@@ -1084,7 +1167,7 @@ impl DeviceDialog{
         button(c,f,REVIEW_CANCEL,Rect::new(20.0,h-48.0,100.0,32.0),"Cancel",Kind::Quiet);
         if self.review_page>0{button(c,f,REVIEW_PREV,Rect::new(130.0,h-48.0,94.0,32.0),"Previous",Kind::Quiet);}
         if self.review_page+1<count{button(c,f,REVIEW_NEXT,Rect::new(234.0,h-48.0,94.0,32.0),"Next",Kind::Quiet);}
-        if self.review_ready(){button(c,f,REVIEW_GO,Rect::new(w-185.0,h-48.0,165.0,32.0),if count>1{"Copy all and verify"}else{"Copy and verify"},Kind::Accent);}
+        if self.review_ready(){button(c,f,REVIEW_GO,Rect::new(w-185.0,h-48.0,165.0,32.0),if count>1||r.folder.is_some(){"Copy all and verify"}else{"Copy and verify"},Kind::Accent);}
     }
     fn draw_import_review(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
@@ -1198,11 +1281,13 @@ impl App for DeviceDialog{
         }else{
             for(i,r)in self.snapshot.rows.iter().skip(self.page*PAGE).take(PAGE).enumerate(){
                 let row=Rect::new(20.0,150.0+i as f32*41.0,w-40.0,38.0);
+                let folder_action=!self.selecting&&!self.snapshot.partial&&!self.snapshot.trail.is_empty()&&r.kind==ObjectKind::Folder&&r.folder_copyable;
                 if r.kind.navigable()&&!self.selecting{
-                    let hot=f.focusable(ROW+i as Id,row);
+                    let open_area=if folder_action{Rect::new(row.x,row.y,row.w-126.0,row.h)}else{row};
+                    let hot=f.focusable(ROW+i as Id,open_area);
                     f.hand();f.tip(r.name.clone());
                     c.fill(row,7.0,look::CARD.fade(0.5+0.5*hot.hover));
-                    if hot.focus{c.ring(row,7.0,2.0,look::focus_ring());}
+                    if hot.focus{c.ring(open_area,7.0,2.0,look::focus_ring());}
                 }
                 let actionable=if self.selecting{r.batchable}else{r.copyable};
                 if actionable{
@@ -1210,13 +1295,17 @@ impl App for DeviceDialog{
                     let label=if selected{"Selected"}else if self.selecting{"Select"}else{"Copy out"};
                     button(c,f,COPY_ROW+i as Id,Rect::new(row.x+row.w-99.0,row.y+5.0,94.0,28.0),label,if selected{Kind::Accent}else{Kind::Quiet});
                 }
-                let detail=if r.kind==ObjectKind::File&&!r.copyable{"File · export unavailable".into()}
+                if folder_action{
+                    button(c,f,FOLDER_COPY_ROW+i as Id,Rect::new(row.x+row.w-121.0,row.y+5.0,116.0,28.0),"Copy contents",Kind::Quiet);
+                }
+                let detail=if folder_action{"Folder · files only".into()}
+                    else if r.kind==ObjectKind::File&&!r.copyable{"File · export unavailable".into()}
                     else if self.selecting&&r.copyable&&!r.batchable{"Individual copy only".into()}
                     else{match r.size{Some(n)=>format!("{} · {} bytes",r.kind.label(),n),None=>r.kind.label().into()}};
-                let reserve=if actionable{108.0}else{26.0};
+                let reserve=if folder_action{134.0}else if actionable{108.0}else{26.0};
                 c.text_fit(&r.name,Rect::new(row.x+12.0,row.y,row.w-reserve-193.0,row.h),look::BODY,look::T1,Align::Start);
                 c.text_fit(&detail,Rect::new(row.x+row.w-reserve-181.0,row.y,181.0,row.h),Font::new(12.0,400),look::T2,Align::End);
-                if r.kind.navigable()&&!self.selecting{c.text("›",Rect::new(row.x+row.w-22.0,row.y,18.0,row.h),look::BODY,look::T2,Align::Center);}
+                if r.kind.navigable()&&!self.selecting&&!folder_action{c.text("›",Rect::new(row.x+row.w-22.0,row.y,18.0,row.h),look::BODY,look::T2,Align::Center);}
             }
         }
         if !self.busy&&self.error.is_empty(){
@@ -1262,6 +1351,7 @@ impl App for DeviceDialog{
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT if self.page+1<self.pages()=>self.page+=1,
             _=>{if let Some(index)=self.copy_index(id){if self.selecting{self.toggle_selected(index);}else{self.choose_folder(vec![index],cx);}}
+                else if let Some(index)=self.folder_copy_index(id){self.choose_folder(vec![index],cx);}
                 else if let Some(index)=self.open_index(id){self.request(Request::Open{revision:self.snapshot.revision,index});}}
         }
         cx.invalidate();
@@ -1323,6 +1413,79 @@ mod tests{
         assert!(validate_copy_sources(&(1..=9).map(|i|batch_stamp(i,&format!("{i}.bin"),0)).collect::<Vec<_>>()).is_err());
     }
 
+    fn flat_catalog(sources:&[SourceStamp])->Catalog{
+        Catalog{partial:false,entries:sources.iter().map(|source|Entry{
+            id:source.id.clone(),name:source.name.clone(),kind:ObjectKind::File,size:Some(source.size),
+            copy:Some(source.clone()),folder:None,collision_names:Some(vec![source.name.clone()])
+        }).collect()}
+    }
+    fn reviewed_test_folder()->UploadFolder{
+        UploadFolder{id:vec![900],parent:vec![901],persistent:vec![99],name:"DCIM".into()}
+    }
+
+    #[test]
+    fn flat_folder_requires_every_child_to_be_supported_and_bounded(){
+        let folder=reviewed_test_folder();
+        let a=batch_stamp(1,"a.bin",1);
+        let b=batch_stamp(2,"b.bin",2);
+        let good=flat_catalog(&[a.clone(),b.clone()]);
+        assert_eq!(good.flat_sources(&folder).unwrap(),vec![a.clone(),b.clone()]);
+        assert!(Catalog::empty().flat_sources(&folder).is_err());
+        let mut partial=flat_catalog(&[a.clone()]);partial.partial=true;
+        assert!(partial.flat_sources(&folder).is_err());
+        let mut nested=flat_catalog(&[a.clone(),b.clone()]);
+        nested.entries[1].kind=ObjectKind::Folder;nested.entries[1].copy=None;
+        assert!(nested.flat_sources(&folder).is_err());
+        nested.entries[1].kind=ObjectKind::File;
+        assert!(nested.flat_sources(&folder).is_err());
+        assert!(flat_catalog(&[batch_stamp(3,"旅行.jpg",1)]).flat_sources(&folder).is_err());
+        let mut foreign=b.clone();foreign.parent=vec![902];
+        assert!(flat_catalog(&[a.clone(),foreign]).flat_sources(&folder).is_err());
+        let mut alias=b.clone();alias.persistent=folder.persistent.clone();
+        assert!(flat_catalog(&[a.clone(),alias]).flat_sources(&folder).is_err());
+        assert!(flat_catalog(&[a.clone(),batch_stamp(2,"A.BIN",1)]).flat_sources(&folder).is_err());
+        assert!(flat_catalog(&(1..=9).map(|i|batch_stamp(i,&format!("{i}.bin"),1)).collect::<Vec<_>>()).flat_sources(&folder).is_err());
+        assert!(flat_catalog(&[batch_stamp(1,"a.bin",MAX_COPY_BYTES),batch_stamp(2,"b.bin",MAX_COPY_BYTES),batch_stamp(3,"c.bin",1)]).flat_sources(&folder).is_err());
+    }
+
+    #[test]
+    fn reviewed_folder_refuses_any_added_removed_or_changed_child(){
+        let a=batch_stamp(1,"a.bin",1);
+        let b=batch_stamp(2,"b.bin",2);
+        let folder=reviewed_test_folder();
+        let sources=flat_catalog(&[b.clone(),a.clone()]).flat_sources(&folder).unwrap();
+        let review=FolderExport{folder,sources};
+        assert!(review.check_catalog(&flat_catalog(&[a.clone(),b.clone()])).is_ok());
+        assert!(review.check_catalog(&flat_catalog(&[a.clone()])).is_err());
+        assert!(review.check_catalog(&flat_catalog(&[a.clone(),b.clone(),batch_stamp(3,"c.bin",5)])).is_err());
+        let mut changed=b.clone();changed.size=9;
+        assert!(review.check_catalog(&flat_catalog(&[a.clone(),changed])).is_err());
+        let mut changed=b;changed.persistent=vec![44];
+        assert!(review.check_catalog(&flat_catalog(&[a,changed])).is_err());
+    }
+
+    #[test]
+    fn folder_contents_action_is_separate_from_open_and_file_selection(){
+        let mut dialog=DeviceDialog::new();
+        let folder=reviewed_test_folder();
+        let entry=Entry{id:folder.id.clone(),name:folder.name.clone(),kind:ObjectKind::Folder,size:None,copy:None,folder:Some(folder),collision_names:None};
+        dialog.snapshot.rows=vec![DisplayRow::from(&entry)];
+        assert!(dialog.snapshot.rows[0].folder_copyable);
+        assert_eq!(dialog.folder_copy_index(FOLDER_COPY_ROW),None);
+        dialog.snapshot.trail=vec!["Phone".into(),"Storage".into()];
+        assert_eq!(dialog.folder_copy_index(FOLDER_COPY_ROW),Some(0));
+        assert_eq!(dialog.open_index(ROW),Some(0));
+        assert_eq!(dialog.copy_index(COPY_ROW),None);
+        dialog.snapshot.partial=true;
+        assert_eq!(dialog.folder_copy_index(FOLDER_COPY_ROW),None);
+        dialog.snapshot.partial=false;dialog.selecting=true;
+        assert_eq!(dialog.folder_copy_index(FOLDER_COPY_ROW),None);
+        dialog.selecting=false;dialog.busy=true;
+        assert_eq!(dialog.folder_copy_index(FOLDER_COPY_ROW),None);
+        let mut ambiguous=entry;ambiguous.name="shortened name".into();
+        assert!(!DisplayRow::from(&ambiguous).folder_copyable);
+    }
+
     #[test]
     fn batch_publication_preserves_completed_count_and_rearms_cancel(){
         let progress=TransferProgress::batch(8,2);
@@ -1371,7 +1534,7 @@ mod tests{
     fn batch_selection_and_review_require_explicit_bounded_current_pages(){
         let mut dialog=DeviceDialog::new();
         dialog.snapshot.rows=(0..PAGE+3).map(|i|DisplayRow{
-            name:format!("{i}.bin"),kind:ObjectKind::File,size:Some(1),copyable:true,batchable:i!=PAGE+2
+            name:format!("{i}.bin"),kind:ObjectKind::File,size:Some(1),copyable:true,batchable:i!=PAGE+2,folder_copyable:false
         }).collect();
         dialog.toggle_batch();
         assert!(dialog.selecting);
@@ -1385,7 +1548,7 @@ mod tests{
         dialog.clear_selection();
         assert!(dialog.selected.is_empty()&&!dialog.selecting);
         let item=CopyItemPreview{name:"file.bin".into(),size:1,final_path:PathBuf::from("out"),partial_path:PathBuf::from("partial")};
-        dialog.review=Some(CopyPreview{token:1,size:2,items:vec![item.clone(),item]});
+        dialog.review=Some(CopyPreview{token:1,size:2,items:vec![item.clone(),item],folder:None});
         dialog.review_seen=vec![true,false];dialog.review_fitted=true;
         assert!(!dialog.review_ready());
         dialog.move_review(true);
@@ -1402,7 +1565,7 @@ mod tests{
         let mut catalog=Catalog::empty();
         assert!(catalog.require_confirmed(&[]).is_ok());
         assert!(catalog.require_confirmed(&[previous.clone()]).is_err());
-        catalog.entries.push(Entry{id:previous.id.clone(),name:previous.name.clone(),kind:ObjectKind::File,size:Some(previous.size),copy:Some(previous.clone()),collision_names:Some(vec![previous.name.clone()])});
+        catalog.entries.push(Entry{id:previous.id.clone(),name:previous.name.clone(),kind:ObjectKind::File,size:Some(previous.size),copy:Some(previous.clone()),folder:None,collision_names:Some(vec![previous.name.clone()])});
         assert!(catalog.require_confirmed(&[previous.clone()]).is_ok());
         catalog.entries[0].copy.as_mut().unwrap().persistent=vec![9];
         assert!(catalog.require_confirmed(&[previous.clone()]).is_err());
@@ -1491,7 +1654,7 @@ mod tests{
         assert!(exact_names(&ObjectKind::Folder,None,Some(&"旅行".encode_utf16().collect::<Vec<_>>())).is_none());
         let mut catalog=Catalog::empty();
         assert!(catalog.require_free_name("data.bin").is_ok());
-        catalog.entries.push(Entry{id:vec![1],name:"Photo".into(),kind:ObjectKind::File,size:Some(3),copy:None,collision_names:Some(names)});
+        catalog.entries.push(Entry{id:vec![1],name:"Photo".into(),kind:ObjectKind::File,size:Some(3),copy:None,folder:None,collision_names:Some(names)});
         assert!(catalog.require_free_name("photo.txt").is_err());
         assert!(catalog.require_free_name("photo.bin").is_err());
         assert!(catalog.require_free_name("data.bin").is_ok());
@@ -1554,7 +1717,7 @@ mod tests{
     #[test]
     fn visible_page_index_never_opens_files_or_stale_busy_rows(){
         let mut dialog=DeviceDialog::new();
-        dialog.snapshot.rows=(0..PAGE+2).map(|i|DisplayRow{name:format!("item {i}"),kind:if i==PAGE{ObjectKind::File}else{ObjectKind::Folder},size:None,copyable:i==PAGE,batchable:i==PAGE}).collect();
+        dialog.snapshot.rows=(0..PAGE+2).map(|i|DisplayRow{name:format!("item {i}"),kind:if i==PAGE{ObjectKind::File}else{ObjectKind::Folder},size:None,copyable:i==PAGE,batchable:i==PAGE,folder_copyable:false}).collect();
         assert_eq!(dialog.pages(),2);
         assert_eq!(dialog.open_index(ROW),Some(0));
         dialog.page=1;
@@ -1569,7 +1732,7 @@ mod tests{
     fn stale_selection_does_not_open_a_device_session(){
         let mut browser=Browser::new();
         browser.revision=4;
-        browser.catalog.entries.push(Entry{id:vec![65],name:"phone".into(),kind:ObjectKind::Device,size:None,copy:None,collision_names:None});
+        browser.catalog.entries.push(Entry{id:vec![65],name:"phone".into(),kind:ObjectKind::Device,size:None,copy:None,folder:None,collision_names:None});
         assert!(browser.handle(Request::Open{revision:3,index:0}).is_err());
         assert!(browser.session.is_none()&&browser.catalog.entries.is_empty());
     }
@@ -1620,7 +1783,7 @@ mod tests{
     #[test]
     fn file_copy_selection_is_separate_from_navigation_and_respects_page(){
         let mut dialog=DeviceDialog::new();
-        dialog.snapshot.rows=(0..PAGE+2).map(|i|DisplayRow{name:format!("item {i}"),kind:ObjectKind::File,size:Some(4),copyable:i==PAGE,batchable:i==PAGE}).collect();
+        dialog.snapshot.rows=(0..PAGE+2).map(|i|DisplayRow{name:format!("item {i}"),kind:ObjectKind::File,size:Some(4),copyable:i==PAGE,batchable:i==PAGE,folder_copyable:false}).collect();
         assert_eq!(dialog.copy_index(COPY_ROW),None);
         dialog.page=1;
         assert_eq!(dialog.copy_index(COPY_ROW),Some(PAGE));
