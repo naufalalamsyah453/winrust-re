@@ -209,7 +209,9 @@ fn recover(entry:&Entry,target:&Path,reviewed_parent:&QueueDir)->Result<CopyMeta
     if &target_id!=reviewed_parent{return Err(err("Destination folder changed. Review the recovery again."))}
 
     let mut source=checked_backup(entry,false)?;
-    copy_verified(&mut source,entry.stamp.size,target)
+    let dest_ntfs=_target_dirs.last().is_some_and(super::cut_ntfs);
+    let mut streams=PreparedStreams::capture(&source,&entry.path,entry.stamp.size,dest_ntfs)?;
+    copy_verified(&mut source,entry.stamp.size,target,&mut streams)
 }
 // Preserve only creation and modification time, never access time (reads
 // themselves can change it). A successful primary data copy stays usable
@@ -270,7 +272,7 @@ fn apply_copy_flags(file:&File,expected:u32)->bool{
     file.sync_all().is_ok()&&copy_attributes(file).is_some_and(|a|a&COPY_FLAGS==expected)
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct CopyMetadata{times:CopyTimeStatus,flags_matched:bool,streams:StreamState}
+struct CopyMetadata{times:CopyTimeStatus,flags_matched:bool,streams:StreamCopyStatus}
 impl CopyMetadata{
     fn report(self)->String{
         format!("{} | {} | {}",self.times.report(),
@@ -282,14 +284,18 @@ impl CopyMetadata{
             if self.flags_matched{"OK"}else{"unverified"},self.streams.short())
     }
 }
-fn copy_verified(source:&mut File,size:u64,target:&Path)->Result<CopyMetadata,String>{
+fn copy_verified(source:&mut File,size:u64,target:&Path,streams:&mut PreparedStreams)->Result<CopyMetadata,String>{
     let times=CopyTimes::read(source);
     let attrs=copy_attributes(source).ok_or_else(||err("Source attributes could not be checked. Backup kept."))?;
     if attrs&ENCRYPTED_FLAG!=0{return Err(err("Encrypted backup: use Restore original or explicit Windows review. Copy-out could lose encryption."))}
-    let streams_before=inspect_streams(source,size);
+    streams.check_source(source,size)?;
     // create_new is the overwrite gate, not a separate existence check.
     let mut dest=OpenOptions::new().read(true).write(true).create_new(true).share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(target).map_err(|e|format!("Cannot create a NEW file: {e}"))?;
+    // Copy named streams before primary data. If ADS creation/verification
+    // fails, the partial new file has no exported primary payload.
+    let _output_stream_locks=streams.copy_into(&dest,target,source,size)
+        .map_err(|e|format!("Stream copy incomplete: {e}. A new partial file may remain; original backup kept."))?;
     let copy=(||->io::Result<()>{
         if io::copy(source,&mut dest)?!=size{return Err(io::ErrorKind::InvalidData.into())}
         dest.sync_all()?;
@@ -306,11 +312,12 @@ fn copy_verified(source:&mut File,size:u64,target:&Path)->Result<CopyMetadata,St
         Some(expected) if CopyTimes::read(source)==Some(expected)&&expected.apply(&dest)=>CopyTimeStatus::Matched,
         _=>CopyTimeStatus::NotVerified,
     };
-    // Verify flags again after timestamp changes; report neither storage
-    // flags nor named streams as copied by the primary-data path.
+    // The source and reopened destination stream handles are still held.
+    // A changed/unavailable final catalog is not a verified copy.
+    streams.check_source(source,size)?;
+    streams.check_output(&dest,size)?;
     let flags_matched=flags_applied&&copy_attributes(&dest).is_some_and(|a|a&COPY_FLAGS==flags);
-    let streams=streams_before.combine(inspect_streams(source,size));
-    Ok(CopyMetadata{times:status,flags_matched,streams})
+    Ok(CopyMetadata{times:status,flags_matched,streams:streams.status()})
 }
 
 fn export_name(i:usize)->String{format!("Recovered {:04}.file",i+1)}
@@ -341,12 +348,14 @@ impl ExportPlan{
         let (_target_dirs,id)=lock_external_parent(&self.folder.join(EXPORT_MAP))?;
         if id!=self.id{return Err(err("Destination folder changed. Review the export again."))}
         let mut source_dirs=Vec::new();let mut sources=Vec::new();
+        let dest_ntfs=_target_dirs.last().is_some_and(super::cut_ntfs);
         for item in &self.items{
             if cancel.load(Relaxed){return Ok(0)}
             source_dirs.push(lock_entry_dirs(item)?);
             let source=checked_backup(item,false)?;
             if copy_attributes(&source).is_none_or(|a|a&ENCRYPTED_FLAG!=0){return Err(err("Encrypted or unverified backup attributes. No export started."))}
-            sources.push(source);
+            let streams=PreparedStreams::capture(&source,&item.path,item.stamp.size,dest_ntfs)?;
+            sources.push((source,streams));
         }
         self.check_names()?;
         if cancel.load(Relaxed){return Ok(0)}
@@ -354,7 +363,7 @@ impl ExportPlan{
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(self.folder.join(EXPORT_MAP))
             .map_err(|e|format!("Cannot create new export list: {e}"))?;
         let planned=(||->io::Result<()>{
-            writeln!(map,"WinRust recovery export — primary data; basic times and flags, source stream inspection result per verified file. Named streams and other metadata not copied. PLANNED is not proof of completion.")?;
+            writeln!(map,"WinRust recovery export — verified primary data and supported named streams; basic times/flags reported separately. Other metadata not copied. PLANNED is not proof of completion.")?;
             for (i,item) in self.items.iter().enumerate(){
                 writeln!(map,"PLANNED {} <- {:?} | {} bytes | untrusted hint: {:?}",export_name(i),item.path,item.stamp.size,item.hint)?;
             }
@@ -362,9 +371,9 @@ impl ExportPlan{
         })();
         planned.map_err(|e|format!("Cannot write export list: {e}. A partial list may remain; originals kept."))?;
         let mut done=0;
-        for (i,(item,source)) in self.items.iter().zip(sources.iter_mut()).enumerate(){
+        for (i,(item,(source,streams))) in self.items.iter().zip(sources.iter_mut()).enumerate(){
             if cancel.load(Relaxed){break}
-            let metadata=copy_verified(source,item.stamp.size,&self.folder.join(export_name(i)))
+            let metadata=copy_verified(source,item.stamp.size,&self.folder.join(export_name(i)),streams)
                 .map_err(|e|format!("{done}/{} verified. {e}",self.items.len()))?;
             done+=1;
             progress(done);
@@ -417,58 +426,203 @@ pub(super) fn rename_locked(source:&File,target:&Path)->io::Result<()>{
 /// Inspect FILE_STREAM_INFO on the actual handle, not path-derived guesses.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum StreamState{PrimaryOnly,Additional,Unavailable}
-impl StreamState{
-    fn report(self)->&'static str{
-        match self{Self::PrimaryOnly=>"source primary stream only at inspection",Self::Additional=>"additional streams not copied; source backup retained",Self::Unavailable=>"source stream information unavailable; extra streams not verified/copied"}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum StreamCopyStatus{PrimaryOnly,Preserved(usize),ProviderNoStreams}
+impl StreamCopyStatus{
+    fn report(self)->String{
+        match self{
+            Self::PrimaryOnly=>"source primary stream only at inspection".into(),
+            Self::Preserved(n)=>format!("{n} named data streams copied and verified"),
+            Self::ProviderNoStreams=>"source provider reports no named-stream support".into(),
+        }
     }
-    fn short(self)->&'static str{
-        match self{Self::PrimaryOnly=>"no extra streams",Self::Additional=>"extra streams omitted",Self::Unavailable=>"streams unverified"}
-    }
-    fn combine(self,other:Self)->Self{
-        match (self,other){
-            (Self::Additional,_)|(_,Self::Additional)=>Self::Additional,
-            (Self::PrimaryOnly,Self::PrimaryOnly)=>Self::PrimaryOnly,
-            _=>Self::Unavailable,
+    fn short(self)->String{
+        match self{
+            Self::PrimaryOnly=>"no extra streams".into(),Self::Preserved(n)=>format!("{n} ADS verified"),
+            Self::ProviderNoStreams=>"no ADS support".into(),
         }
     }
 }
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
+struct StreamRecord{name:Vec<u16>,size:u64}
 // FILE_STREAM_INFO: 4+4+8+8-byte fixed header, WCHAR name, 8-byte
-// aligned next-entry offsets. Read bounded byte slices: a returned
-// malformed/truncated table can never qualify as primary-only.
-fn classify_stream_table(buf:&[u8],size:u64)->StreamState{
+// aligned next-entry offsets. Preserve exact spelling, bound the buffer,
+// and require exactly one size-matched primary stream. Never use raw
+// returned names as paths; a separate strict admission gate does that.
+fn parse_stream_table(buf:&[u8],size:u64)->Option<Vec<StreamRecord>>{
     use windows_sys::Win32::Storage::FileSystem::FILE_STREAM_INFO;
     const HEADER:usize=std::mem::offset_of!(FILE_STREAM_INFO,StreamName);
     const PRIMARY:[u8;14]=[58,0,58,0,36,0,68,0,65,0,84,0,65,0];
-    let mut offset=0usize;let mut primary=false;let mut additional=false;
+    let mut offset=0usize;let mut primary=false;let mut extra=Vec::new();
     loop{
-        let Some(row)=buf.get(offset..)else{return StreamState::Unavailable};
-        if row.len()<HEADER{return StreamState::Unavailable}
-        let next=u32::from_le_bytes(row[0..4].try_into().unwrap()) as usize;
-        let len=u32::from_le_bytes(row[4..8].try_into().unwrap()) as usize;
-        let stream_size=i64::from_le_bytes(row[8..16].try_into().unwrap());
-        let Some(end)=HEADER.checked_add(len)else{return StreamState::Unavailable};
-        if len==0||len%2!=0||end>row.len()||stream_size<0{return StreamState::Unavailable}
+        let row=buf.get(offset..)?;
+        if row.len()<HEADER{return None}
+        let next=u32::from_le_bytes(row[0..4].try_into().ok()?) as usize;
+        let len=u32::from_le_bytes(row[4..8].try_into().ok()?) as usize;
+        let stream_size=i64::from_le_bytes(row[8..16].try_into().ok()?);
+        let end=HEADER.checked_add(len)?;
+        if len==0||len%2!=0||end>row.len()||stream_size<0{return None}
         if row[HEADER..end]==PRIMARY{
-            if primary||stream_size as u64!=size{return StreamState::Unavailable}
+            if primary||stream_size as u64!=size{return None}
             primary=true;
-        }else{additional=true;}
+        }else{
+            let name=row[HEADER..end].chunks_exact(2).map(|pair|u16::from_le_bytes([pair[0],pair[1]])).collect();
+            extra.push(StreamRecord{name,size:stream_size as u64});
+        }
         if next==0{break}
-        if next%8!=0||next<end||next>=row.len(){return StreamState::Unavailable}
+        if next%8!=0||next<end||next>=row.len(){return None}
         offset+=next;
     }
-    if !primary{StreamState::Unavailable}else if additional{StreamState::Additional}else{StreamState::PrimaryOnly}
+    if !primary{return None}
+    extra.sort();
+    if extra.windows(2).any(|p|p[0].name==p[1].name){return None}
+    Some(extra)
 }
-fn inspect_streams(file:&File,size:u64)->StreamState{
+#[cfg(test)]
+fn classify_stream_table(buf:&[u8],size:u64)->StreamState{
+    match parse_stream_table(buf,size){
+        Some(extra) if extra.is_empty()=>StreamState::PrimaryOnly,
+        Some(_)=>StreamState::Additional,None=>StreamState::Unavailable,
+    }
+}
+fn read_stream_table(file:&File,size:u64)->Option<Vec<StreamRecord>>{
     use windows_sys::Win32::Storage::FileSystem::{FileStreamInfo,GetFileInformationByHandleEx};
     let mut buf=[0u64;512];
-    if unsafe{GetFileInformationByHandleEx(file.as_raw_handle(),FileStreamInfo,buf.as_mut_ptr().cast(),4096)}==0{return StreamState::Unavailable}
-    // The array is initialized and eight-byte aligned; inspect only its bytes.
+    if unsafe{GetFileInformationByHandleEx(file.as_raw_handle(),FileStreamInfo,buf.as_mut_ptr().cast(),4096)}==0{return None}
     let bytes=unsafe{std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(),std::mem::size_of_val(&buf))};
-    classify_stream_table(bytes,size)
+    parse_stream_table(bytes,size)
 }
-/// Cleanup still fails closed for any extra or unverified streams.
+fn inspect_streams(file:&File,size:u64)->StreamState{
+    match read_stream_table(file,size){
+        Some(extra) if extra.is_empty()=>StreamState::PrimaryOnly,
+        Some(_)=>StreamState::Additional,None=>StreamState::Unavailable,
+    }
+}
+/// Cleanup remains fail-closed for any extra or unverified streams.
 fn only_primary_stream(file:&File,size:u64)->bool{
     inspect_streams(file,size)==StreamState::PrimaryOnly
+}
+fn volume_named_streams(file:&File)->Option<bool>{
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let mut flags=0u32;
+    let ok=unsafe{GetVolumeInformationByHandleW(file.as_raw_handle(),std::ptr::null_mut(),0,
+        std::ptr::null_mut(),std::ptr::null_mut(),&mut flags,std::ptr::null_mut(),0)}!=0;
+    ok.then_some(flags&0x0004_0000!=0) // FILE_NAMED_STREAMS
+}
+const ADS_LIMIT:usize=16;
+const ADS_BYTES:u64=16*1024*1024;
+fn eligible_stream_name(record:&StreamRecord)->Option<String>{
+    let full=String::from_utf16(&record.name).ok()?;
+    let name=full.strip_prefix(':')?.strip_suffix(":$DATA")?;
+    if name.is_empty()||name.len()>128||name.starts_with('.')||name.ends_with('.')||
+        !name.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'.'|b'_'|b'-')){return None}
+    Some(name.to_owned())
+}
+fn named_stream_path(base:&Path,name:&str)->PathBuf{
+    let mut path=base.as_os_str().to_os_string();path.push(":");path.push(name);path.push(":$DATA");
+    PathBuf::from(path)
+}
+fn stream_object_id(file:&File)->Option<(u32,u64)>{
+    let mut i:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut i)}==0||i.nNumberOfLinks!=1||i.dwFileAttributes&0x400!=0{return None}
+    let index=(u64::from(i.nFileIndexHigh)<<32)|u64::from(i.nFileIndexLow);
+    (index!=0).then_some((i.dwVolumeSerialNumber,index))
+}
+fn admit_streams(records:&[StreamRecord])->Result<Vec<String>,String>{
+    if records.len()>ADS_LIMIT{return Err(err("Too many named streams. Use Restore original or explicit Windows review."))}
+    let mut names=Vec::with_capacity(records.len());let mut unique=std::collections::HashSet::new();let mut total=0u64;
+    for record in records{
+        let name=eligible_stream_name(record).ok_or_else(||err("Unsupported named stream spelling/type. Backup kept."))?;
+        if !unique.insert(name.to_ascii_lowercase()){return Err(err("Ambiguous named stream names. Backup kept."))}
+        total=total.checked_add(record.size).ok_or_else(||err("Named stream size overflow."))?;
+        if total>ADS_BYTES{return Err(err("Named streams exceed 16 MiB. Use Restore original or explicit Windows review."))}
+        names.push(name);
+    }
+    Ok(names)
+}
+struct LockedStream{name:String,size:u64,file:File}
+struct PreparedStreams{table:Option<Vec<StreamRecord>>,named:Vec<LockedStream>}
+impl PreparedStreams{
+    // All source directory chains and primary handles are held by the
+    // caller. Acquire every admitted ADS handle (read-only, denies write
+    // and delete sharing) before creating any output.
+    fn capture(source:&File,path:&Path,size:u64,dest_ntfs:bool)->Result<Self,String>{
+        let table=read_stream_table(source,size);
+        let Some(records)=table.as_ref()else{
+            if volume_named_streams(source)==Some(false){return Ok(Self{table:None,named:Vec::new()})}
+            return Err(err("Cannot verify source streams. Use Restore original or explicit Windows review."))
+        };
+        let names=admit_streams(records)?;
+        if !names.is_empty()&&(!super::cut_ntfs(source)||!dest_ntfs){
+            return Err(err("Named stream copy requires local NTFS source and destination. Backup kept."))
+        }
+        let id=stream_object_id(source).ok_or_else(||err("Cannot verify source file identity."))?;
+        let mut named=Vec::new();
+        for (record,name) in records.iter().zip(names){
+            let file=open_locked(&named_stream_path(path,&name)).map_err(|e|format!("Cannot lock source named stream: {e}"))?;
+            if stream_object_id(&file)!=Some(id){return Err(err("Named stream identity changed. Backup kept."))}
+            named.push(LockedStream{name,size:record.size,file});
+        }
+        let prepared=Self{table,named};prepared.check_source(source,size)?;Ok(prepared)
+    }
+    fn check_source(&self,source:&File,size:u64)->Result<(),String>{
+        let matches=match &self.table{
+            Some(expected)=>read_stream_table(source,size).as_ref()==Some(expected),
+            None=>volume_named_streams(source)==Some(false),
+        };
+        if !matches{return Err(err("Source stream table changed or became unavailable. Original backup kept; any new partial file is not verified."))}
+        Ok(())
+    }
+    fn check_output(&self,dest:&File,size:u64)->Result<(),String>{
+        let expected=self.table.as_deref().unwrap_or_default();
+        let matches=match read_stream_table(dest,size){
+            Some(actual)=>actual.as_slice()==expected,
+            None=>expected.is_empty()&&volume_named_streams(dest)==Some(false),
+        };
+        if !matches{return Err(err("Output stream table mismatch. Original backup kept; new file is not verified."))}
+        Ok(())
+    }
+    fn status(&self)->StreamCopyStatus{
+        if !self.named.is_empty(){StreamCopyStatus::Preserved(self.named.len())}
+        else if self.table.is_none(){StreamCopyStatus::ProviderNoStreams}
+        else{StreamCopyStatus::PrimaryOnly}
+    }
+    fn copy_into(&mut self,dest:&File,target:&Path,source:&File,source_size:u64)->Result<Vec<File>,String>{
+        if self.named.is_empty(){return Ok(Vec::new())}
+        if !super::cut_ntfs(dest)||read_stream_table(dest,0).is_none_or(|v|!v.is_empty()){
+            return Err(err("New output is not verified empty NTFS. No named data written."))
+        }
+        let id=stream_object_id(dest).ok_or_else(||err("Cannot verify new output identity."))?;
+        let mut written=Vec::new();
+        for item in &mut self.named{
+            let path=named_stream_path(target,&item.name);
+            let mut out=OpenOptions::new().read(true).write(true).create_new(true).share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path).map_err(|e|format!("Cannot create a NEW named stream: {e}"))?;
+            if stream_object_id(&out)!=Some(id){return Err(err("Output stream identity mismatch."))}
+            let copied=(||->io::Result<()>{
+                item.file.seek(SeekFrom::Start(0))?;
+                if io::copy(&mut (&mut item.file).take(item.size+1),&mut out)?!=item.size{return Err(io::ErrorKind::InvalidData.into())}
+                out.sync_all()?;compare_primary(&mut item.file,&mut out,item.size)
+            })();
+            copied.map_err(|e|format!("Named stream copy/compare failed: {e}"))?;
+            written.push(out);
+        }
+        self.check_source(source,source_size)?;
+        self.check_output(dest,0)?;
+        // Windows may finalize file times when writers close. Close ADS
+        // writers, then reopen exact output streams read-locked and compare
+        // again; retain those locks through primary copy and metadata checks.
+        drop(written);
+        let mut output_locks=Vec::new();
+        for item in &mut self.named{
+            let mut out=open_locked(&named_stream_path(target,&item.name)).map_err(|e|format!("Cannot re-lock output named stream: {e}"))?;
+            if stream_object_id(&out)!=Some(id){return Err(err("Reopened output stream identity mismatch."))}
+            compare_primary(&mut item.file,&mut out,item.size).map_err(|e|format!("Reopened stream verification failed: {e}"))?;
+            output_locks.push(out);
+        }
+        self.check_source(source,source_size)?;self.check_output(dest,0)?;
+        Ok(output_locks)
+    }
 }
 
 /// Only one inspected backup, only after explicit user authorization.
@@ -679,7 +833,7 @@ impl Manager{
         }
         y+=12.0;
         for line in ["All reviewed matches are copied to separate new files, with a text mapping list.",
-            "Primary data, basic dates/flags; extra streams not copied. Hidden files stay hidden.",
+            "Primary data + supported NTFS streams (16 / 16 MiB). Dates/flags where verified.",
             "No overwrite or removal. Failure stops export; new partial files may remain."]{
             c.text_fit(line,Rect::new(20.0,y,w-40.0,23.0),look::BODY,look::T2,Align::Start);y+=23.0;
         }
@@ -752,7 +906,7 @@ impl App for Manager{
         }else{c.text_fit("Select a file to recover. Plan hints are not proof of completion.",Rect::new(20.0,445.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);}
         field::field_with(c,f,TARGET,Rect::new(20.0,477.0,w-40.0,32.0),&mut self.target,"Full file path, or existing folder for batch copies",&FieldStyle::INPUT);
         c.text_fit("Copy/restore: unused file. Batch: existing folder. Cleanup: comparison file.",Rect::new(20.0,514.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("Copies: data + basic dates/flags only; no ACL/extra streams. Backups kept.",Rect::new(20.0,537.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Copies: data + supported NTFS streams, basic dates/flags. No ACL. Backups kept.",Rect::new(20.0,537.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&self.status,Rect::new(20.0,562.0,w-40.0,24.0),look::BODY,look::T1,Align::Start);
         button(c,f,CLOSE,Rect::new(20.0,h-38.0,90.0,30.0),if self.working{"Hide"}else{"Close"},Kind::Quiet);
         if self.working&&self.export_total>0&&!self.export_cancel.load(Relaxed){
@@ -947,9 +1101,11 @@ mod tests{
         fs::remove_dir_all(d).unwrap();
     }
     #[test]
-    fn recovery_reports_named_streams_not_copied_and_keeps_backup(){
+    fn recovery_copies_named_streams_and_keeps_backup(){
         let(d,root,file)=sample("copy-streams");
         fs::write(stream_path(&file),b"additional bytes").unwrap();
+        fs::write(named_stream_path(&file,"Zone.Identifier"),b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        fs::write(named_stream_path(&file,"empty"),b"").unwrap();
         let entry=get_entry(&root,&file);
         let source=open_locked(&file).unwrap();
         assert_eq!(inspect_streams(&source,entry.stamp.size),StreamState::Additional);
@@ -957,10 +1113,78 @@ mod tests{
         drop(source);
         let target=d.join("copy.txt");
         let result=Review::capture(entry,target.clone(),Action::Copy).unwrap().execute().unwrap().unwrap();
-        assert_eq!(result.streams,StreamState::Additional);
-        assert!(fs::read(stream_path(&target)).is_err());
+        assert_eq!(result.streams,StreamCopyStatus::Preserved(3));
+        assert_eq!(fs::read(stream_path(&target)).unwrap(),b"additional bytes");
+        assert_eq!(fs::read(named_stream_path(&target,"Zone.Identifier")).unwrap(),b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert!(fs::read(named_stream_path(&target,"empty")).unwrap().is_empty());
         assert_eq!(fs::read(stream_path(&file)).unwrap(),b"additional bytes");
         assert_eq!(fs::read(&target).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn ads_admission_refuses_unsafe_spelling_duplicates_types_and_limits(){
+        let record=|name:&str,size|StreamRecord{name:name.encode_utf16().collect(),size};
+        assert_eq!(admit_streams(&[record(":Zone.Identifier:$DATA",8)]).unwrap(),vec!["Zone.Identifier".to_owned()]);
+        for name in [":..:$DATA",":a/b:$DATA",":a:b:$DATA",":bad name:$DATA",":abc:$INDEX_ALLOCATION",":foo.:$DATA",":x\\y:$DATA"]{
+            assert!(admit_streams(&[record(name,1)]).is_err(),"{name}");
+        }
+        assert!(admit_streams(&[record(":One:$DATA",1),record(":one:$DATA",2)]).is_err());
+        assert!(admit_streams(&[record(":large:$DATA",ADS_BYTES+1)]).is_err());
+        let many:Vec<_>=(0..ADS_LIMIT+1).map(|i|record(&format!(":s{i}:$DATA"),1)).collect();
+        assert!(admit_streams(&many).is_err());
+    }
+    #[test]
+    fn locked_or_late_source_stream_refuses_before_primary_output(){
+        let(d,root,file)=sample("ads-refused");
+        let path=named_stream_path(&file,"locked");fs::write(&path,b"named").unwrap();
+        let entry=get_entry(&root,&file);
+        let writer=OpenOptions::new().write(true).open(&path).unwrap();
+        let target=d.join("copy.txt");
+        assert!(Review::capture(entry.clone(),target.clone(),Action::Copy).unwrap().execute().is_err());
+        assert!(!target.exists());drop(writer);
+        let entry=get_entry(&root,&file);
+        let source=checked_backup(&entry,false).unwrap();
+        let prepared=PreparedStreams::capture(&source,&file,entry.stamp.size,true).unwrap();
+        fs::write(named_stream_path(&file,"late"),b"new").unwrap();
+        assert!(prepared.check_source(&source,entry.stamp.size).is_err());
+        drop(prepared);drop(source);
+        assert_eq!(fs::read(&file).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn ads_copy_refuses_non_ntfs_target_or_preexisting_output_stream(){
+        let(d,root,file)=sample("ads-collision");
+        fs::write(named_stream_path(&file,"extra"),b"source stream").unwrap();
+        let entry=get_entry(&root,&file);
+        let source=checked_backup(&entry,false).unwrap();
+        assert!(PreparedStreams::capture(&source,&file,entry.stamp.size,false).is_err());
+        let mut prepared=PreparedStreams::capture(&source,&file,entry.stamp.size,true).unwrap();
+        let target=d.join("copy.txt");
+        let dest=OpenOptions::new().read(true).write(true).create_new(true).share_mode(FILE_SHARE_READ).open(&target).unwrap();
+        let competing=named_stream_path(&target,"extra");fs::write(&competing,b"competing").unwrap();
+        assert!(prepared.copy_into(&dest,&target,&source,entry.stamp.size).is_err());
+        assert_eq!(fs::read(&competing).unwrap(),b"competing");
+        assert_eq!(fs::read(named_stream_path(&file,"extra")).unwrap(),b"source stream");
+        drop(dest);drop(prepared);drop(source);
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn ads_batch_preflights_all_sources_and_reports_copied_streams(){
+        let(d,output,items)=export_sample("ads-batch");
+        fs::write(named_stream_path(&items[0].path,"Zone.Identifier"),b"zone").unwrap();
+        fs::write(named_stream_path(&items[1].path,"bad name"),b"unsupported").unwrap();
+        let root=items[0].root.clone();let items=scan(&root).unwrap().entries;
+        let plan=ExportPlan::capture(items.clone(),output.clone()).unwrap();
+        assert!(plan.execute(&AtomicBool::new(false),|_|{}).is_err());
+        assert_eq!(fs::read_dir(&output).unwrap().count(),0);
+        fs::remove_file(named_stream_path(&items[1].path,"bad name")).unwrap();
+        let items=scan(&root).unwrap().entries;
+        let plan=ExportPlan::capture(items.clone(),output.clone()).unwrap();
+        assert_eq!(plan.execute(&AtomicBool::new(false),|_|{}).unwrap(),2);
+        let index=items.iter().position(|e|fs::read(named_stream_path(&e.path,"Zone.Identifier")).is_ok()).unwrap();
+        assert_eq!(fs::read(named_stream_path(&output.join(export_name(index)),"Zone.Identifier")).unwrap(),b"zone");
+        let map=fs::read_to_string(output.join(EXPORT_MAP)).unwrap();
+        assert!(map.contains("1 named data streams copied and verified"));
         fs::remove_dir_all(d).unwrap();
     }
     #[test]
