@@ -163,6 +163,12 @@ impl Picker {
         let mut s = Self::new(Mode::Save, near, suggested, cx);
         s.title=title; s.filter_name=label; s.extensions=extensions; s.default_ext=default_ext; s.txt=true; s.multiple=false; s.refilter(); s
     }
+    /// Folder-mode picker with an explicit source/destination action title.
+    pub fn folder_with_title(near:Option<&Path>,title:&'static str,cx:&mut Cx)->Self{
+        let mut picker=Self::new(Mode::Folder,near,None,cx);
+        picker.title=title;
+        picker
+    }
     /// A restricted caller must not offer a Shell fallback when it can only accept local folders.
     pub fn local_only(mut self)->Self{self.allow_system=false;self}
     /// Restricted callers can lower (never raise) the shared multiselect bound.
@@ -527,8 +533,11 @@ mod tests {
         wait(&mut open,&mut cx);
         open.select(0,false,&mut cx);open.select(1,true,&mut cx);
         assert_eq!(open.accept(),Some(Choice::Open(vec![dir.join("a.txt"),dir.join("b.txt")])));
-        let mut folder=Picker::new(Mode::Folder,Some(&near),None,&mut cx);
+        let mut folder=Picker::folder_with_title(Some(&near),"Select local folder contents to copy in",&mut cx).local_only();
         wait(&mut folder,&mut cx);
+        assert_eq!(folder.title(),"Select local folder contents to copy in");
+        assert_eq!(folder.mode(),Mode::Folder);
+        assert!(!folder.allow_system);
         assert_eq!(folder.accept(),Some(Choice::Folder(dir.clone())));
         assert_eq!(folder.click(CANCEL,Button::Left,&mut cx),Some(Choice::Cancel));
         fs::remove_dir_all(dir).unwrap();

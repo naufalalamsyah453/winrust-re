@@ -21,7 +21,7 @@ use windows::{
 use winrust_ui::{
     core::App,frame::{Button,Cx,Frame,Id,Mods},
     gfx::{Align,Canvas,Font,Rect},
-    widgets::{button::{button,Kind},look,picker::{Picker,Mode,Choice}},
+    widgets::{button::{button,Kind},look,picker::{Picker,Choice}},
     window::{Options,run as run_window},
 };
 
@@ -33,7 +33,7 @@ const BATCH:usize=16;
 const PAGE:usize=7;
 const MAX_COPY_BYTES:u64=16*1024*1024*1024;
 const COPY_CHUNK:usize=256*1024;
-use crate::jobs::{ExclusiveSlot,device_export::{Target,ImportSource,LockedImport,ImportFormat,IMPORT_EXTENSIONS,MAX_TRANSFER_BATCH,MAX_BATCH_BYTES,valid_leaf}};
+use crate::jobs::{ExclusiveSlot,device_export::{Target,ImportSource,ImportFolder,LockedImport,ImportFormat,IMPORT_EXTENSIONS,MAX_TRANSFER_BATCH,MAX_BATCH_BYTES,valid_leaf}};
 
 type WpdResult<T>=Result<T,String>;
 
@@ -386,7 +386,7 @@ impl Device{
         Ok(())
     }
 
-    fn copy_in(&self,folder:&UploadFolder,reviewed:&ImportSource,source:&mut LockedImport,confirmed:&[SourceStamp],p:&TransferProgress)->WpdResult<(String,SourceStamp)>{
+    fn copy_in(&self,folder:&UploadFolder,reviewed:&ImportSource,source:&mut LockedImport,confirmed:&[SourceStamp],source_folder:Option<&ImportFolder>,p:&TransferProgress)->WpdResult<(String,SourceStamp)>{
         p.check()?;
         source.check(reviewed)?;
         source.file.seek(SeekFrom::Start(0)).map_err(|e|format!("Cannot rewind locked source: {e}"))?;
@@ -407,6 +407,7 @@ impl Device{
             api(values.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE,&spec.content),"Set reviewed content type")?;
             api(values.SetGuidValue(&WPD_OBJECT_FORMAT,&spec.format),"Set reviewed file format")?;
         }
+        if let Some(source_folder)=source_folder{source_folder.check()?;}
         p.check()?;
         let mut stream=None;let mut optimal=0;let mut cookie=PWSTR(null_mut());
         let create=unsafe{content.CreateObjectWithPropertiesAndData(&values,&mut stream,&mut optimal,&mut cookie)};
@@ -426,6 +427,7 @@ impl Device{
             let latest=self.upload_preflight(folder,&reviewed.name)?;
             latest.require_confirmed(confirmed)?;
             source.check(reviewed)?;
+            if let Some(source_folder)=source_folder{source_folder.check()?;}
             p.begin_finalize()?;
             Ok(latest)
         })();
@@ -651,11 +653,11 @@ impl FolderExport{
     }
 }
 struct CopyPlan{token:u64,size:u64,items:Vec<CopyItem>,folder:Option<FolderExport>}
-struct ImportPlan{token:u64,device_id:Vec<u16>,size:u64,items:Vec<ImportSource>,folder:UploadFolder}
+struct ImportPlan{token:u64,device_id:Vec<u16>,size:u64,items:Vec<ImportSource>,folder:UploadFolder,source_folder:Option<ImportFolder>}
 #[derive(Clone,Debug)]
 struct ImportItemPreview{source:PathBuf,name:String,size:u64,format:ImportFormat}
 #[derive(Clone,Debug)]
-struct ImportPreview{token:u64,size:u64,items:Vec<ImportItemPreview>,folder:String,trail:String}
+struct ImportPreview{token:u64,size:u64,items:Vec<ImportItemPreview>,folder:String,trail:String,source_folder:Option<String>}
 #[derive(Clone,Debug)]
 struct CopyItemPreview{name:String,size:u64,final_path:PathBuf,partial_path:PathBuf}
 #[derive(Clone,Debug)]
@@ -665,6 +667,7 @@ enum Request{
     PrepareCopy{revision:u64,indices:Vec<usize>,folder:PathBuf},
     Export{token:u64,progress:Arc<TransferProgress>,slot:ExclusiveSlot},
     PrepareImport{revision:u64,paths:Vec<PathBuf>},
+    PrepareImportFolder{revision:u64,path:PathBuf},
     Import{token:u64,progress:Arc<TransferProgress>,slot:ExclusiveSlot},
     DiscardReview,
 }
@@ -804,14 +807,21 @@ impl Browser{
         let what=if plan.folder.is_some(){"Reviewed flat folder contents"}else{"Selected files"};
         Ok(format!("{what}: copied and byte-verified {count} files ({} bytes). The device sources were not changed.",plan.size))
     }
-    fn prepare_import(&mut self,revision:u64,paths:&[PathBuf])->WpdResult<ImportPreview>{
+    fn prepare_import(&mut self,revision:u64,paths:&[PathBuf],source_folder:Option<PathBuf>)->WpdResult<ImportPreview>{
         self.pending=None;self.pending_import=None;
         if revision!=self.revision{return Err("The listing changed before review. Refresh the device.".into())}
-        if paths.is_empty()||paths.len()>MAX_TRANSFER_BATCH{return Err("Select one to eight files.".into())}
+        if source_folder.is_some()&&!paths.is_empty()||source_folder.is_none()&&(paths.is_empty()||paths.len()>MAX_TRANSFER_BATCH){
+            return Err("Select one to eight files or one whole flat source folder.".into())
+        }
         let session=self.session.as_ref().ok_or("No device session is open.")?;
         let [..,parent,folder]=session.stack.as_slice()else{return Err("Open an ordinary device folder first.".into())};
         if folder.kind!=ObjectKind::Folder{return Err("Copy-in is supported only in ordinary device folders.".into())}
-        let sources=paths.iter().map(|path|ImportSource::review(path)).collect::<WpdResult<Vec<_>>>()?;
+        let (source_folder,sources)=if let Some(path)=source_folder{
+            let (folder,items)=ImportFolder::review(&path)?;
+            (Some(folder),items)
+        }else{
+            (None,paths.iter().map(|path|ImportSource::review(path)).collect::<WpdResult<Vec<_>>>()?)
+        };
         let size=ImportSource::validate_batch(&sources)?;
         let target=session.device.upload_folder(&folder.id,&parent.id)?;
         let trail=session.stack.iter().map(|p|p.name.as_str()).collect::<Vec<_>>().join(" / ");
@@ -820,11 +830,12 @@ impl Browser{
         let first=sources.first().ok_or("No files selected.")?;
         let catalog=session.device.upload_preflight(&target,&first.name)?;
         for source in &sources{catalog.require_free_name(&source.name)?;}
+        if let Some(folder)=&source_folder{folder.check()?;}
         self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
         let token=self.last_token;
         let items=sources.iter().map(|source|ImportItemPreview{source:source.path.clone(),name:source.name.clone(),size:source.size,format:source.format}).collect();
-        let preview=ImportPreview{token,size,items,folder:target.name.clone(),trail};
-        self.pending_import=Some(ImportPlan{token,device_id:session.device_id.clone(),size,items:sources,folder:target});
+        let preview=ImportPreview{token,size,items,folder:target.name.clone(),trail,source_folder:source_folder.as_ref().map(|f|f.path.display().to_string())};
+        self.pending_import=Some(ImportPlan{token,device_id:session.device_id.clone(),size,items:sources,folder:target,source_folder});
         Ok(preview)
     }
     fn import(&mut self,token:u64,progress:Arc<TransferProgress>,_slot:ExclusiveSlot)->WpdResult<String>{
@@ -838,6 +849,7 @@ impl Browser{
         // before opening a separate read/write session. On any refusal, none
         // is uploaded and the local locks are released.
         let mut locked=ImportSource::lock_batch(&plan.items,||progress.check()).map_err(|e|format!("No files uploaded. Local preflight failed: {e}"))?;
+        if let Some(folder)=&plan.source_folder{folder.check().map_err(|e|format!("No files uploaded. Source folder preflight failed: {e}"))?;}
         progress.check()?;
         let write_device=Device::open_access(&plan.device_id,true)?;
         let first=plan.items.first().ok_or("No files selected.")?;
@@ -852,16 +864,24 @@ impl Browser{
         let count=plan.items.len();
         let mut confirmed=Vec::with_capacity(count);
         for (i,(reviewed,source)) in plan.items.iter().zip(locked.iter_mut()).enumerate(){
-            match write_device.copy_in(&plan.folder,reviewed,source,&confirmed,&progress){
+            match write_device.copy_in(&plan.folder,reviewed,source,&confirmed,plan.source_folder.as_ref(),&progress){
                 Ok((status,stamp))=>{
                     confirmed.push(stamp);
                     progress.published()?;
-                    if count==1{return Ok(status)}
+                    // Count this object only after exact readback. If the
+                    // local namespace changed during commit/readback, stop
+                    // without claiming that the whole folder was transferred.
+                    if let Some(folder)=&plan.source_folder{
+                        if let Err(e)=folder.check(){
+                            return Err(format!("Uploaded and byte-verified {}/{count} reviewed files. {e} No later files attempted.",i+1))
+                        }
+                    }else if count==1{return Ok(status)}
                 }
                 Err(e)=>return Err(format!("Uploaded and byte-verified {i}/{count} files. Stopped at {}: {e} No later files attempted.",reviewed.name))
             }
         }
-        Ok(format!("Uploaded and byte-verified {count} files ({} bytes). The local sources were not changed.",plan.size))
+        let what=if plan.source_folder.is_some(){"Reviewed flat folder contents"}else{"Selected files"};
+        Ok(format!("{what}: uploaded and byte-verified {count} files ({} bytes). The local sources were not changed.",plan.size))
     }
     fn snapshot(&self)->Snapshot{
         Snapshot{
@@ -917,7 +937,8 @@ fn worker(hwnd:isize,owner:isize,commands:Receiver<Request>,results:Sender<Respo
         let response=match request{
             Request::PrepareCopy{revision,indices,folder}=>Response::Review(browser.prepare_copy(revision,&indices,folder)),
             Request::Export{token,progress,slot}=>Response::Export(browser.export(token,progress,slot)),
-            Request::PrepareImport{revision,paths}=>Response::ImportReview(browser.prepare_import(revision,&paths)),
+            Request::PrepareImport{revision,paths}=>Response::ImportReview(browser.prepare_import(revision,&paths,None)),
+            Request::PrepareImportFolder{revision,path}=>Response::ImportReview(browser.prepare_import(revision,&[],Some(path))),
             Request::Import{token,progress,slot}=>{
                 let result=browser.import(token,progress,slot);
                 // Always invalidate stale navigation rows after an upload attempt.
@@ -951,6 +972,7 @@ const STATUS:Id=16;
 const COPY_IN:Id=17;
 const SELECT_BATCH:Id=18;
 const COPY_SELECTED:Id=19;
+const FOLDER_IN:Id=20;
 const ROW:Id=30;
 const COPY_ROW:Id=50;
 const FOLDER_COPY_ROW:Id=60;
@@ -965,7 +987,7 @@ struct DeviceDialog{
     hwnd:isize,owner:isize,tx:Option<Sender<Request>>,rx:Option<Receiver<Response>>,
     snapshot:Snapshot,page:usize,busy:bool,error:String,status:String,
     selecting:bool,selected:Vec<usize>,
-    near:Option<PathBuf>,picker:Option<Picker>,pick_source:Option<(u64,Vec<usize>)>,pick_import:Option<u64>,
+    near:Option<PathBuf>,picker:Option<Picker>,pick_source:Option<(u64,Vec<usize>)>,pick_import:Option<(u64,bool)>,
     review:Option<CopyPreview>,import_review:Option<ImportPreview>,review_fitted:bool,review_page:usize,review_seen:Vec<bool>,progress:Option<Arc<TransferProgress>>,progress_import:bool,allow_close:bool,
 }
 impl DeviceDialog{
@@ -1038,26 +1060,37 @@ impl DeviceDialog{
                 ||indices.len()==1&&!self.selecting&&!self.snapshot.partial&&!self.snapshot.trail.is_empty()&&r.kind==ObjectKind::Folder&&r.folder_copyable)){return}
         self.pick_import=None;self.pick_source=Some((self.snapshot.revision,indices));
         let near=self.near.as_ref().map(|p|p.join("placeholder"));
-        self.picker=Some(Picker::new(Mode::Folder,near.as_deref(),None,cx).local_only());
+        self.picker=Some(Picker::folder_with_title(near.as_deref(),"Select local destination folder",cx).local_only());
         cx.invalidate();
     }
-    fn choose_upload(&mut self,cx:&mut Cx){
+    fn choose_upload(&mut self,cx:&mut Cx,folder:bool){
         if self.busy||self.selecting||!self.snapshot.can_import||!self.error.is_empty(){return}
-        self.pick_source=None;self.pick_import=Some(self.snapshot.revision);
+        self.pick_source=None;self.pick_import=Some((self.snapshot.revision,folder));
         let near=self.near.as_ref().map(|p|p.join("placeholder"));
-        self.picker=Some(Picker::open_filtered_multi(near.as_deref(),"Select local files to copy in","Supported media, PDF, ZIP, TXT, BIN",IMPORT_EXTENSIONS,cx).with_selection_limit(MAX_TRANSFER_BATCH).local_only());
+        self.picker=Some(if folder{
+            Picker::folder_with_title(near.as_deref(),"Select local folder contents to copy in",cx).local_only()
+        }else{
+            Picker::open_filtered_multi(near.as_deref(),"Select local files to copy in","Supported media, PDF, ZIP, TXT, BIN",IMPORT_EXTENSIONS,cx).with_selection_limit(MAX_TRANSFER_BATCH).local_only()
+        });
         cx.invalidate();
     }
     fn picker_choice(&mut self,choice:Option<Choice>,cx:&mut Cx){
         let Some(choice)=choice else{return};
         self.picker=None;
         let source=self.pick_source.take();
-        if let Some(revision)=self.pick_import.take(){
-            if let Choice::Open(paths)=choice{
-                if !paths.is_empty()&&paths.len()<=MAX_TRANSFER_BATCH{
-                    self.near=paths.first().and_then(|path|path.parent()).map(std::path::Path::to_owned);
-                    self.request(Request::PrepareImport{revision,paths});
-                }else{self.error="Select one to eight local files.".into();}
+        if let Some((revision,folder_mode))=self.pick_import.take(){
+            match (folder_mode,choice){
+                (false,Choice::Open(paths))=>{
+                    if !paths.is_empty()&&paths.len()<=MAX_TRANSFER_BATCH{
+                        self.near=paths.first().and_then(|path|path.parent()).map(std::path::Path::to_owned);
+                        self.request(Request::PrepareImport{revision,paths});
+                    }else{self.error="Select one to eight local files.".into();}
+                }
+                (true,Choice::Folder(path))=>{
+                    self.near=Some(path.clone());
+                    self.request(Request::PrepareImportFolder{revision,path});
+                }
+                _=>{}
             }
         }else if let (Choice::Folder(folder),Some((revision,indices)))=(choice,source){
             self.near=Some(folder.clone());
@@ -1174,22 +1207,27 @@ impl DeviceDialog{
         let Some(r)=self.import_review.as_ref()else{return};
         let Some(item)=r.items.get(self.review_page)else{self.review_fitted=false;return};
         let count=r.items.len();
-        let title=if count>1{format!("Review copy to device · {} of {count}",self.review_page+1)}else{"Review copy to device".into()};
+        let title=if r.source_folder.is_some(){format!("Review folder files to device · {} of {count}",self.review_page+1)}
+            else if count>1{format!("Review copy to device · {} of {count}",self.review_page+1)}else{"Review copy to device".into()};
         c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
-        let fields=[("Local source (kept unchanged)",item.source.display().to_string()),("Selected device / folder",r.trail.clone()),("Exact destination folder / new filename",format!("{} / {}",r.folder,item.name))];
+        let mut fields=Vec::new();
+        if let Some(folder)=&r.source_folder{fields.push(("Whole local source folder",folder.clone()));}
+        fields.extend([("Local source (kept unchanged)",item.source.display().to_string()),("Selected device / folder",r.trail.clone()),("Exact destination folder / new filename",format!("{} / {}",r.folder,item.name))]);
         let font=Font::new(13.0,400);
         let warning="Device-side changes are not atomic; do not modify this folder during upload.";
+        let notice=if r.source_folder.is_some(){"Copies all reviewed files into the current device folder; no subfolder created."}
+            else if count>1{"Creates new objects only. Earlier verified uploads remain if a later file stops."}else{"Creates a new device object only. Name conflicts are refused."};
         let summary=if count>1{format!("{} bytes · {} total bytes · {} · primary data only",item.size,r.size,item.format.label())}
             else{format!("{} bytes · {} · primary data only",item.size,item.format.label())};
-        self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0)&&c.measure(warning,look::BODY)<=w-40.0&&c.measure(&summary,look::BODY)<=w-40.0;
+        self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0)&&c.measure(warning,look::BODY)<=w-40.0&&c.measure(notice,look::BODY)<=w-40.0&&c.measure(&summary,look::BODY)<=w-40.0;
         if let Some(seen)=self.review_seen.get_mut(self.review_page){*seen=self.review_fitted;}
         for(i,(title,value))in fields.iter().enumerate(){
-            let y=66.0+i as f32*64.0;
+            let y=58.0+i as f32*(if r.source_folder.is_some(){51.0}else{64.0});
             c.text_fit(title,Rect::new(20.0,y,w-40.0,22.0),look::BODY,look::T2,Align::Start);
-            c.text_fit(value,Rect::new(20.0,y+24.0,w-40.0,30.0),font,look::T1,Align::Start);
+            c.text_fit(value,Rect::new(20.0,y+22.0,w-40.0,26.0),font,look::T1,Align::Start);
         }
         c.text_fit(&summary,Rect::new(20.0,268.0,w-40.0,30.0),look::BODY,look::T1,Align::Start);
-        c.text_fit(if count>1{"Creates new objects only. Earlier verified uploads remain if a later file stops."}else{"Creates a new device object only. Name conflicts are refused."},Rect::new(20.0,307.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(notice,Rect::new(20.0,307.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         c.text_fit(warning,Rect::new(20.0,335.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         if !self.review_fitted{
             c.text_fit("The full review does not fit. Enlarge this window or choose a shorter path.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
@@ -1201,7 +1239,7 @@ impl DeviceDialog{
         button(c,f,REVIEW_CANCEL,Rect::new(20.0,h-48.0,100.0,32.0),"Cancel",Kind::Quiet);
         if self.review_page>0{button(c,f,REVIEW_PREV,Rect::new(130.0,h-48.0,94.0,32.0),"Previous",Kind::Quiet);}
         if self.review_page+1<count{button(c,f,REVIEW_NEXT,Rect::new(234.0,h-48.0,94.0,32.0),"Next",Kind::Quiet);}
-        if self.review_ready(){button(c,f,REVIEW_GO,Rect::new(w-190.0,h-48.0,170.0,32.0),if count>1{"Upload all and verify"}else{"Upload and verify"},Kind::Accent);}
+        if self.review_ready(){button(c,f,REVIEW_GO,Rect::new(w-190.0,h-48.0,170.0,32.0),if count>1||r.source_folder.is_some(){"Upload all and verify"}else{"Upload and verify"},Kind::Accent);}
     }
     fn draw_progress(&self,c:&mut Canvas<'_>,f:&mut Frame<'_>,p:&TransferProgress){
         let(w,h)=f.size;
@@ -1254,11 +1292,15 @@ impl App for DeviceDialog{
                     button(c,f,COPY_SELECTED,Rect::new(186.0,80.0,156.0,30.0),&format!("Copy {} files…",self.selected.len()),Kind::Accent);
                 }
             }else{
-                button(c,f,DEVICES,Rect::new(20.0,80.0,104.0,30.0),"Devices",Kind::Quiet);
-                if !self.snapshot.trail.is_empty(){button(c,f,BACK,Rect::new(132.0,80.0,80.0,30.0),"Back",Kind::Quiet);}
-                if self.snapshot.can_import&&self.error.is_empty(){button(c,f,COPY_IN,Rect::new(222.0,80.0,128.0,30.0),"Copy in…",Kind::Quiet);}
+                button(c,f,DEVICES,Rect::new(20.0,80.0,82.0,30.0),"Devices",Kind::Quiet);
+                if !self.snapshot.trail.is_empty(){button(c,f,BACK,Rect::new(108.0,80.0,60.0,30.0),"Back",Kind::Quiet);}
+                let can_import=self.snapshot.can_import&&self.error.is_empty();
+                if can_import{
+                    button(c,f,COPY_IN,Rect::new(174.0,80.0,108.0,30.0),"Copy files in…",Kind::Quiet);
+                    button(c,f,FOLDER_IN,Rect::new(288.0,80.0,130.0,30.0),"Folder files in…",Kind::Quiet);
+                }
                 if self.error.is_empty()&&self.snapshot.rows.iter().filter(|r|r.batchable).count()>=2{
-                    button(c,f,SELECT_BATCH,Rect::new(360.0,80.0,130.0,30.0),"Select files",Kind::Quiet);
+                    button(c,f,SELECT_BATCH,Rect::new(if can_import{424.0}else{174.0},80.0,102.0,30.0),"Select files",Kind::Quiet);
                 }
                 button(c,f,REFRESH,Rect::new(w-120.0,80.0,100.0,30.0),"Refresh",Kind::Quiet);
             }
@@ -1346,7 +1388,8 @@ impl App for DeviceDialog{
             COPY_SELECTED if self.selecting&&self.selected.len()>=2=>self.choose_folder(self.selected.clone(),cx),
             DEVICES=>self.request(Request::Devices),
             REFRESH=>self.request(Request::Refresh),
-            COPY_IN=>self.choose_upload(cx),
+            COPY_IN=>self.choose_upload(cx,false),
+            FOLDER_IN=>self.choose_upload(cx,true),
             BACK if !self.snapshot.trail.is_empty()=>self.request(Request::Back),
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT if self.page+1<self.pages()=>self.page+=1,
@@ -1579,7 +1622,7 @@ mod tests{
         let mut dialog=DeviceDialog::new();
         let first=ImportItemPreview{source:PathBuf::from("a.txt"),name:"a.txt".into(),size:1,format:ImportFormat::Text};
         let second=ImportItemPreview{source:PathBuf::from("b.bin"),name:"b.bin".into(),size:2,format:ImportFormat::Binary};
-        dialog.import_review=Some(ImportPreview{token:1,size:3,items:vec![first,second],folder:"Target".into(),trail:"Phone / Target".into()});
+        dialog.import_review=Some(ImportPreview{token:1,size:3,items:vec![first,second],folder:"Target".into(),trail:"Phone / Target".into(),source_folder:None});
         dialog.review_seen=vec![true,false];dialog.review_fitted=true;
         assert_eq!(dialog.review_count(),2);
         assert!(!dialog.review_ready());
@@ -1665,12 +1708,37 @@ mod tests{
     }
 
     #[test]
+    fn folder_upload_picker_dispatches_only_the_review_request_for_current_revision(){
+        let mut dialog=DeviceDialog::new();
+        let (tx,rx)=mpsc::channel();
+        dialog.tx=Some(tx);
+        dialog.snapshot.revision=42;
+        dialog.snapshot.can_import=true;
+        let path=std::env::temp_dir();
+        dialog.near=Some(path.clone());
+        let mut cx=Cx::default();
+        dialog.choose_upload(&mut cx,true);
+        assert_eq!(dialog.picker.as_ref().map(|p|p.title()),Some("Select local folder contents to copy in"));
+        assert_eq!(dialog.pick_import,Some((42,true)));
+        dialog.picker_choice(Some(Choice::Cancel),&mut cx);
+        assert!(rx.try_recv().is_err());
+        assert!(dialog.pick_import.is_none()&&!dialog.busy);
+        dialog.choose_upload(&mut cx,true);
+        dialog.picker_choice(Some(Choice::Folder(path.clone())),&mut cx);
+        assert!(matches!(rx.try_recv(),Ok(Request::PrepareImportFolder{revision:42,path:p}) if p==path));
+        assert!(dialog.busy&&dialog.picker.is_none());
+    }
+
+    #[test]
     fn upload_requires_current_folder_revision_and_open_session(){
         let mut browser=Browser::new();
         browser.revision=9;
-        assert!(browser.prepare_import(8,&[PathBuf::from("data.txt")]).is_err());
+        assert!(browser.prepare_import(8,&[PathBuf::from("data.txt")],None).is_err());
         assert!(browser.pending_import.is_none());
-        assert!(browser.prepare_import(9,&[PathBuf::from("data.txt")]).is_err());
+        assert!(browser.prepare_import(9,&[PathBuf::from("data.txt")],None).is_err());
+        assert!(browser.prepare_import(8,&[],Some(PathBuf::from("folder"))).is_err());
+        assert!(browser.prepare_import(9,&[],Some(PathBuf::from("folder"))).is_err());
+        assert!(browser.prepare_import(9,&[PathBuf::from("data.txt")],Some(PathBuf::from("folder"))).is_err());
         assert!(!browser.snapshot().can_import);
         assert!(browser.pending_import.is_none());
     }

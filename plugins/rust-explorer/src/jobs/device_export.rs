@@ -256,6 +256,67 @@ impl ImportSource{
     }
 }
 
+/// The exact *whole* immediate contents of a reviewed local folder. The
+/// directory chain and every selected file are held by the existing batch
+/// locks at execution; new entries can still appear, so re-enumerate the
+/// entire bounded namespace before creating/committing each device object.
+#[derive(Debug)]
+pub(crate) struct ImportFolder{
+    pub(crate) path:PathBuf,
+    parent:QueueDir,
+    names:Vec<String>,
+}
+impl ImportFolder{
+    fn lock_dir(path:&Path)->Result<(Vec<File>,QueueDir),String>{
+        if path.file_name().is_none()||!path.to_str().is_some_and(reviewable_text)||protected(path){
+            return Err("Select an ordinary local source folder with a reviewable path, not a drive root.".into())
+        }
+        // This probe is only a path for the shared directory-chain guard;
+        // no file at this name is opened, created or removed.
+        let (locks,parent)=recovery::lock_external_parent(&path.join("winrust-folder-review.bin"))?;
+        if protected(&parent.canonical)||!locks.last().is_some_and(cut_ntfs){
+            return Err("Only ordinary local NTFS source folders are supported.".into())
+        }
+        Ok((locks,parent))
+    }
+
+    fn names(path:&Path)->Result<Vec<String>,String>{
+        let entries=std::fs::read_dir(path).map_err(|e|format!("Cannot list the whole source folder: {e}"))?;
+        let mut names=Vec::new();
+        for entry in entries{
+            let entry=entry.map_err(|e|format!("Incomplete source folder listing: {e}"))?;
+            if names.len()>=MAX_TRANSFER_BATCH{return Err("Folder contents copy-in supports at most eight files.".into())}
+            let name=entry.file_name().into_string().map_err(|_|"A source filename is not fully reviewable.")?;
+            if !valid_import_name(&name)||!entry.file_type().map_err(|e|format!("Cannot inspect folder entry: {e}"))?.is_file(){
+                return Err("Folder contains a subfolder, link or unsupported filename. Nothing uploaded; choose files individually.".into())
+            }
+            names.push(name);
+        }
+        if names.is_empty(){return Err("Folder contents copy-in requires at least one supported file.".into())}
+        names.sort();
+        Ok(names)
+    }
+
+    pub(crate) fn review(path:&Path)->Result<(Self,Vec<ImportSource>),String>{
+        let (_locks,parent)=Self::lock_dir(path)?;
+        let names=Self::names(path)?;
+        let items=names.iter().map(|name|ImportSource::review(&path.join(name))).collect::<Result<Vec<_>,_>>()?;
+        ImportSource::validate_batch(&items)?;
+        if items.iter().any(|item|item.parent!=parent)||Self::names(path)?!=names{
+            return Err("The source folder or its contents changed during review.".into())
+        }
+        Ok((Self{path:path.to_owned(),parent,names},items))
+    }
+
+    pub(crate) fn check(&self)->Result<(),String>{
+        let (_locks,parent)=Self::lock_dir(&self.path)?;
+        if parent!=self.parent||Self::names(&self.path)?!=self.names{
+            return Err("The reviewed local folder or its complete file list changed. Review the folder again.".into())
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -369,6 +430,57 @@ mod tests{
         let mut calls=0;
         assert!(ImportSource::lock_batch(&fresh,||{calls+=1;if calls==2{Err("canceled".into())}else{Ok(())}}).is_err());
         assert!(fs::write(&a,b"not locked").is_ok());
+    }
+
+    #[test]
+    fn flat_upload_reviews_every_child_and_refuses_unsupported_or_nested_entries(){
+        let dir=Scratch::new();
+        assert!(ImportFolder::review(&dir.0).is_err());
+        fs::write(dir.0.join("b.bin"),b"bb").unwrap();
+        fs::write(dir.0.join("a.txt"),b"a").unwrap();
+        let (folder,items)=ImportFolder::review(&dir.0).unwrap();
+        assert_eq!(folder.names,vec!["a.txt".to_owned(),"b.bin".to_owned()]);
+        assert_eq!(ImportSource::validate_batch(&items).unwrap(),3);
+        folder.check().unwrap();
+        let nested=dir.0.join("nested.txt");fs::create_dir(&nested).unwrap();
+        assert!(ImportFolder::review(&dir.0).is_err());
+        fs::remove_dir(&nested).unwrap();
+        let unsupported=dir.0.join("hidden.exe");fs::write(&unsupported,b"data").unwrap();
+        assert!(ImportFolder::review(&dir.0).is_err());
+        fs::remove_file(&unsupported).unwrap();
+        let conflict=dir.0.join("a.bin");fs::write(&conflict,b"data").unwrap();
+        assert!(ImportFolder::review(&dir.0).is_err());
+        fs::remove_file(&conflict).unwrap();
+        let bad_header=dir.0.join("wrong.jpg");fs::write(&bad_header,b"not jpeg").unwrap();
+        assert!(ImportFolder::review(&dir.0).is_err());
+        fs::remove_file(&bad_header).unwrap();
+        for i in 0..7{fs::write(dir.0.join(format!("extra{i}.txt")),b"extra").unwrap();}
+        assert!(ImportFolder::review(&dir.0).is_err());
+    }
+
+    #[test]
+    fn flat_upload_rechecks_exact_manifest_while_all_files_are_locked(){
+        let dir=Scratch::new();
+        let selected=dir.0.join("chosen");fs::create_dir(&selected).unwrap();
+        let a=selected.join("a.txt");let b=selected.join("b.bin");
+        fs::write(&a,b"a").unwrap();fs::write(&b,b"bb").unwrap();
+        let (folder,items)=ImportFolder::review(&selected).unwrap();
+        let locked=ImportSource::lock_batch(&items,||Ok(())).unwrap();
+        folder.check().unwrap();
+        assert!(fs::write(&a,b"changed").is_err());
+        let extra=selected.join("extra.txt");fs::write(&extra,b"new").unwrap();
+        assert!(folder.check().is_err());
+        fs::remove_file(&extra).unwrap();folder.check().unwrap();
+        drop(locked);
+        fs::rename(&b,dir.0.join("retained.bin")).unwrap();
+        assert!(folder.check().is_err());
+        fs::write(&b,b"bb").unwrap();
+        // Same name and data do not substitute for a different file identity.
+        assert!(ImportSource::lock_batch(&items,||Ok(())).is_err());
+        fs::rename(&selected,dir.0.join("old")).unwrap();
+        fs::create_dir(&selected).unwrap();
+        fs::write(&a,b"a").unwrap();fs::write(&b,b"bb").unwrap();
+        assert!(folder.check().is_err());
     }
 
     #[test]
