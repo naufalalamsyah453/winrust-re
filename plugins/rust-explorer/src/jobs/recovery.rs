@@ -2,7 +2,7 @@
 //! explicit frozen review and never execute the paths from recovery plans.
 //! Recovery plans are untrusted display hints, NEVER instructions or targets.
 use super::{fixed_path,queue_dir,replace_stamp,replace_stamp_handle,QueueDir,ReplaceStamp};
-use std::{collections::HashMap,fs::{self,File,OpenOptions},io::{self,BufRead,BufReader,Read,Seek,SeekFrom},os::windows::{fs::OpenOptionsExt,io::AsRawHandle},path::{Component,Path,PathBuf,Prefix},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicIsize,Ordering::Relaxed}},time::Instant};
+use std::{collections::HashMap,fs::{self,File,OpenOptions},io::{self,BufRead,BufReader,Read,Seek,SeekFrom,Write},os::windows::{fs::OpenOptionsExt,io::AsRawHandle},path::{Component,Path,PathBuf,Prefix},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicIsize,AtomicUsize,Ordering::Relaxed}},time::Instant};
 use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
 use winrust_ui::{core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect},widgets::{button::{button,Kind},field::{self,FieldStyle},field_model::{Ev,TextField},look},window::{Options,run}};
 
@@ -13,10 +13,13 @@ const ROWS:usize=6;
 const SEARCH:Id=20;const TARGET:Id=30;const PREV:Id=22;const NEXT:Id=23;
 const CLOSE:Id=24;const COPY:Id=25;const PLAN:Id=26;const ROW:Id=40;
 const RESTORE:Id=27;const CLEANUP:Id=28;const CONFIRM:Id=29;const BACK:Id=31;const HINT:Id=32;
+const EXPORT:Id=33;const EXPORT_CONFIRM:Id=34;const STOP:Id=35;
 const COMPLETE:u32=0x8000+79;
+const EXPORT_PROGRESS:u32=0x8000+80;
+const EXPORT_LIMIT:usize=16;
+const EXPORT_MAP:&str="WinRust recovery export.txt";
 static ACTIVE:AtomicBool=AtomicBool::new(false);
 static ACTIVE_HWND:AtomicIsize=AtomicIsize::new(0);
-static WORKING:AtomicBool=AtomicBool::new(false);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum RootKind{Replacement,Original}
 fn root_kind(path:&Path)->Option<RootKind>{
@@ -204,17 +207,78 @@ fn recover(entry:&Entry,target:&Path)->Result<(),String>{
     let _source_dirs=lock_entry_dirs(entry)?;
     let (_target_dirs,_target_id)=lock_external_parent(target)?;
     let mut source=checked_backup(entry,false)?;
+    copy_verified(&mut source,entry.stamp.size,target)
+}
+fn copy_verified(source:&mut File,size:u64,target:&Path)->Result<(),String>{
     // create_new is the overwrite gate, not a separate existence check.
     let mut dest=OpenOptions::new().read(true).write(true).create_new(true).share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(target).map_err(|e|format!("Cannot create a NEW file: {e}"))?;
     let copy=(||->io::Result<()>{
-        if io::copy(&mut source,&mut dest)?!=entry.stamp.size{return Err(io::ErrorKind::InvalidData.into())}
+        if io::copy(source,&mut dest)?!=size{return Err(io::ErrorKind::InvalidData.into())}
         dest.sync_all()?;
-        compare_primary(&mut source,&mut dest,entry.stamp.size)
+        compare_primary(source,&mut dest,size)
     })();
     // On uncertain failure retain the partial new file and the original;
     // never delete by pathname or claim a complete copy.
     copy.map_err(|e|format!("Copy incomplete: {e}. A partial new file may remain; original backup unchanged."))
+}
+
+fn export_name(i:usize)->String{format!("Recovered {:04}.file",i+1)}
+#[derive(Clone)]
+struct ExportPlan{items:Vec<Entry>,folder:PathBuf,id:QueueDir}
+impl ExportPlan{
+    fn capture(items:Vec<Entry>,folder:PathBuf)->Result<Self,String>{
+        if !(2..=EXPORT_LIMIT).contains(&items.len()){return Err(err("Filter to 2–16 backup files."))}
+        if review_lines(&folder).is_none()||items.iter().any(|e|review_lines(&e.path).is_none()){
+            return Err(err("A reviewed path is too long. Recover individual copies instead."))
+        }
+        let (_locks,id)=lock_external_parent(&folder.join(EXPORT_MAP))?;
+        let plan=Self{items,folder,id};plan.check_names()?;Ok(plan)
+    }
+    fn check_names(&self)->Result<(),String>{
+        for name in std::iter::once(EXPORT_MAP.to_owned()).chain((0..self.items.len()).map(export_name)){
+            if !super::destination_free(&self.folder.join(&name)){
+                return Err(format!("Output exists or cannot be checked: {name}. Choose another folder."))
+            }
+        }
+        Ok(())
+    }
+    // Lock and recheck all reviewed inputs before creating even the manifest.
+    // A late collision still fails atomically at create_new. No cleanup or
+    // rename of an existing file is ever attempted by this export.
+    fn execute(&self,cancel:&AtomicBool,mut progress:impl FnMut(usize))->Result<usize,String>{
+        let (_target_dirs,id)=lock_external_parent(&self.folder.join(EXPORT_MAP))?;
+        if id!=self.id{return Err(err("Destination folder changed. Review the export again."))}
+        let mut source_dirs=Vec::new();let mut sources=Vec::new();
+        for item in &self.items{
+            if cancel.load(Relaxed){return Ok(0)}
+            source_dirs.push(lock_entry_dirs(item)?);sources.push(checked_backup(item,false)?);
+        }
+        self.check_names()?;
+        if cancel.load(Relaxed){return Ok(0)}
+        let mut map=OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(self.folder.join(EXPORT_MAP))
+            .map_err(|e|format!("Cannot create new export list: {e}"))?;
+        let planned=(||->io::Result<()>{
+            writeln!(map,"WinRust recovery export — primary data only. PLANNED is not proof of completion.")?;
+            for (i,item) in self.items.iter().enumerate(){
+                writeln!(map,"PLANNED {} <- {:?} | {} bytes | untrusted hint: {:?}",export_name(i),item.path,item.stamp.size,item.hint)?;
+            }
+            map.sync_all()
+        })();
+        planned.map_err(|e|format!("Cannot write export list: {e}. A partial list may remain; originals kept."))?;
+        let mut done=0;
+        for (i,(item,source)) in self.items.iter().zip(sources.iter_mut()).enumerate(){
+            if cancel.load(Relaxed){break}
+            copy_verified(source,item.stamp.size,&self.folder.join(export_name(i)))
+                .map_err(|e|format!("{done}/{} verified. {e}",self.items.len()))?;
+            done+=1;
+            progress(done);
+            writeln!(map,"VERIFIED {}",export_name(i)).and_then(|_|map.sync_all())
+                .map_err(|e|format!("{done}/{} copies verified, but export list update failed: {e}. Originals kept.",self.items.len()))?;
+        }
+        Ok(done)
+    }
 }
 
 /// Same-volume restore moves the verified file object itself. This keeps its
@@ -320,6 +384,7 @@ fn review_lines(path:&Path)->Option<Vec<String>>{
 }
 
 pub(crate) fn show(owner:isize,dir:PathBuf){
+    if ACTIVE.load(Relaxed){let hwnd=ACTIVE_HWND.load(Relaxed);if hwnd!=0{winrust_ui::window::reveal_popup(hwnd);}return}
     if super::busy(){crate::transfer_popup::job_error("Finish the active transfer before inspecting recovery files.".into());return}
     if ACTIVE.swap(true,Relaxed){let hwnd=ACTIVE_HWND.load(Relaxed);if hwnd!=0{winrust_ui::window::reveal_popup(hwnd);}return}
     if std::thread::Builder::new().name("recovery-manager".into()).spawn(move||{
@@ -334,11 +399,11 @@ pub(crate) fn show(owner:isize,dir:PathBuf){
         ACTIVE.store(false,Relaxed);
     }).is_err(){ACTIVE.store(false,Relaxed);crate::transfer_popup::job_error("Could not open Recovery Manager.".into());}
 }
-struct Manager{owner:isize,dir:PathBuf,catalog:Catalog,filtered:Vec<usize>,selected:Option<usize>,page:usize,search:TextField,target:TextField,status:String,hwnd:isize,clock:Instant,working:bool,review:Option<Review>,result:Arc<Mutex<Option<Outcome>>>}
+struct Manager{owner:isize,dir:PathBuf,catalog:Catalog,filtered:Vec<usize>,selected:Option<usize>,page:usize,search:TextField,target:TextField,status:String,hwnd:isize,clock:Instant,working:bool,review:Option<Review>,export_review:Option<ExportPlan>,export_page:usize,export_total:usize,export_cancel:Arc<AtomicBool>,export_progress:Arc<AtomicUsize>,result:Arc<Mutex<Option<Outcome>>>}
 impl Manager{
     fn new(owner:isize,dir:PathBuf,catalog:Catalog)->Self{
         let filtered=(0..catalog.entries.len()).collect();
-        Self{owner,dir,catalog,filtered,selected:None,page:0,search:TextField::new(),target:TextField::new(),status:String::new(),hwnd:0,clock:Instant::now(),working:false,review:None,result:Arc::new(Mutex::new(None))}
+        Self{owner,dir,catalog,filtered,selected:None,page:0,search:TextField::new(),target:TextField::new(),status:String::new(),hwnd:0,clock:Instant::now(),working:false,review:None,export_review:None,export_page:0,export_total:0,export_cancel:Arc::new(AtomicBool::new(false)),export_progress:Arc::new(AtomicUsize::new(0)),result:Arc::new(Mutex::new(None))}
     }
     fn now(&self)->u64{self.clock.elapsed().as_millis() as u64}
     fn pages(&self)->usize{self.filtered.len().div_ceil(ROWS).max(1)}
@@ -348,7 +413,7 @@ impl Manager{
         self.page=0;self.selected=None;
     }
     fn begin(&mut self,action:Action){
-        if self.working||self.review.is_some(){return}
+        if self.working||self.review.is_some()||self.export_review.is_some(){return}
         let Some(i)=self.selected else{return};
         if self.target.text.trim().is_empty(){return}
         let target=PathBuf::from(self.target.text.trim());
@@ -364,7 +429,7 @@ impl Manager{
     }
     fn start_work(&mut self,review:Review){
         if self.working{return}
-        if super::busy()||WORKING.swap(true,Relaxed){self.status="A file operation is running. Try again.".into();return}
+        let Some(slot)=super::RecoverySlot::acquire()else{self.status="A file operation is running. Try again.".into();return};
         let Review{entry,target,action}=review;
         let owner=self.owner;let hwnd=self.hwnd;let result=self.result.clone();
         self.working=true;self.status=match action{
@@ -383,11 +448,65 @@ impl Manager{
                 Err(e)=>(e,None),
             };
             *result.lock().unwrap()=Some(Outcome{message:message.clone(),removed});
-            WORKING.store(false,Relaxed);
+            drop(slot);
             winrust_ui::window::post(hwnd,COMPLETE,0,0);
             crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,message);
             winrust_ui::window::post(owner,crate::fm::live::MSG_RELOAD,0,0);
-        }).is_err(){WORKING.store(false,Relaxed);self.working=false;self.status="Could not start recovery operation.".into();}
+        }).is_err(){self.working=false;self.status="Could not start recovery operation.".into();}
+    }
+    fn begin_export(&mut self){
+        if self.working||self.review.is_some()||self.export_review.is_some(){return}
+        if self.catalog.truncated{self.status="Limited catalog: recover individual copies instead.".into();return}
+        let items=self.filtered.iter().map(|i|self.catalog.entries[*i].clone()).collect();
+        match ExportPlan::capture(items,PathBuf::from(self.target.text.trim())){
+            Ok(plan)=>{self.export_review=Some(plan);self.export_page=0;},
+            Err(e)=>self.status=e,
+        }
+    }
+    fn start_export(&mut self,plan:ExportPlan){
+        if self.working{return}
+        let Some(slot)=super::RecoverySlot::acquire()else{self.status="A file operation is running. Try again.".into();return};
+        let owner=self.owner;let hwnd=self.hwnd;let result=self.result.clone();
+        let cancel=self.export_cancel.clone();let progress=self.export_progress.clone();
+        let total=plan.items.len();
+        cancel.store(false,Relaxed);progress.store(0,Relaxed);
+        self.export_total=total;self.working=true;self.status=format!("0/{total} copies verified…");
+        if std::thread::Builder::new().name("recovery-export".into()).spawn(move||{
+            let outcome=plan.execute(&cancel,|n|{progress.store(n,Relaxed);winrust_ui::window::post(hwnd,EXPORT_PROGRESS,0,0);});
+            let message=match outcome{
+                Ok(n) if n==total=>format!("{n}/{total} copies verified. Original backups kept."),
+                Ok(n)=>format!("Stopped after {n}/{total} verified copies. Original backups kept."),
+                Err(e)=>e,
+            };
+            *result.lock().unwrap()=Some(Outcome{message:message.clone(),removed:None});
+            drop(slot);
+            winrust_ui::window::post(hwnd,COMPLETE,0,0);
+            crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,message);
+            winrust_ui::window::post(owner,crate::fm::live::MSG_RELOAD,0,0);
+        }).is_err(){self.working=false;self.export_total=0;self.status="Could not start export.".into();}
+    }
+    fn draw_export_review(&self,c:&mut Canvas<'_>,f:&mut Frame<'_>,plan:&ExportPlan){
+        let(w,h)=f.size;let i=self.export_page;let item=&plan.items[i];
+        c.text_fit(&format!("Recover {} copies?",plan.items.len()),Rect::new(20.0,12.0,w-40.0,38.0),Font::new(24.0,600),look::T1,Align::Start);
+        c.text_fit("Existing destination folder",Rect::new(20.0,56.0,w-40.0,23.0),look::BODY,look::T2,Align::Start);
+        let mut y=81.0;
+        for line in review_lines(&plan.folder).unwrap_or_default(){
+            c.text_fit(&line,Rect::new(24.0,y,w-48.0,20.0),look::BODY,look::T1,Align::Start);y+=20.0;
+        }
+        c.text_fit(&format!("Backup {} of {} · {} · {}",i+1,plan.items.len(),export_name(i),crate::size_text(item.stamp.size)),Rect::new(20.0,y+8.0,w-40.0,23.0),look::BODY,look::T2,Align::Start);y+=34.0;
+        for line in review_lines(&item.path).unwrap_or_default(){
+            c.text_fit(&line,Rect::new(24.0,y,w-48.0,20.0),look::BODY,look::T1,Align::Start);y+=20.0;
+        }
+        y+=12.0;
+        for line in ["All reviewed matches are copied to separate new files, with a text mapping list.",
+            "Primary data only; original backups and metadata stay in place.",
+            "No overwrite or removal. Failure stops export; new partial files may remain."]{
+            c.text_fit(line,Rect::new(20.0,y,w-40.0,23.0),look::BODY,look::T2,Align::Start);y+=23.0;
+        }
+        button(c,f,BACK,Rect::new(20.0,h-46.0,110.0,32.0),"Cancel",Kind::Quiet);
+        if i>0{button(c,f,PREV,Rect::new(140.0,h-46.0,94.0,32.0),"Previous",Kind::Quiet);}
+        if i+1<plan.items.len(){button(c,f,NEXT,Rect::new(240.0,h-46.0,94.0,32.0),"Next",Kind::Quiet);}
+        button(c,f,EXPORT_CONFIRM,Rect::new(w-220.0,h-46.0,200.0,32.0),"Recover all copies",Kind::Accent);
     }
     fn draw_review(&self,c:&mut Canvas<'_>,f:&mut Frame<'_>,review:&Review){
         let(w,h)=f.size;let cleanup=review.action==Action::Cleanup;
@@ -427,6 +546,7 @@ impl App for Manager{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         if let Some(review)=&self.review{self.draw_review(c,f,review);return}
+        if let Some(plan)=&self.export_review{self.draw_export_review(c,f,plan);return}
         c.text_fit("Recovery Manager",Rect::new(20.0,12.0,w-40.0,36.0),Font::new(24.0,600),look::T1,Align::Start);
         c.text_fit(&self.dir.display().to_string(),Rect::new(20.0,49.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
         let count=format!("{} files · {} recovery folders · {} unavailable{}",self.catalog.entries.len(),self.catalog.roots,self.catalog.omitted,if self.catalog.truncated{" · limited list"}else{""});
@@ -450,11 +570,17 @@ impl App for Manager{
             button(c,f,PLAN,Rect::new(w-145.0,445.0,125.0,25.0),"Copy plan path",Kind::Quiet);
             if !e.hint.is_empty(){button(c,f,HINT,Rect::new(w-244.0,445.0,94.0,25.0),"Copy hint",Kind::Quiet);}
         }else{c.text_fit("Select a file to recover. Plan hints are not proof of completion.",Rect::new(20.0,445.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);}
-        field::field_with(c,f,TARGET,Rect::new(20.0,477.0,w-40.0,32.0),&mut self.target,"Full path outside recovery folders (new target or comparison file)",&FieldStyle::INPUT);
-        c.text_fit("Copy or restore: enter an unused path. Cleanup: enter an existing comparison file.",Rect::new(20.0,514.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("Restore moves the original object; cleanup permanently removes only a verified backup.",Rect::new(20.0,537.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        field::field_with(c,f,TARGET,Rect::new(20.0,477.0,w-40.0,32.0),&mut self.target,"Full file path, or existing folder for batch copies",&FieldStyle::INPUT);
+        c.text_fit("Copy/restore: unused file. Batch: existing folder. Cleanup: comparison file.",Rect::new(20.0,514.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Batch copies all 2–16 matches. Restore moves the original; cleanup removes a backup.",Rect::new(20.0,537.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
         c.text_fit(&self.status,Rect::new(20.0,562.0,w-40.0,24.0),look::BODY,look::T1,Align::Start);
         button(c,f,CLOSE,Rect::new(20.0,h-38.0,90.0,30.0),if self.working{"Hide"}else{"Close"},Kind::Quiet);
+        if self.working&&self.export_total>0&&!self.export_cancel.load(Relaxed){
+            button(c,f,STOP,Rect::new(115.0,h-38.0,150.0,30.0),"Stop after file",Kind::Quiet);
+        }
+        if !self.working&&!self.catalog.truncated&&(2..=EXPORT_LIMIT).contains(&self.filtered.len())&&!self.target.text.trim().is_empty(){
+            button(c,f,EXPORT,Rect::new(115.0,h-38.0,150.0,30.0),&format!("Review {} copies",self.filtered.len()),Kind::Quiet);
+        }
         if self.selected.is_some()&&!self.target.text.trim().is_empty()&&!self.working{
             button(c,f,CLEANUP,Rect::new(w-420.0,h-38.0,120.0,30.0),"Review cleanup",Kind::Quiet);
             button(c,f,RESTORE,Rect::new(w-295.0,h-38.0,130.0,30.0),"Restore original",Kind::Quiet);
@@ -463,6 +589,16 @@ impl App for Manager{
     }
     fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
         if b!=Button::Left{return}
+        if let Some(plan)=&self.export_review{
+            match id{
+                BACK=>self.export_review=None,
+                PREV=>self.export_page=self.export_page.saturating_sub(1),
+                NEXT=>self.export_page=(self.export_page+1).min(plan.items.len()-1),
+                EXPORT_CONFIRM=>if let Some(plan)=self.export_review.take(){self.start_export(plan);},
+                _=>{}
+            }
+            cx.invalidate();return
+        }
         if self.review.is_some(){
             match id{BACK=>self.review=None,CONFIRM=>{if let Some(review)=self.review.take(){self.start_work(review);}},_=>{}}
             cx.invalidate();return
@@ -472,6 +608,8 @@ impl App for Manager{
             id if id==SEARCH+1=>{self.search.set_text("");self.refilter();},
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT=>self.page=(self.page+1).min(self.pages()-1),
+            EXPORT=>self.begin_export(),
+            STOP=>if self.working&&self.export_total>0{self.export_cancel.store(true,Relaxed);self.status="Stopping after the current file…".into();},
             COPY=>self.begin(Action::Copy),
             RESTORE=>self.begin(Action::Restore),
             CLEANUP=>self.begin(Action::Cleanup),
@@ -486,17 +624,17 @@ impl App for Manager{
         cx.invalidate();
     }
     fn down(&mut self,id:Id,_:Button,x:f32,_:f32,cx:&mut Cx){
-        if self.review.is_some(){return}
+        if self.review.is_some()||self.export_review.is_some(){return}
         let now=self.now();match id{SEARCH=>self.search.mouse_down(x,cx.mods.shift,now),TARGET=>self.target.mouse_down(x,cx.mods.shift,now),_=>return};cx.invalidate();
     }
     fn drag(&mut self,id:Id,x:f32,_:f32,cx:&mut Cx){
-        if self.review.is_some(){return}
+        if self.review.is_some()||self.export_review.is_some(){return}
         let now=self.now();match id{SEARCH=>self.search.mouse_drag(x,now),TARGET=>self.target.mouse_drag(x,now),_=>return};cx.invalidate();
     }
     fn release(&mut self,id:Id,_:&mut Cx){match id{SEARCH=>self.search.mouse_up(),TARGET=>self.target.mouse_up(),_=>{}}}
     fn key(&mut self,vk:u32,m:Mods,cx:&mut Cx)->bool{
-        if vk==0x1b{if self.review.take().is_some(){cx.invalidate()}else{cx.close_window()}return true}
-        if self.review.is_some(){return false}
+        if vk==0x1b{if self.review.take().is_some()||self.export_review.take().is_some(){cx.invalidate()}else{cx.close_window()}return true}
+        if self.review.is_some()||self.export_review.is_some(){return false}
         let now=self.now();
         match cx.focus{
             Some(SEARCH)=>{let ev=field::key(&mut self.search,cx,vk,m,now);if ev==Ev::Edited{self.refilter()}if ev.used(){cx.invalidate();return true}},
@@ -506,16 +644,19 @@ impl App for Manager{
         false
     }
     fn text(&mut self,s:&str,cx:&mut Cx){
-        if self.review.is_some(){return}
+        if self.review.is_some()||self.export_review.is_some(){return}
         let now=self.now();
         match cx.focus{Some(SEARCH)=>{field::text(&mut self.search,s,now);self.refilter()},Some(TARGET)=>field::text(&mut self.target,s,now),_=>return};
         cx.invalidate()
     }
     fn message(&mut self,msg:u32,_:usize,_:isize,cx:&mut Cx){
+        if msg==EXPORT_PROGRESS&&self.working&&self.export_total>0{
+            self.status=format!("{}/{} copies verified{}",self.export_progress.load(Relaxed),self.export_total,if self.export_cancel.load(Relaxed){" · stopping…"}else{"…"});cx.invalidate();
+        }
         if msg==COMPLETE{
             let outcome=self.result.lock().unwrap().take();
             if let Some(outcome)=outcome{
-                self.status=outcome.message;self.working=false;
+                self.status=outcome.message;self.working=false;self.export_total=0;
                 if let Some(path)=outcome.removed{self.catalog.entries.retain(|e|e.path!=path);self.refilter();}
             }
             cx.invalidate();
@@ -668,6 +809,78 @@ mod tests{
         assert!(m.review.is_none());assert!(!m.working);
         assert_eq!(fs::read(&file).unwrap(),b"backup data");
         assert_eq!(fs::read(&peer).unwrap(),b"backup data");
+        fs::remove_dir_all(d).unwrap();
+    }
+    fn export_sample(tag:&str)->(PathBuf,PathBuf,Vec<Entry>){
+        let d=scratch(tag);let root=d.join(REPLACEMENT);
+        let previous=root.join("previous");let incoming=root.join("incoming");
+        fs::create_dir_all(&previous).unwrap();fs::create_dir_all(&incoming).unwrap();
+        fs::write(previous.join("0001.file"),b"previous").unwrap();
+        fs::write(incoming.join("0001.file"),b"incoming").unwrap();
+        let output=d.join("export");fs::create_dir(&output).unwrap();
+        let entries=scan(&d).unwrap().entries;assert_eq!(entries.len(),2);
+        (d,output,entries)
+    }
+    #[test]
+    fn batch_export_maps_duplicate_leaf_names_and_keeps_originals(){
+        let(d,output,items)=export_sample("export-complete");
+        let plan=ExportPlan::capture(items.clone(),output.clone()).unwrap();
+        let mut progress=Vec::new();
+        assert_eq!(plan.execute(&AtomicBool::new(false),|n|progress.push(n)).unwrap(),2);
+        assert_eq!(progress,vec![1,2]);
+        let map=fs::read_to_string(output.join(EXPORT_MAP)).unwrap();
+        for (i,item) in items.iter().enumerate(){
+            assert_eq!(fs::read(output.join(export_name(i))).unwrap(),fs::read(&item.path).unwrap());
+            assert!(map.contains(&format!("PLANNED {}",export_name(i))));
+            assert!(map.contains(&format!("VERIFIED {}",export_name(i))));
+        }
+        assert!(ExportPlan::capture(items,output).is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn batch_export_rejects_stale_sources_and_late_preflight_collisions(){
+        let(d,output,items)=export_sample("export-stale");
+        let plan=ExportPlan::capture(items.clone(),output.clone()).unwrap();
+        let collision=output.join(export_name(1));
+        fs::write(&collision,b"keep").unwrap();
+        assert!(plan.execute(&AtomicBool::new(false),|_|{}).is_err());
+        assert!(!output.join(EXPORT_MAP).exists());
+        assert_eq!(fs::read(&collision).unwrap(),b"keep");
+        fs::remove_file(collision).unwrap();
+        fs::write(&items[1].path,b"changed content and length").unwrap();
+        assert!(plan.execute(&AtomicBool::new(false),|_|{}).is_err());
+        assert!(!output.join(export_name(0)).exists());
+        assert!(!output.join(EXPORT_MAP).exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn batch_export_refuses_replaced_destination_folder(){
+        let(d,output,items)=export_sample("export-destination");
+        let plan=ExportPlan::capture(items,output.clone()).unwrap();
+        let old=d.join("old export");fs::rename(&output,&old).unwrap();
+        fs::create_dir(&output).unwrap();
+        assert!(plan.execute(&AtomicBool::new(false),|_|{}).is_err());
+        assert_eq!(fs::read_dir(&output).unwrap().count(),0);
+        assert_eq!(fs::read_dir(&old).unwrap().count(),0);
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn batch_export_stops_between_verified_files_and_refuses_late_overwrite(){
+        let(d,output,items)=export_sample("export-stop");
+        let plan=ExportPlan::capture(items.clone(),output.clone()).unwrap();
+        let cancel=AtomicBool::new(false);
+        assert_eq!(plan.execute(&cancel,|_|cancel.store(true,Relaxed)).unwrap(),1);
+        assert!(output.join(export_name(0)).exists());
+        assert!(!output.join(export_name(1)).exists());
+        let map=fs::read_to_string(output.join(EXPORT_MAP)).unwrap();
+        assert!(map.contains("VERIFIED Recovered 0001.file"));
+        assert!(!map.contains("VERIFIED Recovered 0002.file"));
+        let other=d.join("another export");fs::create_dir(&other).unwrap();
+        let plan=ExportPlan::capture(items.clone(),other.clone()).unwrap();
+        let e=plan.execute(&AtomicBool::new(false),|_|fs::write(other.join(export_name(1)),b"late collision").unwrap()).unwrap_err();
+        assert!(e.contains("1/2 verified"));
+        assert_eq!(fs::read(other.join(export_name(1))).unwrap(),b"late collision");
+        assert!(items.iter().all(|item|item.path.is_file()));
         fs::remove_dir_all(d).unwrap();
     }
     #[test]
