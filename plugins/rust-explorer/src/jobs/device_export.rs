@@ -35,7 +35,7 @@ impl Target{
         }
         Ok(Self{final_path,partial_path,parent})
     }
-    pub(crate) fn begin(&self)->Result<Stage,String>{
+    fn checked_parent(&self)->Result<(Vec<File>,QueueDir),String>{
         let (locks,parent)=recovery::lock_external_parent(&self.final_path)?;
         if parent!=self.parent||protected(&parent.canonical)||!locks.last().is_some_and(cut_ntfs){
             return Err("The reviewed destination folder changed. Nothing was created.".into())
@@ -43,6 +43,12 @@ impl Target{
         if !destination_free(&self.final_path)||!destination_free(&self.partial_path){
             return Err("A destination name is now occupied or unavailable. Nothing was created.".into())
         }
+        Ok((locks,parent))
+    }
+    pub(crate) fn preflight(&self)->Result<(),String>{self.checked_parent().map(|_|())}
+    pub(crate) fn same_parent(&self,other:&Self)->bool{self.parent==other.parent}
+    pub(crate) fn begin(&self)->Result<Stage,String>{
+        let (locks,parent)=self.checked_parent()?;
         let f=OpenOptions::new().read(true).write(true).access_mode(GENERIC_READ|GENERIC_WRITE|DELETE)
             .create_new(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&self.partial_path).map_err(|e|format!("Could not create a new partial file: {e}"))?;
@@ -312,6 +318,21 @@ mod tests{
         assert!(valid_leaf("photo 01.jpg"));
         assert!(valid_leaf("旅行.jpg"));
         assert!(!valid_leaf(&"x".repeat(181)));
+    }
+
+    #[test]
+    fn batch_destination_preflight_does_not_create_or_replace_anything(){
+        let dir=Scratch::new();
+        let first=Target::review(&dir.0,"one.bin").unwrap();
+        let second=Target::review(&dir.0,"two.bin").unwrap();
+        assert!(first.same_parent(&second));
+        first.preflight().unwrap();second.preflight().unwrap();
+        assert!(!first.final_path.exists()&&!first.partial_path.exists());
+        assert!(!second.final_path.exists()&&!second.partial_path.exists());
+        fs::write(&second.partial_path,b"existing").unwrap();
+        assert!(second.preflight().is_err());
+        assert!(!first.final_path.exists()&&!first.partial_path.exists());
+        assert_eq!(fs::read(&second.partial_path).unwrap().as_slice(),b"existing");
     }
 
     #[test]

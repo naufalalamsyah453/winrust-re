@@ -8,7 +8,7 @@ use std::{
     ptr::null_mut,
     path::PathBuf,
     io::{self,Read,Write,Seek,SeekFrom},
-    sync::{Arc,atomic::{AtomicBool,AtomicU8,AtomicU64,Ordering},mpsc::{self,Receiver,Sender}},
+    sync::{Arc,atomic::{AtomicBool,AtomicU8,AtomicU64,AtomicUsize,Ordering},mpsc::{self,Receiver,Sender}},
 };
 use windows::{
     core::{GUID,PCWSTR,PWSTR,Interface,w},
@@ -32,6 +32,8 @@ const MAX_DEPTH:usize=32;
 const BATCH:usize=16;
 const PAGE:usize=7;
 const MAX_COPY_BYTES:u64=16*1024*1024*1024;
+const MAX_EXPORT_BATCH:usize=8;
+const MAX_BATCH_BYTES:u64=32*1024*1024*1024;
 const COPY_CHUNK:usize=256*1024;
 use crate::jobs::{ExclusiveSlot,device_export::{Target,ImportSource,ImportFormat,IMPORT_EXTENSIONS,valid_leaf}};
 
@@ -122,9 +124,9 @@ fn source_stamp(v:&IPortableDeviceValues,id:&[u16],parent:&[u16])->Option<Source
 #[derive(Clone,Debug)]
 struct Entry{id:Vec<u16>,name:String,kind:ObjectKind,size:Option<u64>,copy:Option<SourceStamp>,collision_names:Option<Vec<String>>}
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct DisplayRow{name:String,kind:ObjectKind,size:Option<u64>,copyable:bool}
+struct DisplayRow{name:String,kind:ObjectKind,size:Option<u64>,copyable:bool,batchable:bool}
 impl From<&Entry> for DisplayRow{
-    fn from(e:&Entry)->Self{Self{name:e.name.clone(),kind:e.kind.clone(),size:e.size,copyable:e.copy.is_some()}}
+    fn from(e:&Entry)->Self{Self{name:e.name.clone(),kind:e.kind.clone(),size:e.copy.as_ref().map(|s|s.size).or(e.size),copyable:e.copy.is_some(),batchable:e.copy.as_ref().is_some_and(|s|s.name.is_ascii())}}
 }
 // The provider's shortened display labels are not sufficient to rule out
 // collisions. Refuse a folder containing unknown or non-ASCII sibling names
@@ -266,8 +268,9 @@ impl Device{
         Ok(ResourceReader{stream:stream.ok_or("No file data stream was returned.")?,_resources:resources})
     }
 
-    fn copy_out(&self,plan:&CopyPlan,p:&TransferProgress)->WpdResult<String>{
+    fn copy_out(&self,plan:&CopyItem,p:&TransferProgress)->WpdResult<String>{
         p.check()?;
+        p.verifying.store(false,Ordering::Release);
         self.check_source(&plan.source)?;
         let mut reader=self.resource(&plan.source)?;
         p.check()?;
@@ -498,15 +501,32 @@ impl Write for ResourceWriter<'_>{
 const RUNNING:u8=0;
 const CANCELLED:u8=1;
 const FINALIZING:u8=2;
-struct TransferProgress{total:u64,written:AtomicU64,verified:AtomicU64,verifying:AtomicBool,state:AtomicU8}
+struct TransferProgress{total:u64,written:AtomicU64,verified:AtomicU64,verifying:AtomicBool,state:AtomicU8,items:usize,completed:AtomicUsize,stop_after_current:AtomicBool}
 impl TransferProgress{
-    fn new(total:u64)->Self{Self{total,written:AtomicU64::new(0),verified:AtomicU64::new(0),verifying:AtomicBool::new(false),state:AtomicU8::new(RUNNING)}}
+    fn new(total:u64)->Self{Self::batch(total,1)}
+    fn batch(total:u64,items:usize)->Self{Self{total,written:AtomicU64::new(0),verified:AtomicU64::new(0),verifying:AtomicBool::new(false),state:AtomicU8::new(RUNNING),items,completed:AtomicUsize::new(0),stop_after_current:AtomicBool::new(false)}}
     fn cancel(&self)->bool{self.state.compare_exchange(RUNNING,CANCELLED,Ordering::AcqRel,Ordering::Acquire).is_ok()}
+    fn stop(&self){self.stop_after_current.store(true,Ordering::Release);self.cancel();}
     fn check(&self)->WpdResult<()>{
         if self.state.load(Ordering::Acquire)!=CANCELLED{Ok(())}else{Err("Copy canceled before final publication.".into())}
     }
     fn begin_finalize(&self)->WpdResult<()>{
         self.state.compare_exchange(RUNNING,FINALIZING,Ordering::AcqRel,Ordering::Acquire).map(|_|()).map_err(|_|"Copy canceled before final publication.".into())
+    }
+    // Only the worker transitions out of FINALIZING, after confirmed local
+    // publication. Cancellation during publication cannot undo a file; it
+    // becomes available again for the next item, never rolls back completed files.
+    fn published(&self)->WpdResult<usize>{
+        let done=self.completed.load(Ordering::Acquire);
+        if self.state.load(Ordering::Acquire)!=FINALIZING||done>=self.items{return Err("Publication state could not be confirmed.".into())}
+        let done=done+1;
+        self.completed.store(done,Ordering::Release);
+        if done<self.items{
+            self.verifying.store(false,Ordering::Release);
+            self.state.store(RUNNING,Ordering::Release);
+            if self.stop_after_current.load(Ordering::Acquire){self.cancel();}
+        }
+        Ok(done)
     }
 }
 fn check_eof(reader:&mut impl Read,p:&TransferProgress)->WpdResult<()>{
@@ -548,15 +568,45 @@ fn verify_exact(remote:&mut impl Read,local:&mut impl Read,size:u64,p:&TransferP
     check_eof(remote,p)?;
     check_eof(local,p)
 }
-struct CopyPlan{token:u64,source:SourceStamp,target:Target}
+// Review every exact source and both destination names before any export.
+// The bounded first batch is ASCII-only; do not guess the target volume's
+// Unicode equivalence or case rules. Single-file copy-out keeps Unicode support.
+fn validate_copy_sources(sources:&[SourceStamp])->WpdResult<u64>{
+    let first=sources.first().ok_or("No files selected.")?;
+    if sources.len()>MAX_EXPORT_BATCH{return Err("Select at most eight files.".into())}
+    if !valid_id(&first.parent){return Err("Invalid selected folder identity.".into())}
+    let mut names=HashSet::new();let mut ids=HashSet::new();let mut persistent=HashSet::new();
+    let mut total=0u64;
+    for source in sources{
+        if source.parent!=first.parent||source.id==source.parent||!valid_id(&source.id)||!valid_id(&source.persistent)
+            ||!ids.insert(source.id.as_slice())||!persistent.insert(source.persistent.as_slice())
+            ||!valid_leaf(&source.name)||source.size>MAX_COPY_BYTES{
+            return Err("A selected file has a duplicate, invalid or mismatched identity/name/size.".into())
+        }
+        if sources.len()>1{
+            if !source.name.is_ascii(){return Err("Batch copy-out requires ASCII filenames; copy other files individually.".into())}
+            let name=source.name.to_ascii_lowercase();
+            if !names.insert(name.clone())||!names.insert(format!("{name}.winrust-partial")){
+                return Err("Selected final or temporary filenames conflict. Select different files.".into())
+            }
+        }
+        total=total.checked_add(source.size).ok_or("Batch size overflow.")?;
+        if total>MAX_BATCH_BYTES{return Err("Select at most 32 GiB per batch.".into())}
+    }
+    Ok(total)
+}
+struct CopyItem{source:SourceStamp,target:Target}
+struct CopyPlan{token:u64,size:u64,items:Vec<CopyItem>}
 struct ImportPlan{token:u64,device_id:Vec<u16>,source:ImportSource,folder:UploadFolder}
 #[derive(Clone,Debug)]
 struct ImportPreview{token:u64,source:PathBuf,name:String,size:u64,format:ImportFormat,folder:String,trail:String}
 #[derive(Clone,Debug)]
-struct CopyPreview{token:u64,name:String,size:u64,final_path:PathBuf,partial_path:PathBuf}
+struct CopyItemPreview{name:String,size:u64,final_path:PathBuf,partial_path:PathBuf}
+#[derive(Clone,Debug)]
+struct CopyPreview{token:u64,size:u64,items:Vec<CopyItemPreview>}
 enum Request{
     Devices,Refresh,Back,Open{revision:u64,index:usize},
-    PrepareCopy{revision:u64,index:usize,folder:PathBuf},
+    PrepareCopy{revision:u64,indices:Vec<usize>,folder:PathBuf},
     Export{token:u64,progress:Arc<TransferProgress>,slot:ExclusiveSlot},
     PrepareImport{revision:u64,path:PathBuf},
     Import{token:u64,progress:Arc<TransferProgress>,slot:ExclusiveSlot},
@@ -618,26 +668,56 @@ impl Browser{
         }
         self.load_devices()
     }
-    fn prepare_copy(&mut self,revision:u64,index:usize,folder:PathBuf)->WpdResult<CopyPreview>{
+    fn prepare_copy(&mut self,revision:u64,indices:&[usize],folder:PathBuf)->WpdResult<CopyPreview>{
         self.pending=None;self.pending_import=None;
         if revision!=self.revision{return Err("The listing changed before review. Refresh the device.".into())}
-        let source=self.catalog.entries.get(index).and_then(|e|e.copy.clone()).ok_or("This file has no verifiable export identity, name or size.")?;
+        if indices.is_empty()||indices.len()>MAX_EXPORT_BATCH{return Err("Select one to eight files.".into())}
+        let sources=indices.iter().map(|index|self.catalog.entries.get(*index).and_then(|e|e.copy.clone())
+            .ok_or_else(||"A selected file has no verifiable export identity, name or size.".to_owned())).collect::<WpdResult<Vec<_>>>()?;
+        let size=validate_copy_sources(&sources)?;
         let session=self.session.as_ref().ok_or("No device session is open.")?;
-        if session.stack.last().map(|f|&f.id)!=Some(&source.parent){return Err("The selected folder changed.".into())}
-        session.device.check_source(&source)?;
-        let target=Target::review(&folder,&source.name)?;
+        let mut items:Vec<CopyItem>=Vec::with_capacity(sources.len());
+        let mut previews=Vec::with_capacity(sources.len());
+        for source in sources{
+            if session.stack.last().map(|f|&f.id)!=Some(&source.parent){return Err("The selected folder changed.".into())}
+            session.device.check_source(&source)?;
+            let target=Target::review(&folder,&source.name)?;
+            if items.first().is_some_and(|i|!i.target.same_parent(&target)){return Err("The destination folder changed during review.".into())}
+            previews.push(CopyItemPreview{name:source.name.clone(),size:source.size,final_path:target.final_path.clone(),partial_path:target.partial_path.clone()});
+            items.push(CopyItem{source,target});
+        }
         self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
         let token=self.last_token;
-        let preview=CopyPreview{token,name:source.name.clone(),size:source.size,final_path:target.final_path.clone(),partial_path:target.partial_path.clone()};
-        self.pending=Some(CopyPlan{token,source,target});
-        Ok(preview)
+        self.pending=Some(CopyPlan{token,size,items});
+        Ok(CopyPreview{token,size,items:previews})
     }
     fn export(&mut self,token:u64,progress:Arc<TransferProgress>,_slot:ExclusiveSlot)->WpdResult<String>{
         let plan=self.pending.take().filter(|p|p.token==token).ok_or("The copy review expired. Review again.")?;
-        if progress.total!=plan.source.size{return Err("The reviewed resource size changed.".into())}
+        if progress.total!=plan.size||progress.items!=plan.items.len(){return Err("The reviewed resource count or size changed.".into())}
         let session=self.session.as_ref().ok_or("The device session closed.")?;
-        if session.stack.last().map(|f|&f.id)!=Some(&plan.source.parent){return Err("The selected folder changed.".into())}
-        session.device.copy_out(&plan,&progress)
+        // Review and execution both preflight every item. Locks are reopened
+        // and identities checked again immediately before each individual copy.
+        for item in &plan.items{
+            let checked=(||->WpdResult<()>{
+                progress.check()?;
+                if session.stack.last().map(|f|&f.id)!=Some(&item.source.parent){return Err("The selected folder changed.".into())}
+                session.device.check_source(&item.source)?;
+                item.target.preflight()?;
+                Ok(())
+            })();
+            if let Err(e)=checked{return Err(format!("No files copied. Preflight failed for {}: {e}",item.source.name))}
+        }
+        let count=plan.items.len();
+        for (i,item) in plan.items.iter().enumerate(){
+            match session.device.copy_out(item,&progress){
+                Ok(status)=>{
+                    progress.published()?;
+                    if count==1{return Ok(status)}
+                }
+                Err(e)=>return Err(format!("Copied and verified {i}/{count} files. Stopped at {}: {e} No later items attempted.",item.source.name)),
+            }
+        }
+        Ok(format!("Copied and byte-verified {count} files ({} bytes). The device sources were not changed.",plan.size))
     }
     fn prepare_import(&mut self,revision:u64,path:PathBuf)->WpdResult<ImportPreview>{
         self.pending=None;self.pending_import=None;
@@ -720,7 +800,7 @@ fn worker(hwnd:isize,owner:isize,commands:Receiver<Request>,results:Sender<Respo
     let mut browser=Browser::new();
     while let Ok(request)=commands.recv(){
         let response=match request{
-            Request::PrepareCopy{revision,index,folder}=>Response::Review(browser.prepare_copy(revision,index,folder)),
+            Request::PrepareCopy{revision,indices,folder}=>Response::Review(browser.prepare_copy(revision,&indices,folder)),
             Request::Export{token,progress,slot}=>Response::Export(browser.export(token,progress,slot)),
             Request::PrepareImport{revision,path}=>Response::ImportReview(browser.prepare_import(revision,path)),
             Request::Import{token,progress,slot}=>{
@@ -735,7 +815,8 @@ fn worker(hwnd:isize,owner:isize,commands:Receiver<Request>,results:Sender<Respo
         if let Response::Export(result)|Response::Import(result,_)=&response{
             let status=match result{Ok(text)|Err(text)=>text.clone()};
             crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,status);
-            if result.is_ok(){winrust_ui::window::post(owner,crate::fm::live::MSG_RELOAD,0,0);}
+            // A failed/canceled export may still have completed files or a retained partial sibling.
+            if result.is_ok()||matches!(&response,Response::Export(_)){winrust_ui::window::post(owner,crate::fm::live::MSG_RELOAD,0,0);}
         }
         if results.send(response).is_err(){break}
         // Only a wake-up message: no raw pointer can be leaked to a closed or reused HWND.
@@ -753,21 +834,26 @@ const PREV:Id=14;
 const NEXT:Id=15;
 const STATUS:Id=16;
 const COPY_IN:Id=17;
+const SELECT_BATCH:Id=18;
+const COPY_SELECTED:Id=19;
 const ROW:Id=30;
 const COPY_ROW:Id=50;
 const REVIEW_CANCEL:Id=70;
 const REVIEW_GO:Id=71;
 const CANCEL_COPY:Id=72;
 const CANCEL_CLOSE:Id=73;
+const REVIEW_PREV:Id=74;
+const REVIEW_NEXT:Id=75;
 
 struct DeviceDialog{
     hwnd:isize,owner:isize,tx:Option<Sender<Request>>,rx:Option<Receiver<Response>>,
     snapshot:Snapshot,page:usize,busy:bool,error:String,status:String,
-    near:Option<PathBuf>,picker:Option<Picker>,pick_source:Option<(u64,usize)>,pick_import:Option<u64>,
-    review:Option<CopyPreview>,import_review:Option<ImportPreview>,review_fitted:bool,progress:Option<Arc<TransferProgress>>,progress_import:bool,allow_close:bool,
+    selecting:bool,selected:Vec<usize>,
+    near:Option<PathBuf>,picker:Option<Picker>,pick_source:Option<(u64,Vec<usize>)>,pick_import:Option<u64>,
+    review:Option<CopyPreview>,import_review:Option<ImportPreview>,review_fitted:bool,review_page:usize,review_seen:Vec<bool>,progress:Option<Arc<TransferProgress>>,progress_import:bool,allow_close:bool,
 }
 impl DeviceDialog{
-    fn new()->Self{Self{hwnd:0,owner:0,tx:None,rx:None,snapshot:Snapshot::empty(),page:0,busy:false,error:String::new(),status:String::new(),near:None,picker:None,pick_source:None,pick_import:None,review:None,import_review:None,review_fitted:false,progress:None,progress_import:false,allow_close:false}}
+    fn new()->Self{Self{hwnd:0,owner:0,tx:None,rx:None,snapshot:Snapshot::empty(),page:0,busy:false,error:String::new(),status:String::new(),selecting:false,selected:Vec::new(),near:None,picker:None,pick_source:None,pick_import:None,review:None,import_review:None,review_fitted:false,review_page:0,review_seen:Vec::new(),progress:None,progress_import:false,allow_close:false}}
     fn start_worker(&mut self){
         let Some(guard)=Flag::acquire(&WORKER_ACTIVE)else{self.error="A previous device request is still running. Close and reopen when it has finished.".into();return};
         let (tx,commands)=mpsc::channel();
@@ -792,24 +878,48 @@ impl DeviceDialog{
     fn pages(&self)->usize{self.snapshot.rows.len().div_ceil(PAGE).max(1)}
     fn open_index(&self,id:Id)->Option<usize>{
         let item=id.checked_sub(ROW)? as usize;
-        if self.busy||item>=PAGE{return None}
+        if self.busy||self.selecting||!self.error.is_empty()||item>=PAGE{return None}
         let index=self.page.checked_mul(PAGE)?.checked_add(item)?;
         self.snapshot.rows.get(index).filter(|r|r.kind.navigable()).map(|_|index)
     }
     fn copy_index(&self,id:Id)->Option<usize>{
         let item=id.checked_sub(COPY_ROW)? as usize;
-        if self.busy||item>=PAGE{return None}
+        if self.busy||!self.error.is_empty()||item>=PAGE{return None}
         let index=self.page.checked_mul(PAGE)?.checked_add(item)?;
-        self.snapshot.rows.get(index).filter(|r|r.copyable).map(|_|index)
+        self.snapshot.rows.get(index).filter(|r|if self.selecting{r.batchable}else{r.copyable}).map(|_|index)
     }
-    fn choose_folder(&mut self,index:usize,cx:&mut Cx){
-        self.pick_import=None;self.pick_source=Some((self.snapshot.revision,index));
+    fn clear_selection(&mut self){self.selecting=false;self.selected.clear();}
+    fn toggle_batch(&mut self){
+        if self.busy||!self.error.is_empty(){return}
+        self.status.clear();
+        if self.selecting{self.clear_selection();}
+        else if self.snapshot.rows.iter().filter(|r|r.batchable).count()>=2{self.selecting=true;}
+    }
+    fn selected_bytes(&self)->Option<u64>{
+        self.selected.iter().try_fold(0u64,|total,i|total.checked_add(self.snapshot.rows.get(*i)?.size?))
+    }
+    fn toggle_selected(&mut self,index:usize){
+        if !self.selecting||self.busy||!self.error.is_empty(){return}
+        if let Some(i)=self.selected.iter().position(|&i|i==index){self.selected.remove(i);self.status.clear();return}
+        let Some(row)=self.snapshot.rows.get(index).filter(|r|r.batchable)else{return};
+        if self.selected.len()>=MAX_EXPORT_BATCH{
+            self.status="Select at most eight files.".into();return
+        }
+        if self.selected_bytes().and_then(|n|n.checked_add(row.size?)).is_none_or(|n|n>MAX_BATCH_BYTES){
+            self.status="Select at most 32 GiB per batch.".into();return
+        }
+        self.selected.push(index);self.status.clear();
+    }
+    fn choose_folder(&mut self,indices:Vec<usize>,cx:&mut Cx){
+        if self.busy||!self.error.is_empty()||indices.is_empty()||indices.len()>MAX_EXPORT_BATCH
+            ||indices.iter().any(|&i|!self.snapshot.rows.get(i).is_some_and(|r|r.copyable&&(indices.len()==1||r.batchable))){return}
+        self.pick_import=None;self.pick_source=Some((self.snapshot.revision,indices));
         let near=self.near.as_ref().map(|p|p.join("placeholder"));
         self.picker=Some(Picker::new(Mode::Folder,near.as_deref(),None,cx).local_only());
         cx.invalidate();
     }
     fn choose_upload(&mut self,cx:&mut Cx){
-        if self.busy||!self.snapshot.can_import||!self.error.is_empty(){return}
+        if self.busy||self.selecting||!self.snapshot.can_import||!self.error.is_empty(){return}
         self.pick_source=None;self.pick_import=Some(self.snapshot.revision);
         let near=self.near.as_ref().map(|p|p.join("placeholder"));
         self.picker=Some(Picker::open_filtered(near.as_deref(),"Select local file to copy in","Supported media, PDF, ZIP, TXT, BIN",IMPORT_EXTENSIONS,cx).local_only());
@@ -826,22 +936,35 @@ impl DeviceDialog{
                     self.request(Request::PrepareImport{revision,path:path.clone()});
                 }
             }
-        }else if let (Choice::Folder(folder),Some((revision,index)))=(choice,source){
+        }else if let (Choice::Folder(folder),Some((revision,indices)))=(choice,source){
             self.near=Some(folder.clone());
-            self.request(Request::PrepareCopy{revision,index,folder});
+            self.request(Request::PrepareCopy{revision,indices,folder});
         }
         cx.invalidate();
     }
+    fn review_ready(&self)->bool{
+        self.review_fitted&&self.review.as_ref().is_some_and(|r|
+            !r.items.is_empty()&&self.review_seen.len()==r.items.len()&&self.review_seen.iter().all(|seen|*seen))
+    }
+    fn move_review(&mut self,forward:bool){
+        let Some(review)=self.review.as_ref()else{return};
+        let next=if forward{self.review_page.saturating_add(1).min(review.items.len().saturating_sub(1))}
+            else{self.review_page.saturating_sub(1)};
+        if next!=self.review_page{self.review_page=next;self.review_fitted=false;}
+    }
     fn confirm_copy(&mut self,cx:&mut Cx){
         if self.busy||!self.review_fitted{return}
-        let (token,size,import)=if let Some(review)=&self.import_review{(review.token,review.size,true)}
-            else if let Some(review)=&self.review{(review.token,review.size,false)}else{return};
+        let (token,size,items,import)=if let Some(review)=&self.import_review{(review.token,review.size,1,true)}
+            else if let Some(review)=&self.review{
+                if !self.review_ready(){return;}
+                (review.token,review.size,review.items.len(),false)
+            }else{return};
         let Some(slot)=ExclusiveSlot::acquire()else{
             self.status="A file operation is active. Try again when it finishes.".into();cx.invalidate();return
         };
-        let progress=Arc::new(TransferProgress::new(size));
+        let progress=Arc::new(if import{TransferProgress::new(size)}else{TransferProgress::batch(size,items)});
         self.progress=Some(progress.clone());self.progress_import=import;
-        self.review=None;self.import_review=None;self.review_fitted=false;self.allow_close=false;
+        self.review=None;self.import_review=None;self.review_fitted=false;self.review_seen.clear();self.review_page=0;self.allow_close=false;self.clear_selection();
         self.request(if import{Request::Import{token,progress,slot}}else{Request::Export{token,progress,slot}});
         if !self.busy{self.progress=None;}
         cx.wake_in(100);cx.invalidate();
@@ -853,11 +976,11 @@ impl DeviceDialog{
                 self.busy=false;
                 match response{
                     Response::Listing(result)=>{
-                        self.page=0;self.review=None;self.import_review=None;self.review_fitted=false;
+                        self.page=0;self.review=None;self.import_review=None;self.review_fitted=false;self.review_page=0;self.review_seen.clear();self.clear_selection();
                         match result{Ok(s)=>{self.snapshot=s;self.error.clear();},Err(e)=>{self.snapshot=Snapshot::empty();self.error=e;}}
                     }
                     Response::Review(result)=>match result{
-                        Ok(preview)=>{self.review=Some(preview);self.review_fitted=false;cx.focus(REVIEW_CANCEL);}
+                        Ok(preview)=>{self.review_seen=vec![false;preview.items.len()];self.review_page=0;self.review=Some(preview);self.review_fitted=false;cx.focus(REVIEW_CANCEL);}
                         Err(e)=>self.error=e,
                     },
                     Response::ImportReview(result)=>match result{
@@ -880,7 +1003,7 @@ impl DeviceDialog{
             }
             Err(mpsc::TryRecvError::Disconnected)=>{
                 self.busy=false;self.page=0;self.snapshot=Snapshot::empty();self.error="The portable device worker stopped. Inspect any partial file and reopen the browser.".into();
-                self.progress=None;self.review=None;self.import_review=None;self.review_fitted=false;
+                self.progress=None;self.review=None;self.import_review=None;self.review_fitted=false;self.review_seen.clear();self.review_page=0;self.clear_selection();
             }
             Err(mpsc::TryRecvError::Empty)=>{}
         }
@@ -889,25 +1012,34 @@ impl DeviceDialog{
     fn draw_review(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         let Some(r)=self.review.as_ref()else{return};
-        c.text_fit("Review copy from device",Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
-        let fields=[("Device filename",r.name.clone()),("New local file",r.final_path.display().to_string()),("Temporary name (retained if interrupted)",r.partial_path.display().to_string())];
+        let Some(item)=r.items.get(self.review_page)else{self.review_fitted=false;return};
+        let count=r.items.len();
+        let title=if count>1{format!("Review copy from device · {} of {count}",self.review_page+1)}else{"Review copy from device".into()};
+        c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
+        let fields=[("Device filename",item.name.clone()),("New local file",item.final_path.display().to_string()),("Temporary name (retained if interrupted)",item.partial_path.display().to_string())];
         let font=Font::new(13.0,400);
-        self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0);
+        let summary=if count>1{format!("{} bytes · {} total bytes · primary data only",item.size,r.size)}else{format!("{} bytes · primary data only",item.size)};
+        self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0)&&c.measure(&summary,look::BODY)<=w-40.0;
+        if let Some(seen)=self.review_seen.get_mut(self.review_page){*seen=self.review_fitted;}
         for(i,(title,value))in fields.iter().enumerate(){
             let y=66.0+i as f32*64.0;
             c.text_fit(title,Rect::new(20.0,y,w-40.0,22.0),look::BODY,look::T2,Align::Start);
             c.text_fit(value,Rect::new(20.0,y+24.0,w-40.0,30.0),font,look::T1,Align::Start);
         }
-        c.text_fit(&format!("{} bytes · primary data only",r.size),Rect::new(20.0,268.0,w-40.0,30.0),look::BODY,look::T1,Align::Start);
+        c.text_fit(&summary,Rect::new(20.0,268.0,w-40.0,30.0),look::BODY,look::T1,Align::Start);
         c.text_fit("No overwrite. Read the device twice to verify the copied bytes.",Rect::new(20.0,307.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
-        c.text_fit("The device remains read-only. Cancellation may leave the partial file.",Rect::new(20.0,335.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        c.text_fit(if count>1{"Device remains read-only. Completed files remain if a later copy stops."}else{"The device remains read-only. Cancellation may leave the partial file."},Rect::new(20.0,335.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         if !self.review_fitted{
             c.text_fit("The complete path does not fit. Enlarge the window or select a shorter folder.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         }else if !self.status.is_empty(){
             c.text_fit(&self.status,Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        }else if count>1&&!self.review_ready(){
+            c.text_fit("Review every file before copying.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         }
         button(c,f,REVIEW_CANCEL,Rect::new(20.0,h-48.0,100.0,32.0),"Cancel",Kind::Quiet);
-        if self.review_fitted{button(c,f,REVIEW_GO,Rect::new(w-185.0,h-48.0,165.0,32.0),"Copy and verify",Kind::Accent);}
+        if self.review_page>0{button(c,f,REVIEW_PREV,Rect::new(130.0,h-48.0,94.0,32.0),"Previous",Kind::Quiet);}
+        if self.review_page+1<count{button(c,f,REVIEW_NEXT,Rect::new(234.0,h-48.0,94.0,32.0),"Next",Kind::Quiet);}
+        if self.review_ready(){button(c,f,REVIEW_GO,Rect::new(w-185.0,h-48.0,165.0,32.0),if count>1{"Copy all and verify"}else{"Copy and verify"},Kind::Accent);}
     }
     fn draw_import_review(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
@@ -938,8 +1070,9 @@ impl DeviceDialog{
         let(w,h)=f.size;
         let state=p.state.load(Ordering::Acquire);
         let verifying=p.verifying.load(Ordering::Acquire);
-        let title=if state==CANCELLED{"Canceling copy…"}else if state==FINALIZING&&!self.progress_import{"Publishing verified file…"}else if verifying{"Verifying copied bytes…"}else if state==FINALIZING{"Committing new device object…"}else if self.progress_import{"Copying to device…"}else{"Copying from device…"};
+        let title=if state==CANCELLED{"Canceling copy…"}else if state==FINALIZING&&p.items>1&&p.stop_after_current.load(Ordering::Acquire){"Finishing current file, then stopping…"}else if state==FINALIZING&&!self.progress_import{"Publishing verified file…"}else if verifying{"Verifying copied bytes…"}else if state==FINALIZING{"Committing new device object…"}else if self.progress_import{"Copying to device…"}else{"Copying from device…"};
         c.text_fit(title,Rect::new(20.0,24.0,w-40.0,40.0),Font::new(23.0,600),look::T1,Align::Start);
+        if p.items>1{c.text_fit(&format!("{} of {} files published and verified",p.completed.load(Ordering::Acquire),p.items),Rect::new(20.0,67.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
         for(i,(label,done))in [("Copied",p.written.load(Ordering::Acquire)),("Verified",p.verified.load(Ordering::Acquire))].into_iter().enumerate(){
             let y=100.0+i as f32*68.0;
             c.text_fit(&format!("{label}: {done} / {} bytes",p.total),Rect::new(20.0,y,w-40.0,24.0),look::BODY,look::T1,Align::Start);
@@ -951,11 +1084,14 @@ impl DeviceDialog{
         c.text_fit("Cancellation stops between provider calls; a blocked device call may take time.",Rect::new(20.0,260.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         c.text_fit(if self.progress_import{"Cancellation ends before commit. An uncertain device result needs inspection."}else{"No existing files are replaced. Unpublished data uses the .winrust-partial name."},Rect::new(20.0,290.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         if state==RUNNING{button(c,f,CANCEL_COPY,Rect::new(20.0,h-48.0,110.0,32.0),"Cancel",Kind::Quiet);}
+        else if state==FINALIZING&&p.items>1&&p.completed.load(Ordering::Acquire)+1<p.items&&!p.stop_after_current.load(Ordering::Acquire){
+            button(c,f,CANCEL_COPY,Rect::new(20.0,h-48.0,160.0,32.0),"Stop after this file",Kind::Quiet);
+        }
         if state!=FINALIZING{button(c,f,CANCEL_CLOSE,Rect::new(w-190.0,h-48.0,170.0,32.0),"Cancel & close",Kind::Quiet);}
     }
 }
 impl Drop for DeviceDialog{
-    fn drop(&mut self){if let Some(p)=&self.progress{p.cancel();}}
+    fn drop(&mut self){if let Some(p)=&self.progress{p.stop();}}
 }
 impl App for DeviceDialog{
     fn title(&self)->String{"Portable devices".into()}
@@ -973,10 +1109,20 @@ impl App for DeviceDialog{
         c.text_fit("Portable devices",Rect::new(20.0,12.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
         c.text_fit("Browse devices and transfer supported files",Rect::new(20.0,48.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
         if !self.busy&&self.tx.is_some(){
-            button(c,f,DEVICES,Rect::new(20.0,80.0,104.0,30.0),"Devices",Kind::Quiet);
-            if !self.snapshot.trail.is_empty(){button(c,f,BACK,Rect::new(132.0,80.0,80.0,30.0),"Back",Kind::Quiet);}
-            if self.snapshot.can_import&&self.error.is_empty(){button(c,f,COPY_IN,Rect::new(222.0,80.0,128.0,30.0),"Copy in…",Kind::Quiet);}
-            button(c,f,REFRESH,Rect::new(w-120.0,80.0,100.0,30.0),"Refresh",Kind::Quiet);
+            if self.selecting&&self.error.is_empty(){
+                button(c,f,SELECT_BATCH,Rect::new(20.0,80.0,156.0,30.0),"Cancel selection",Kind::Quiet);
+                if self.selected.len()>=2{
+                    button(c,f,COPY_SELECTED,Rect::new(186.0,80.0,156.0,30.0),&format!("Copy {} files…",self.selected.len()),Kind::Accent);
+                }
+            }else{
+                button(c,f,DEVICES,Rect::new(20.0,80.0,104.0,30.0),"Devices",Kind::Quiet);
+                if !self.snapshot.trail.is_empty(){button(c,f,BACK,Rect::new(132.0,80.0,80.0,30.0),"Back",Kind::Quiet);}
+                if self.snapshot.can_import&&self.error.is_empty(){button(c,f,COPY_IN,Rect::new(222.0,80.0,128.0,30.0),"Copy in…",Kind::Quiet);}
+                if self.error.is_empty()&&self.snapshot.rows.iter().filter(|r|r.batchable).count()>=2{
+                    button(c,f,SELECT_BATCH,Rect::new(360.0,80.0,130.0,30.0),"Select files",Kind::Quiet);
+                }
+                button(c,f,REFRESH,Rect::new(w-120.0,80.0,100.0,30.0),"Refresh",Kind::Quiet);
+            }
         }
         let trail=if self.snapshot.trail.is_empty(){"Connected devices".into()}else{self.snapshot.trail.join("  /  ")};
         c.text_fit(&trail,Rect::new(20.0,118.0,w-40.0,25.0),Font::new(16.0,600),look::T1,Align::Start);
@@ -996,22 +1142,31 @@ impl App for DeviceDialog{
         }else{
             for(i,r)in self.snapshot.rows.iter().skip(self.page*PAGE).take(PAGE).enumerate(){
                 let row=Rect::new(20.0,150.0+i as f32*41.0,w-40.0,38.0);
-                if r.kind.navigable(){
+                if r.kind.navigable()&&!self.selecting{
                     let hot=f.focusable(ROW+i as Id,row);
                     f.hand();f.tip(r.name.clone());
                     c.fill(row,7.0,look::CARD.fade(0.5+0.5*hot.hover));
                     if hot.focus{c.ring(row,7.0,2.0,look::focus_ring());}
                 }
-                if r.copyable{button(c,f,COPY_ROW+i as Id,Rect::new(row.x+row.w-99.0,row.y+5.0,94.0,28.0),"Copy out",Kind::Quiet);}
-                let detail=if r.kind==ObjectKind::File&&!r.copyable{"File · export unavailable".into()}else{match r.size{Some(n)=>format!("{} · {} bytes",r.kind.label(),n),None=>r.kind.label().into()}};
-                let reserve=if r.copyable{108.0}else{26.0};
+                let actionable=if self.selecting{r.batchable}else{r.copyable};
+                if actionable{
+                    let selected=self.selecting&&self.selected.contains(&(self.page*PAGE+i));
+                    let label=if selected{"Selected"}else if self.selecting{"Select"}else{"Copy out"};
+                    button(c,f,COPY_ROW+i as Id,Rect::new(row.x+row.w-99.0,row.y+5.0,94.0,28.0),label,if selected{Kind::Accent}else{Kind::Quiet});
+                }
+                let detail=if r.kind==ObjectKind::File&&!r.copyable{"File · export unavailable".into()}
+                    else if self.selecting&&r.copyable&&!r.batchable{"Individual copy only".into()}
+                    else{match r.size{Some(n)=>format!("{} · {} bytes",r.kind.label(),n),None=>r.kind.label().into()}};
+                let reserve=if actionable{108.0}else{26.0};
                 c.text_fit(&r.name,Rect::new(row.x+12.0,row.y,row.w-reserve-193.0,row.h),look::BODY,look::T1,Align::Start);
                 c.text_fit(&detail,Rect::new(row.x+row.w-reserve-181.0,row.y,181.0,row.h),Font::new(12.0,400),look::T2,Align::End);
-                if r.kind.navigable(){c.text("›",Rect::new(row.x+row.w-22.0,row.y,18.0,row.h),look::BODY,look::T2,Align::Center);}
+                if r.kind.navigable()&&!self.selecting{c.text("›",Rect::new(row.x+row.w-22.0,row.y,18.0,row.h),look::BODY,look::T2,Align::Center);}
             }
         }
         if !self.busy&&self.error.is_empty(){
-            let status=if self.status.is_empty(){format!("{} item(s){}",self.snapshot.rows.len(),if self.snapshot.partial{" · incomplete/limited listing"}else{""})}else{self.status.clone()};
+            let status=if !self.status.is_empty(){self.status.clone()}
+                else if self.selecting{format!("{} selected · {} bytes · select 2–8 files (max 32 GiB)",self.selected.len(),self.selected_bytes().unwrap_or(0))}
+                else{format!("{} item(s){}",self.snapshot.rows.len(),if self.snapshot.partial{" · incomplete/limited listing"}else{""})};
             let area=Rect::new(20.0,h-66.0,w-40.0,20.0);
             if !self.status.is_empty(){f.item(STATUS,area);f.tip(status.clone());}
             c.text_fit(&status,area,look::BODY,look::T2,Align::Start);
@@ -1025,34 +1180,43 @@ impl App for DeviceDialog{
         if let Some(picker)=self.picker.as_mut(){let choice=picker.click(id,b,cx);self.picker_choice(choice,cx);return}
         if b!=Button::Left{return}
         if let Some(p)=self.progress.as_ref(){
-            if id==CANCEL_COPY{p.cancel();cx.invalidate();}
+            if id==CANCEL_COPY{p.stop();cx.invalidate();}
             if id==CANCEL_CLOSE&&(p.cancel()||p.state.load(Ordering::Acquire)==CANCELLED){self.allow_close=true;cx.close_window();}
             return
         }
         if self.review.is_some()||self.import_review.is_some(){
-            match id{REVIEW_CANCEL=>{self.review=None;self.import_review=None;self.review_fitted=false;self.request(Request::DiscardReview);cx.invalidate();},REVIEW_GO=>self.confirm_copy(cx),_=>{}}
+            match id{
+                REVIEW_CANCEL=>{self.review=None;self.import_review=None;self.review_fitted=false;self.review_seen.clear();self.review_page=0;self.request(Request::DiscardReview);cx.invalidate();},
+                REVIEW_PREV=>{self.move_review(false);cx.invalidate();},
+                REVIEW_NEXT=>{self.move_review(true);cx.invalidate();},
+                REVIEW_GO=>self.confirm_copy(cx),_=>{}
+            }
             return
         }
         if id==CLOSE{cx.close_window();return}
         if self.busy{return}
+        if self.selecting&&self.error.is_empty()&&!matches!(id,SELECT_BATCH|COPY_SELECTED|PREV|NEXT)&&self.copy_index(id).is_none(){return}
         match id{
+            SELECT_BATCH=>self.toggle_batch(),
+            COPY_SELECTED if self.selecting&&self.selected.len()>=2=>self.choose_folder(self.selected.clone(),cx),
             DEVICES=>self.request(Request::Devices),
             REFRESH=>self.request(Request::Refresh),
             COPY_IN=>self.choose_upload(cx),
             BACK if !self.snapshot.trail.is_empty()=>self.request(Request::Back),
             PREV=>self.page=self.page.saturating_sub(1),
             NEXT if self.page+1<self.pages()=>self.page+=1,
-            _=>{if let Some(index)=self.copy_index(id){self.choose_folder(index,cx);}
+            _=>{if let Some(index)=self.copy_index(id){if self.selecting{self.toggle_selected(index);}else{self.choose_folder(vec![index],cx);}}
                 else if let Some(index)=self.open_index(id){self.request(Request::Open{revision:self.snapshot.revision,index});}}
         }
         cx.invalidate();
     }
     fn key(&mut self,vk:u32,mods:Mods,cx:&mut Cx)->bool{
         if let Some(picker)=self.picker.as_mut(){let (used,choice)=picker.key(vk,mods,cx);self.picker_choice(choice,cx);return used}
-        if let Some(p)=self.progress.as_ref(){if vk==0x1b{p.cancel();cx.invalidate();return true}return false}
-        if self.review.is_some()||self.import_review.is_some(){if vk==0x1b{self.review=None;self.import_review=None;self.review_fitted=false;self.request(Request::DiscardReview);cx.invalidate();return true}if vk==0x0d{return true}return false}
-        if vk==0x1b{cx.close_window();true}
-        else if vk==0x74&&!self.busy{self.request(Request::Refresh);cx.invalidate();true}
+        if let Some(p)=self.progress.as_ref(){if vk==0x1b{p.stop();cx.invalidate();return true}return false}
+        if self.review.is_some()||self.import_review.is_some(){if vk==0x1b{self.review=None;self.import_review=None;self.review_fitted=false;self.review_seen.clear();self.review_page=0;self.request(Request::DiscardReview);cx.invalidate();return true}if vk==0x0d{return true}return false}
+        if vk==0x1b&&self.selecting&&!self.busy{self.clear_selection();self.status.clear();cx.invalidate();true}
+        else if vk==0x1b{cx.close_window();true}
+        else if vk==0x74&&!self.busy&&!self.selecting{self.request(Request::Refresh);cx.invalidate();true}
         else{false}
     }
     fn down(&mut self,id:Id,b:Button,x:f32,_y:f32,cx:&mut Cx){if b==Button::Left{if let Some(p)=self.picker.as_mut(){p.down(id,x,cx);}}}
@@ -1079,6 +1243,102 @@ pub(crate) fn show(owner:isize,near:PathBuf){
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    fn batch_stamp(id:u16,name:&str,size:u64)->SourceStamp{
+        SourceStamp{id:vec![id],parent:vec![900],persistent:vec![id,1],name:name.into(),size,content:WPD_CONTENT_TYPE_GENERIC_FILE}
+    }
+
+    #[test]
+    fn batch_source_preflight_rejects_collisions_duplicates_and_limits(){
+        let a=batch_stamp(1,"file.bin",MAX_COPY_BYTES);
+        let b=batch_stamp(2,"next.bin",MAX_COPY_BYTES);
+        assert_eq!(validate_copy_sources(&[a.clone(),b.clone()]).unwrap(),MAX_BATCH_BYTES);
+        assert!(validate_copy_sources(&[a.clone(),b.clone(),batch_stamp(3,"third.bin",1)]).is_err());
+        assert!(validate_copy_sources(&[a.clone(),batch_stamp(2,"FILE.BIN",0)]).is_err());
+        assert!(validate_copy_sources(&[a.clone(),batch_stamp(2,"file.bin.winrust-partial",0)]).is_err());
+        assert!(validate_copy_sources(&[a.clone(),a.clone()]).is_err());
+        let mut duplicate=b.clone();duplicate.persistent=a.persistent.clone();
+        assert!(validate_copy_sources(&[a.clone(),duplicate]).is_err());
+        let mut foreign=b.clone();foreign.parent=vec![901];
+        assert!(validate_copy_sources(&[a.clone(),foreign]).is_err());
+        let unicode=batch_stamp(3,"旅行.jpg",1);
+        assert!(validate_copy_sources(&[unicode.clone()]).is_ok());
+        assert!(validate_copy_sources(&[a,unicode]).is_err());
+        assert!(validate_copy_sources(&(1..=9).map(|i|batch_stamp(i,&format!("{i}.bin"),0)).collect::<Vec<_>>()).is_err());
+    }
+
+    #[test]
+    fn batch_publication_preserves_completed_count_and_rearms_cancel(){
+        let progress=TransferProgress::batch(8,2);
+        let mut bytes=Vec::new();
+        copy_exact(&mut &b"data"[..],&mut bytes,4,&progress).unwrap();
+        verify_exact(&mut &b"data"[..],&mut bytes.as_slice(),4,&progress).unwrap();
+        progress.begin_finalize().unwrap();
+        assert!(!progress.cancel()); // publication wins
+        assert_eq!(progress.published().unwrap(),1);
+        assert_eq!(progress.state.load(Ordering::Acquire),RUNNING);
+        assert!(progress.cancel());
+        assert!(copy_exact(&mut &b"next"[..],&mut Vec::new(),4,&progress).is_err());
+        assert_eq!(progress.completed.load(Ordering::Acquire),1);
+        assert_eq!(progress.written.load(Ordering::Acquire),4);
+        assert_eq!(progress.verified.load(Ordering::Acquire),4);
+
+        let all=TransferProgress::batch(8,2);
+        for expected in [b"data",b"next"]{
+            let mut local=Vec::new();
+            copy_exact(&mut &expected[..],&mut local,4,&all).unwrap();
+            verify_exact(&mut &expected[..],&mut local.as_slice(),4,&all).unwrap();
+            all.begin_finalize().unwrap();
+            all.published().unwrap();
+        }
+        assert_eq!(all.completed.load(Ordering::Acquire),2);
+        assert_eq!(all.written.load(Ordering::Acquire),8);
+        assert_eq!(all.verified.load(Ordering::Acquire),8);
+        assert_eq!(all.state.load(Ordering::Acquire),FINALIZING);
+        assert!(!all.cancel());
+    }
+
+    #[test]
+    fn stop_during_batch_publication_stops_before_next_file(){
+        let progress=TransferProgress::batch(2,2);
+        progress.begin_finalize().unwrap();
+        progress.stop();
+        assert_eq!(progress.state.load(Ordering::Acquire),FINALIZING);
+        assert_eq!(progress.published().unwrap(),1);
+        assert_eq!(progress.state.load(Ordering::Acquire),CANCELLED);
+        assert!(progress.check().is_err());
+        assert!(progress.begin_finalize().is_err());
+        assert_eq!(progress.completed.load(Ordering::Acquire),1);
+    }
+
+    #[test]
+    fn batch_selection_and_review_require_explicit_bounded_current_pages(){
+        let mut dialog=DeviceDialog::new();
+        dialog.snapshot.rows=(0..PAGE+3).map(|i|DisplayRow{
+            name:format!("{i}.bin"),kind:ObjectKind::File,size:Some(1),copyable:true,batchable:i!=PAGE+2
+        }).collect();
+        dialog.toggle_batch();
+        assert!(dialog.selecting);
+        for i in 0..MAX_EXPORT_BATCH{dialog.toggle_selected(i);}
+        dialog.toggle_selected(MAX_EXPORT_BATCH);
+        assert_eq!(dialog.selected.len(),MAX_EXPORT_BATCH);
+        dialog.toggle_selected(0);
+        dialog.toggle_selected(PAGE+2);
+        assert_eq!(dialog.selected.len(),MAX_EXPORT_BATCH-1);
+        dialog.page=1;assert_eq!(dialog.copy_index(COPY_ROW+2),None);
+        dialog.clear_selection();
+        assert!(dialog.selected.is_empty()&&!dialog.selecting);
+        let item=CopyItemPreview{name:"file.bin".into(),size:1,final_path:PathBuf::from("out"),partial_path:PathBuf::from("partial")};
+        dialog.review=Some(CopyPreview{token:1,size:2,items:vec![item.clone(),item]});
+        dialog.review_seen=vec![true,false];dialog.review_fitted=true;
+        assert!(!dialog.review_ready());
+        dialog.move_review(true);
+        assert_eq!(dialog.review_page,1);assert!(!dialog.review_fitted);
+        dialog.review_seen[1]=true;dialog.review_fitted=true;
+        assert!(dialog.review_ready());
+        dialog.move_review(false);
+        assert!(!dialog.review_ready(),"must render the current page again");
+    }
 
     #[test]
     fn upload_media_spec_requires_reported_format_and_only_jpeg_family_aliases(){
@@ -1185,7 +1445,7 @@ mod tests{
     #[test]
     fn visible_page_index_never_opens_files_or_stale_busy_rows(){
         let mut dialog=DeviceDialog::new();
-        dialog.snapshot.rows=(0..PAGE+2).map(|i|DisplayRow{name:format!("item {i}"),kind:if i==PAGE{ObjectKind::File}else{ObjectKind::Folder},size:None,copyable:i==PAGE}).collect();
+        dialog.snapshot.rows=(0..PAGE+2).map(|i|DisplayRow{name:format!("item {i}"),kind:if i==PAGE{ObjectKind::File}else{ObjectKind::Folder},size:None,copyable:i==PAGE,batchable:i==PAGE}).collect();
         assert_eq!(dialog.pages(),2);
         assert_eq!(dialog.open_index(ROW),Some(0));
         dialog.page=1;
@@ -1251,7 +1511,7 @@ mod tests{
     #[test]
     fn file_copy_selection_is_separate_from_navigation_and_respects_page(){
         let mut dialog=DeviceDialog::new();
-        dialog.snapshot.rows=(0..PAGE+2).map(|i|DisplayRow{name:format!("item {i}"),kind:ObjectKind::File,size:Some(4),copyable:i==PAGE}).collect();
+        dialog.snapshot.rows=(0..PAGE+2).map(|i|DisplayRow{name:format!("item {i}"),kind:ObjectKind::File,size:Some(4),copyable:i==PAGE,batchable:i==PAGE}).collect();
         assert_eq!(dialog.copy_index(COPY_ROW),None);
         dialog.page=1;
         assert_eq!(dialog.copy_index(COPY_ROW),Some(PAGE));
