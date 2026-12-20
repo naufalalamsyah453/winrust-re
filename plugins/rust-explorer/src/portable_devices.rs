@@ -152,7 +152,7 @@ impl Catalog{
     // and unsupported children are refused before any local file is created.
     fn flat_sources(&self,folder:&UploadFolder)->WpdResult<Vec<SourceStamp>>{
         if self.partial||self.entries.is_empty()||self.entries.len()>MAX_TRANSFER_BATCH{
-            return Err("Copy contents requires a complete, nonempty folder of at most eight files.".into())
+            return Err("Copy contents requires a complete, nonempty folder of at most sixteen files.".into())
         }
         let mut sources=Vec::with_capacity(self.entries.len());
         for entry in &self.entries{
@@ -366,7 +366,7 @@ impl TreeExport{
         let mut todo=vec![(root.clone(),PathBuf::new(),0usize)];
         while let Some((folder,relative,depth))=todo.pop(){
             if output.folders.len()>=MAX_TREE_DIRS||depth>MAX_TREE_DEPTH{
-                return Err("Device tree exceeds the eight-folder or three-subfolder-level limit.".into())
+                return Err("Device tree exceeds the sixteen-folder or four-subfolder-level limit.".into())
             }
             output.folders.push(TreeFolder{stamp:folder.clone(),relative:relative.clone()});
             for child in query(&folder)?{
@@ -380,7 +380,7 @@ impl TreeExport{
                         todo.push((f,path,depth+1));
                     }
                     TreeChild::File(f)=>{
-                        if output.files.len()>=MAX_TRANSFER_BATCH||f.size>MAX_COPY_BYTES{return Err("Device tree exceeds the eight-file or per-file size limit.".into())}
+                        if output.files.len()>=MAX_TRANSFER_BATCH||f.size>MAX_COPY_BYTES{return Err("Device tree exceeds the sixteen-file or per-file size limit.".into())}
                         output.size=output.size.checked_add(f.size).filter(|n|*n<=MAX_BATCH_BYTES).ok_or("Device tree exceeds 32 GiB.")?;
                         output.files.push(TreeFile{stamp:f,relative:path});
                     }
@@ -412,7 +412,7 @@ impl UploadSpec{
         use ImportFormat::*;
         let (content,format,require_format)=match format{
             Text=>(WPD_CONTENT_TYPE_GENERIC_FILE,WPD_OBJECT_FORMAT_TEXT,false),
-            Binary|Pdf|Zip=>(WPD_CONTENT_TYPE_GENERIC_FILE,WPD_OBJECT_FORMAT_UNSPECIFIED,false),
+            Binary|Pdf|Zip|SevenZip|Gzip|OfficeZip|Webp=>(WPD_CONTENT_TYPE_GENERIC_FILE,WPD_OBJECT_FORMAT_UNSPECIFIED,false),
             Jpeg=>(WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_EXIF,true),
             Jfif=>(WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_JFIF,true),
             Png=>(WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_PNG,true),
@@ -981,7 +981,7 @@ fn verify_exact(remote:&mut impl Read,local:&mut impl Read,size:u64,p:&TransferP
 // Unicode equivalence or case rules. Single-file copy-out keeps Unicode support.
 fn validate_copy_sources(sources:&[SourceStamp])->WpdResult<u64>{
     let first=sources.first().ok_or("No files selected.")?;
-    if sources.len()>MAX_TRANSFER_BATCH{return Err("Select at most eight files.".into())}
+    if sources.len()>MAX_TRANSFER_BATCH{return Err("Select at most sixteen files.".into())}
     if !valid_id(&first.parent){return Err("Invalid selected folder identity.".into())}
     let mut names=HashSet::new();let mut ids=HashSet::new();let mut persistent=HashSet::new();
     let mut total=0u64;
@@ -1105,7 +1105,7 @@ impl Browser{
     fn prepare_copy(&mut self,revision:u64,indices:&[usize],folder:PathBuf,tree:bool)->WpdResult<CopyPreview>{
         self.pending=None;self.pending_import=None;
         if revision!=self.revision{return Err("The listing changed before review. Refresh the device.".into())}
-        if indices.is_empty()||indices.len()>MAX_TRANSFER_BATCH{return Err("Select one to eight files.".into())}
+        if indices.is_empty()||indices.len()>MAX_TRANSFER_BATCH{return Err("Select one to sixteen files.".into())}
         let session=self.session.as_ref().ok_or("No device session is open.")?;
         let current=&session.stack.last().ok_or("The device folder is unavailable.")?.id;
         if tree{
@@ -1218,7 +1218,7 @@ impl Browser{
         self.pending=None;self.pending_import=None;
         if revision!=self.revision{return Err("The listing changed before review. Refresh the device.".into())}
         if preserve&&source_folder.is_none()||source_folder.is_some()&&!paths.is_empty()||source_folder.is_none()&&(paths.is_empty()||paths.len()>MAX_TRANSFER_BATCH){
-            return Err("Select one to eight files or one supported source folder tree.".into())
+            return Err("Select one to sixteen files or one supported source folder tree.".into())
         }
         let session=self.session.as_ref().ok_or("No device session is open.")?;
         let [..,parent,folder]=session.stack.as_slice()else{return Err("Open an ordinary device folder first.".into())};
@@ -1515,7 +1515,7 @@ impl DeviceDialog{
         if let Some(i)=self.selected.iter().position(|&i|i==index){self.selected.remove(i);self.status.clear();return}
         let Some(row)=self.snapshot.rows.get(index).filter(|r|r.batchable)else{return};
         if self.selected.len()>=MAX_TRANSFER_BATCH{
-            self.status="Select at most eight files.".into();return
+            self.status="Select at most sixteen files.".into();return
         }
         if self.selected_bytes().and_then(|n|n.checked_add(row.size?)).is_none_or(|n|n>MAX_BATCH_BYTES){
             self.status="Select at most 32 GiB per batch.".into();return
@@ -1539,7 +1539,7 @@ impl DeviceDialog{
         self.picker=Some(if mode!=ImportChoice::Files{
             Picker::folder_with_title(near.as_deref(),if mode==ImportChoice::PreserveFolder{"Select local folder to create on device"}else{"Select local folder contents to copy in"},cx).local_only()
         }else{
-            Picker::open_filtered_multi(near.as_deref(),"Select local files to copy in","Supported media, PDF, ZIP, TXT, BIN",IMPORT_EXTENSIONS,cx).with_selection_limit(MAX_TRANSFER_BATCH).local_only()
+            Picker::open_filtered_multi(near.as_deref(),"Select local files to copy in","Supported media, documents, archives, TXT, BIN",IMPORT_EXTENSIONS,cx).with_selection_limit(MAX_TRANSFER_BATCH).local_only()
         });
         cx.invalidate();
     }
@@ -1553,7 +1553,7 @@ impl DeviceDialog{
                     if !paths.is_empty()&&paths.len()<=MAX_TRANSFER_BATCH{
                         self.near=paths.first().and_then(|path|path.parent()).map(std::path::Path::to_owned);
                         self.request(Request::PrepareImport{revision,paths});
-                    }else{self.error="Select one to eight local files.".into();}
+                    }else{self.error="Select one to sixteen local files.".into();}
                 }
                 (ImportChoice::Contents|ImportChoice::PreserveFolder,Choice::Folder(path))=>{
                     self.near=Some(path.clone());
@@ -1854,7 +1854,7 @@ impl App for DeviceDialog{
         }
         if !self.busy&&self.error.is_empty(){
             let status=if !self.status.is_empty(){self.status.clone()}
-                else if self.selecting{format!("{} selected · {} bytes · select 2–8 files (max 32 GiB)",self.selected.len(),self.selected_bytes().unwrap_or(0))}
+                else if self.selecting{format!("{} selected · {} bytes · select 2–16 files (max 32 GiB)",self.selected.len(),self.selected_bytes().unwrap_or(0))}
                 else{format!("{} item(s){}",self.snapshot.rows.len(),if self.snapshot.partial{" · incomplete/limited listing"}else{""})};
             let area=Rect::new(20.0,h-66.0,w-40.0,20.0);
             if !self.status.is_empty(){f.item(STATUS,area);f.tip(status.clone());}
@@ -1960,7 +1960,7 @@ mod tests{
         let unicode=batch_stamp(3,"旅行.jpg",1);
         assert!(validate_copy_sources(&[unicode.clone()]).is_ok());
         assert!(validate_copy_sources(&[a,unicode]).is_err());
-        assert!(validate_copy_sources(&(1..=9).map(|i|batch_stamp(i,&format!("{i}.bin"),0)).collect::<Vec<_>>()).is_err());
+        assert!(validate_copy_sources(&(1..=(MAX_TRANSFER_BATCH as u16+1)).map(|i|batch_stamp(i,&format!("{i}.bin"),0)).collect::<Vec<_>>()).is_err());
     }
 
     fn flat_catalog(sources:&[SourceStamp])->Catalog{
@@ -2182,7 +2182,7 @@ mod tests{
         let mut alias=b.clone();alias.persistent=folder.persistent.clone();
         assert!(flat_catalog(&[a.clone(),alias]).flat_sources(&folder).is_err());
         assert!(flat_catalog(&[a.clone(),batch_stamp(2,"A.BIN",1)]).flat_sources(&folder).is_err());
-        assert!(flat_catalog(&(1..=9).map(|i|batch_stamp(i,&format!("{i}.bin"),1)).collect::<Vec<_>>()).flat_sources(&folder).is_err());
+        assert!(flat_catalog(&(1..=(MAX_TRANSFER_BATCH as u16+1)).map(|i|batch_stamp(i,&format!("{i}.bin"),1)).collect::<Vec<_>>()).flat_sources(&folder).is_err());
         assert!(flat_catalog(&[batch_stamp(1,"a.bin",MAX_COPY_BYTES),batch_stamp(2,"b.bin",MAX_COPY_BYTES),batch_stamp(3,"c.bin",1)]).flat_sources(&folder).is_err());
     }
 
@@ -2274,8 +2274,8 @@ mod tests{
     #[test]
     fn batch_selection_and_review_require_explicit_bounded_current_pages(){
         let mut dialog=DeviceDialog::new();
-        dialog.snapshot.rows=(0..PAGE+3).map(|i|DisplayRow{
-            name:format!("{i}.bin"),kind:ObjectKind::File,size:Some(1),copyable:true,batchable:i!=PAGE+2,folder_copyable:false
+        dialog.snapshot.rows=(0..MAX_TRANSFER_BATCH+3).map(|i|DisplayRow{
+            name:format!("{i}.bin"),kind:ObjectKind::File,size:Some(1),copyable:true,batchable:i!=MAX_TRANSFER_BATCH+2,folder_copyable:false
         }).collect();
         dialog.toggle_batch();
         assert!(dialog.selecting);
@@ -2283,9 +2283,9 @@ mod tests{
         dialog.toggle_selected(MAX_TRANSFER_BATCH);
         assert_eq!(dialog.selected.len(),MAX_TRANSFER_BATCH);
         dialog.toggle_selected(0);
-        dialog.toggle_selected(PAGE+2);
+        dialog.toggle_selected(MAX_TRANSFER_BATCH+2);
         assert_eq!(dialog.selected.len(),MAX_TRANSFER_BATCH-1);
-        dialog.page=1;assert_eq!(dialog.copy_index(COPY_ROW+2),None);
+        let last=MAX_TRANSFER_BATCH+2;dialog.page=last/PAGE;assert_eq!(dialog.copy_index(COPY_ROW+(last%PAGE) as Id),None);
         dialog.clear_selection();
         assert!(dialog.selected.is_empty()&&!dialog.selecting);
         let item=CopyItemPreview{name:"file.bin".into(),size:1,final_path:PathBuf::from("out"),partial_path:PathBuf::from("partial")};
@@ -2379,7 +2379,7 @@ mod tests{
         assert!(UploadSpec::for_format(Jpeg).accepts_format(Some(WPD_OBJECT_FORMAT_JFIF)));
         assert!(UploadSpec::for_format(Jfif).accepts_format(Some(WPD_OBJECT_FORMAT_EXIF)));
         assert!(!UploadSpec::for_format(Png).accepts_format(Some(WPD_OBJECT_FORMAT_JFIF)));
-        for input in [Text,Binary,Pdf,Zip]{
+        for input in [Text,Binary,Pdf,Zip,SevenZip,Gzip,OfficeZip,Webp]{
             let spec=UploadSpec::for_format(input);
             assert_eq!(spec.content,WPD_CONTENT_TYPE_GENERIC_FILE);
             assert!(spec.accepts_format(None));

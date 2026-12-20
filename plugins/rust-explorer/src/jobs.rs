@@ -757,20 +757,19 @@ fn commit_clipboard_cut(expected:u32,file:&fs::File,target:&Path,p:&Progress)->R
     with_cut_clipboard(|observed|commit_cut_at_sequence(expected,observed,file,target,p))
 }
 
-// Small, single-folder batches only. All sources are verified and held
+// Bounded same-volume batches from reviewed ordinary folders. All sources are verified and held
 // exclusively before the first rename. A batch is not a transaction: stop
 // at the first failed/uncertain rename, never roll back by pathname.
-const QUEUED_CUT_BATCH_LIMIT:usize=16;
+const QUEUED_CUT_BATCH_LIMIT:usize=32;
 struct QueuedCutBatch{items:Vec<QueuedCut>}
 impl QueuedCutBatch{
     fn capture(from:&[PathBuf],to:&Path,sequence:u32)->Option<Self>{
         if !(2..=QUEUED_CUT_BATCH_LIMIT).contains(&from.len())||sequence==0{return None}
-        let parent=from.first()?.parent()?;
-        if from.iter().any(|src|src.parent()!=Some(parent))||nonconflicting(from,to).len()!=from.len(){return None}
+        if nonconflicting(from,to).len()!=from.len(){return None}
         let items:Vec<QueuedCut>=from.iter().map(|src|QueuedCut::capture(std::slice::from_ref(src),to,sequence)).collect::<Option<Vec<_>>>()?;
         let first=items.first()?;
         let mut identities=HashSet::new();
-        if items.iter().any(|item|item.source_parent!=first.source_parent||item.target_parent!=first.target_parent
+        if items.iter().any(|item|item.target_parent!=first.target_parent
             ||!identities.insert((item.stamp.volume,item.stamp.index))){return None}
         Some(Self{items})
     }
@@ -779,16 +778,20 @@ impl QueuedCutBatch{
         use windows_sys::Win32::{Foundation::GENERIC_READ,Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT}};
         let first=&self.items[0];
         p.total_files.store(self.items.len() as u64,Relaxed);
-        *p.route.lock().unwrap()=format!("{} → {}",first.source.parent().unwrap_or(&first.source).display(),first.destination.parent().unwrap_or(&first.destination).display());
+        let from_label=if self.items.iter().all(|item|item.source_parent==first.source_parent){first.source.parent().unwrap_or(&first.source).display().to_string()}else{format!("{} files from reviewed folders",self.items.len())};
+        *p.route.lock().unwrap()=format!("{from_label} → {}",first.destination.parent().unwrap_or(&first.destination).display());
         if p.cancelled(){return Err("Queued move cancelled. Nothing moved.".into())}
-        let (_source_locks,source_parent)=recovery::lock_external_parent(&first.source)?;
         let (_target_locks,target_parent)=recovery::lock_external_parent(&first.destination)?;
-        if source_parent!=first.source_parent||target_parent!=first.target_parent{
+        if target_parent!=first.target_parent{
             return Err("Queued move skipped: source or destination folder changed. Nothing moved.".into())
         }
+        let mut source_locks=Vec::new();
         let mut files=Vec::with_capacity(self.items.len());
         for item in &self.items{
             if p.cancelled(){return Err("Queued move cancelled. Nothing moved.".into())}
+            let (locks,actual)=recovery::lock_external_parent(&item.source)?;
+            if actual!=item.source_parent{return Err(format!("Queued move skipped: source folder changed for {}. Nothing moved.",item.source.display()))}
+            source_locks.extend(locks);
             *p.current.lock().unwrap()=format!("Checking {}",item.source.display());
             if !destination_free(&item.destination){
                 return Err(format!("Queued move skipped: target already exists: {}. Nothing moved.",item.destination.display()))
@@ -801,9 +804,10 @@ impl QueuedCutBatch{
             }
             files.push(file);
         }
-        // Both parent chains stay locked for the whole commit. Every source
-        // handle is held until its rename, or until the batch stops.
-        commit(self,files,p)
+        // Every source parent chain and the destination chain stay locked
+        // for the whole commit. Every source handle is held until its rename.
+        let result=commit(self,files,p);
+        drop(source_locks);result
     }
     fn commit_at_sequence(&self,observed:u32,files:Vec<fs::File>,p:&Progress,
         mut rename:impl FnMut(&fs::File,&Path)->std::io::Result<()>)->Result<(),String>{
@@ -896,24 +900,20 @@ impl QueuedRecycle{
     }
 }
 
-// A small selection from one real folder can share a fresh review. All
+// A bounded selection from ordinary reviewed folders can share a fresh review. All
 // items must be admitted/preflighted before any mutation, and each later
 // Shell call gets its own exact identity/intent/result proof. No batch
 // transaction or application-level permanent-delete fallback.
-pub(crate) const QUEUED_RECYCLE_LIMIT:usize=16;
+pub(crate) const QUEUED_RECYCLE_LIMIT:usize=32;
 struct QueuedRecycleBatch{items:Vec<QueuedRecycle>}
 impl QueuedRecycleBatch{
     fn capture(paths:&[PathBuf])->Option<Self>{
         if !(2..=QUEUED_RECYCLE_LIMIT).contains(&paths.len()){return None}
-        let parent=paths.first()?.parent()?;
-        if paths.iter().any(|path|path.parent()!=Some(parent)){return None}
         let items:Vec<QueuedRecycle>=paths.iter().map(|path|QueuedRecycle::capture(std::slice::from_ref(path))).collect::<Option<Vec<_>>>()?;
-        let first=items.first()?;
         let mut ids=HashSet::new();
         let mut names=HashSet::new();
-        if items.iter().any(|item|item.parent!=first.parent
-            ||!ids.insert((item.stamp.volume,item.stamp.index))
-            ||!names.insert(item.source.file_name().unwrap_or(item.source.as_os_str()).to_string_lossy().to_lowercase())){
+        if items.iter().any(|item|!ids.insert((item.stamp.volume,item.stamp.index))
+            ||!names.insert(item.parent.canonical.join(item.source.file_name().unwrap_or(item.source.as_os_str())).to_string_lossy().to_lowercase())){
             return None
         }
         Some(Self{items})
@@ -922,7 +922,8 @@ impl QueuedRecycleBatch{
         let total=self.items.len();
         let first=&self.items[0];
         p.total_files.store(total as u64,Relaxed);
-        *p.route.lock().unwrap()=format!("{} → Recycle Bin",first.source.parent().unwrap_or(&first.source).display());
+        let label=if self.items.iter().all(|item|item.parent==first.parent){first.source.parent().unwrap_or(&first.source).display().to_string()}else{format!("{total} files from reviewed folders")};
+        *p.route.lock().unwrap()=format!("{label} → Recycle Bin");
         *p.current.lock().unwrap()=format!("Checking {total} selected files");
         if p.cancelled()||self.items.iter().any(|item|!item.matches(&item.source)){
             return Err("Queued recycle skipped: selection changed or request cancelled. Nothing recycled.".into())
@@ -930,17 +931,19 @@ impl QueuedRecycleBatch{
         // Let the user review without retaining locks. Revalidate everything
         // afterwards; no item from a stale selection is sent to the Shell.
         if !review()||p.cancelled(){return Err("Queued recycle cancelled. Nothing recycled.".into())}
-        let (_locks,parent)=recovery::lock_external_parent(&first.source)?;
-        if parent!=first.parent{return Err("Queued recycle skipped: parent changed during review. Nothing recycled.".into())}
+        let mut parent_locks=Vec::new();
         let mut files=Vec::with_capacity(total);
         for item in &self.items{
             if p.cancelled(){return Err("Queued recycle cancelled. Nothing recycled.".into())}
+            let (locks,parent)=recovery::lock_external_parent(&item.source)?;
+            if parent!=item.parent{return Err(format!("Queued recycle skipped: parent changed for {}. Nothing recycled.",item.source.display()))}
+            parent_locks.extend(locks);
             files.push(item.lock_source().map_err(|e|format!("{e} Nothing recycled."))?);
         }
         if p.cancelled()||self.items.iter().any(|item|!item.matches(&item.source)){
             return Err("Queued recycle skipped: selection changed during preflight or request cancelled. Nothing recycled.".into())
         }
-        // All remaining handles deny writes and the shared parent is held.
+        // All remaining handles deny writes and every reviewed parent is held.
         // Delete sharing is required by Shell, so recheck each pathname
         // immediately before its operation and again in its pre-delete sink.
         // Keep item-count progress (not per-operation Shell work units).
@@ -3962,7 +3965,7 @@ mod queue_tests{
         assert!(QueuedRecycleBatch::capture(&[sources[0].clone(),sources[0].clone()]).is_none());
         assert!(QueuedRecycleBatch::capture(&[sources[0].clone(),parent.clone()]).is_none());
         let other=root.join("other.txt");fs::write(&other,b"other").unwrap();
-        assert!(QueuedRecycleBatch::capture(&[sources[0].clone(),other]).is_none());
+        assert!(QueuedRecycleBatch::capture(&[sources[0].clone(),other]).is_some());
         assert!(QueuedRecycleBatch::capture(&vec![sources[0].clone();QUEUED_RECYCLE_LIMIT+1]).is_none());
         let g=capture();let p=Progress::new("Review".into());
         let mut calls=0;
@@ -4192,7 +4195,7 @@ mod queue_tests{
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn queued_cut_batch_rejects_duplicates_mixed_sources_and_replaced_parent(){
+    fn queued_cut_batch_rejects_duplicates_and_replaced_parent(){
         let root=std::env::temp_dir().join(format!("wr-queue-cut-batch-parent-{}",std::process::id()));
         let _=fs::remove_dir_all(&root);
         let from=root.join("from");let to=root.join("to");
@@ -4200,7 +4203,7 @@ mod queue_tests{
         let a=from.join("a.txt");let b=from.join("b.txt");let other=root.join("other.txt");
         for f in [&a,&b,&other]{fs::write(f,b"data").unwrap();}
         assert!(QueuedCutBatch::capture(&[a.clone(),a.clone()],&to,1).is_none());
-        assert!(QueuedCutBatch::capture(&[a.clone(),other],&to,1).is_none());
+        assert!(QueuedCutBatch::capture(&[a.clone(),other],&to,1).is_some());
         assert!(QueuedCutBatch::capture(&[a.clone(),from.clone()],&to,1).is_none());
         assert!(QueuedCutBatch::capture(&vec![a.clone();QUEUED_CUT_BATCH_LIMIT+1],&to,1).is_none());
         let guard=QueuedCutBatch::capture(&[a.clone(),b.clone()],&to,1).unwrap();
@@ -4214,6 +4217,37 @@ mod queue_tests{
         assert!(a.exists()&&b.exists()&&fs::read_dir(&to).unwrap().next().is_none());
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn multi_parent_queued_operations_require_all_reviewed_parents_before_mutation(){
+        let root=std::env::temp_dir().join(format!("wr-queue-multiple-parents-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        let first=root.join("first");let second=root.join("second");let to=root.join("to");
+        for p in [&first,&second,&to]{fs::create_dir_all(p).unwrap();}
+        let a=first.join("a.txt");let b=second.join("b.txt");let collision=second.join("a.txt");
+        for p in [&a,&b,&collision]{fs::write(p,b"data").unwrap();}
+        assert!(QueuedCutBatch::capture(&[a.clone(),collision.clone()],&to,1).is_none());
+        assert!(QueuedRecycleBatch::capture(&[a.clone(),collision.clone()]).is_some());
+        let from=vec![a.clone(),b.clone()];
+        let move_plan=QueuedCutBatch::capture(&from,&to,1).unwrap();
+        let recycle_plan=QueuedRecycleBatch::capture(&from).unwrap();
+        fs::rename(&second,root.join("old-second")).unwrap();fs::create_dir(&second).unwrap();
+        fs::rename(root.join("old-second").join("b.txt"),&b).unwrap();
+        assert!(move_plan.execute(&Progress::new("Move".into()),|_,_,_|panic!("stale second parent")).is_err());
+        assert!(recycle_plan.execute(&Progress::new("Recycle".into()),||panic!("stale parent"),|_,_|panic!("no mutation")).is_err());
+        assert!(a.is_file()&&b.is_file()&&fs::read_dir(&to).unwrap().next().is_none());
+        let move_plan=QueuedCutBatch::capture(&from,&to,1).unwrap();
+        let p=Progress::new("Move".into());
+        move_plan.execute(&p,|batch,files,p|{
+            assert_eq!(files.len(),2);assert_eq!(batch.items.len(),2);
+            // Holding all validated handles must refuse a parent rename.
+            assert!(fs::rename(&second,root.join("cannot-rename")).is_err());
+            batch.commit_at_sequence(1,files,p,recovery::rename_locked)
+        }).unwrap();
+        assert!(!a.exists()&&!b.exists()&&to.join("a.txt").is_file()&&to.join("b.txt").is_file());
+        assert_eq!(p.files.load(Relaxed),2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn queued_copy_rejects_changed_file_or_directory(){
         let root=std::env::temp_dir().join(format!("wr-queue-guard-{}",std::process::id()));

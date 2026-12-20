@@ -445,7 +445,7 @@ impl App for DeleteConfirm{
         let body=if self.busy&&waiting{"Queue unavailable or file not supported."}else if self.busy{"Another file operation is running. Try again."}else if self.permanent{"This action cannot be undone."}else if waiting{"Review the selection again when its turn arrives."}else{"You can restore these items from the Recycle Bin."};
         c.text_fit(body,Rect::new(20.0,90.0,w-40.0,28.0),look::BODY,look::T2,Align::Start);
         button(c,f,DISMISS,Rect::new(w-220.0,h-50.0,90.0,32.0),"Cancel",Kind::Quiet);
-        if self.busy&&waiting{c.text_fit("Up to 16 regular NTFS files, same folder.",Rect::new(20.0,119.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
+        if self.busy&&waiting{c.text_fit("Up to 32 ordinary local NTFS files.",Rect::new(20.0,119.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
         button(c,f,CONFIRM,Rect::new(w-120.0,h-50.0,100.0,32.0),if self.permanent{"Delete"}else if waiting{"Queue review"}else{"Recycle"},if waiting{Kind::Accent}else{Kind::Danger});
     }
     fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
@@ -472,14 +472,17 @@ const RECYCLE_REVIEW_PAGE:usize=4;
 /// The review is an immutable list. Require a visit to each page before
 /// activating the destructive action; stale/out-of-range arrow clicks
 /// cannot skip pages or turn into confirmation.
-struct RecycleReviewPages{count:usize,page:usize,seen:u32}
+fn reviewable_recycle_path(path:&std::path::Path)->Option<&str>{
+    path.to_str().filter(|name|!name.chars().any(|ch|ch.is_control()||matches!(ch,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')))
+}
+struct RecycleReviewPages{count:usize,page:usize,seen:u32,fitted:bool}
 impl RecycleReviewPages{
-    fn new(count:usize)->Self{Self{count,page:0,seen:0}}
+    fn new(count:usize)->Self{Self{count,page:0,seen:0,fitted:false}}
     fn pages(&self)->usize{self.count.div_ceil(RECYCLE_REVIEW_PAGE).max(1)}
-    fn visit(&mut self){self.seen|=1u32<<self.page;}
-    fn can_confirm(&self)->bool{self.count>0&&self.seen==((1u32<<self.pages())-1)}
-    fn next(&mut self){self.page=(self.page+1).min(self.pages()-1);}
-    fn previous(&mut self){self.page=self.page.saturating_sub(1);}
+    fn visit(&mut self,fitted:bool){self.fitted=fitted;if fitted{self.seen|=1u32<<self.page;}else{self.seen&=!(1u32<<self.page);}}
+    fn can_confirm(&self)->bool{self.fitted&&self.count>0&&self.seen==((1u32<<self.pages())-1)}
+    fn next(&mut self){let page=(self.page+1).min(self.pages()-1);if page!=self.page{self.page=page;self.fitted=false;}}
+    fn previous(&mut self){let page=self.page.saturating_sub(1);if page!=self.page{self.page=page;self.fitted=false;}}
     fn range(&self)->std::ops::Range<usize>{let start=self.page*RECYCLE_REVIEW_PAGE;start..(start+RECYCLE_REVIEW_PAGE).min(self.count)}
 }
 
@@ -511,32 +514,36 @@ impl App for QueuedRecycleReview{
     fn draw(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;c.fill(Rect::new(0.0,0.0,w,h),0.0,look::WELL);
         let count=self.items.len();
-        self.pages.visit();
         let (source,size)=&self.items[0];
         let parent=source.parent().map_or_else(String::new,|p|p.display().to_string());
         let title=if count==1{"Move waiting file to Recycle Bin?".into()}else{format!("Move {count} waiting files to Recycle Bin?")};
         c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,37.0),Font::new(23.0,600),look::T1,Align::Start);
         if count==1{
-            c.text_fit(&source.file_name().unwrap_or(source.as_os_str()).to_string_lossy(),Rect::new(20.0,58.0,w-40.0,27.0),look::BODY,look::T1,Align::Start);
+            let leaf=source.file_name().unwrap_or(source.as_os_str()).to_string_lossy();
+            self.pages.visit(reviewable_recycle_path(source).is_some()&&c.measure(&leaf,look::BODY)<=w-40.0&&c.measure(&parent,look::BODY)<=w-40.0);
+            c.text_fit(&leaf,Rect::new(20.0,58.0,w-40.0,27.0),look::BODY,look::T1,Align::Start);
             c.text_fit(&parent,Rect::new(20.0,86.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
             c.text_fit(&format!("Size: {}",crate::size_text(*size)),Rect::new(20.0,115.0,w-40.0,25.0),look::BODY,look::T2,Align::Start);
-            c.text_fit("Nothing has been recycled yet. Confirm to continue.",Rect::new(20.0,148.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
+            c.text_fit(if self.pages.fitted{"Nothing has been recycled yet. Confirm to continue."}else{"Complete path must fit and contain no hidden direction marks."},Rect::new(20.0,148.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
             c.text_fit("Cancel any Windows warning about permanent deletion.",Rect::new(20.0,176.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         }else{
             let total=self.items.iter().fold(0u64,|sum,(_,size)|sum.saturating_add(*size));
-            c.text_fit(&parent,Rect::new(20.0,54.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
+            let path_font=Font::new(12.0,400);
+            let fitted=self.pages.range().all(|index|reviewable_recycle_path(&self.items[index].0).is_some_and(|path|c.measure(&format!("{}. {path}",index+1),path_font)<=w-180.0));
+            self.pages.visit(fitted);
+            c.text_fit("Review each complete source path",Rect::new(20.0,54.0,w-40.0,26.0),look::BODY,look::T2,Align::Start);
             c.text_fit(&format!("{count} regular files · {}",crate::size_text(total)),Rect::new(20.0,82.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
             c.fill(Rect::new(20.0,110.0,w-40.0,112.0),8.0,look::CARD);
             for (row,index) in self.pages.range().enumerate(){
                 let (file,size)=&self.items[index];
                 let y=112.0+row as f32*27.0;
-                c.text_fit(&format!("{}. {}",index+1,file.file_name().unwrap_or(file.as_os_str()).to_string_lossy()),Rect::new(30.0,y,w-180.0,26.0),look::BODY,look::T1,Align::Start);
+                c.text_fit(&format!("{}. {}",index+1,file.display()),Rect::new(30.0,y,w-180.0,26.0),path_font,look::T1,Align::Start);
                 c.text_fit(&crate::size_text(*size),Rect::new(w-140.0,y,110.0,26.0),look::BODY,look::T2,Align::End);
             }
             if self.pages.page>0{button(c,f,RECYCLE_PREV,Rect::new(20.0,230.0,98.0,28.0),"Previous",Kind::Quiet);}
             c.text_fit(&format!("Page {} of {}",self.pages.page+1,self.pages.pages()),Rect::new(120.0,230.0,w-240.0,28.0),look::BODY,look::T2,Align::Center);
             if self.pages.page+1<self.pages.pages(){button(c,f,RECYCLE_NEXT,Rect::new(w-118.0,230.0,98.0,28.0),"Next",Kind::Quiet);}
-            let guidance=if self.pages.can_confirm(){"Nothing has been recycled yet. Confirm to continue."}else{"Review every page to enable Recycle all."};
+            let guidance=if !self.pages.fitted{"Paths must fit and contain no hidden direction marks."}else if self.pages.can_confirm(){"Nothing has been recycled yet. Confirm to continue."}else{"Review every page to enable Recycle all."};
             c.text_fit(guidance,Rect::new(20.0,263.0,w-40.0,25.0),look::BODY,look::T1,Align::Start);
             c.text_fit("Cancel any Windows warning about permanent deletion.",Rect::new(20.0,291.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         }
@@ -597,19 +604,33 @@ impl App for JobError{
 mod merge_filter_tests{
     use super::*;
     #[test]
+    fn multi_folder_recycle_review_requires_full_paths_and_current_layout(){
+        let mut pages=RecycleReviewPages::new(crate::jobs::QUEUED_RECYCLE_LIMIT);
+        assert_eq!(pages.pages(),8);
+        for i in 0..pages.pages(){pages.visit(i!=3);if i+1<pages.pages(){pages.next();}}
+        assert!(!pages.can_confirm());
+        for _ in 0..4{pages.previous();}
+        assert_eq!(pages.page,3);assert!(!pages.can_confirm());
+        pages.visit(true);assert!(pages.can_confirm());
+        pages.next();assert!(!pages.can_confirm());
+        pages.visit(false);assert!(!pages.can_confirm());
+        pages.visit(true);assert!(pages.can_confirm());
+    }
+
+    #[test]
     fn recycle_review_requires_each_page_and_clamps_navigation(){
         let mut pages=RecycleReviewPages::new(16);
         assert!(!pages.can_confirm());
         pages.previous();assert_eq!(pages.range(),0..4);
-        pages.visit();assert!(!pages.can_confirm());
-        pages.next();pages.next();pages.visit(); // skipping page 2 cannot confirm
-        pages.next();pages.next();pages.visit();assert_eq!(pages.range(),12..16);
+        pages.visit(true);assert!(!pages.can_confirm());
+        pages.next();pages.next();pages.visit(true); // skipping page 2 cannot confirm
+        pages.next();pages.next();pages.visit(true);assert_eq!(pages.range(),12..16);
         assert!(!pages.can_confirm());
         pages.previous();pages.previous();assert_eq!(pages.range(),4..8);
-        pages.visit();assert!(pages.can_confirm());
-        let mut single=RecycleReviewPages::new(1);single.visit();assert!(single.can_confirm());
-        let mut short=RecycleReviewPages::new(5);short.visit();short.next();assert_eq!(short.range(),4..5);
-        assert!(!short.can_confirm());short.visit();assert!(short.can_confirm());
+        pages.visit(true);assert!(pages.can_confirm());
+        let mut single=RecycleReviewPages::new(1);single.visit(true);assert!(single.can_confirm());
+        let mut short=RecycleReviewPages::new(5);short.visit(true);short.next();assert_eq!(short.range(),4..5);
+        assert!(!short.can_confirm());short.visit(true);assert!(short.can_confirm());
     }
     #[test]
     fn large_conflict_filter_preserves_stable_indices_and_matches_paths(){

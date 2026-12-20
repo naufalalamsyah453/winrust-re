@@ -1,7 +1,7 @@
 //! System Configuration in the WinRust theme. Read-only service enumeration
 //! and exact SCM configuration review; the first bounded native edit changes
-//! only ordinary service startup type. No service starts/stops, disabling or
-//! boot mutations. Advanced boot editing is an explicit Windows hand-off.
+//! only ordinary service startup type or the reviewed boot menu timeout.
+//! No service starts/stops, disabling or boot entry/security policy mutation.
 use std::{
     path::{Path, PathBuf, Component, Prefix},
     ptr::null,
@@ -39,6 +39,15 @@ const DETAIL_ADMIN: Id = 202;
 const REVIEW_CANCEL: Id = 203;
 const REVIEW_APPLY: Id = 204;
 const DETAIL_HINT_FIRST: Id = 220;
+const BOOT_MENU: Id = 240;
+const BOOT_BACK: Id = 241;
+const BOOT_ADMIN: Id = 242;
+const BOOT_REFRESH: Id = 243;
+const BOOT_REVIEW: Id = 244;
+const BOOT_CANCEL: Id = 245;
+const BOOT_APPLY: Id = 246;
+const BOOT_CHOICE: Id = 250;
+const BOOT_CHOICES: [u32;5] = [5,10,15,30,60];
 const PAGE: usize = 5;
 const MAX_SERVICES: usize = 4096;
 const MAX_PASSES: usize = 32;
@@ -327,8 +336,8 @@ fn next_start(detail:&ServiceDetail)->Result<u32,String>{
     if !matches!(detail.state,SERVICE_STOPPED|SERVICE_RUNNING){return Err("Wait for the service to finish its current state transition.".into())}
     match s.start{
         SERVICE_DEMAND_START=>Ok(SERVICE_AUTO_START),
-        SERVICE_AUTO_START=>Ok(SERVICE_DEMAND_START),
-        _=>Err("Boot, system, disabled and unknown startup types are not editable.".into())
+        SERVICE_AUTO_START|SERVICE_DISABLED=>Ok(SERVICE_DEMAND_START),
+        _=>Err("Boot, system and unknown startup types are not editable.".into())
     }
 }
 fn build_edit(detail:&ServiceDetail)->Result<ServiceEdit,String>{
@@ -366,6 +375,73 @@ fn open_admin(hwnd:isize)->bool{
     // Relaunch only the overview. No service name, operation or other
     // mutation is passed through the elevation request.
     unsafe{ShellExecuteW(hwnd as _,wide("runas").as_ptr(),wide(exe).as_ptr(),wide("--system-configuration").as_ptr(),null(),SW_SHOWNORMAL) as isize>32}
+}
+
+// BCDEdit exposes a supported timeout operation. Never construct a command
+// line from user text or modify a loader, default entry, security, or boot mode.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct BootMenu { timeout:u32, default_id:String, other_lines:Vec<String> }
+const BOOT_MANAGER:&str="{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+fn guid_text(value:&str)->bool{
+    let b=value.as_bytes();
+    b.len()==38&&b[0]==b'{'&&b[37]==b'}'&&b[1..37].iter().enumerate().all(|(i,v)|
+        if matches!(i,8|13|18|23){*v==b'-'}else{v.is_ascii_hexdigit()})
+}
+fn parse_boot_menu(output:&[u8])->Result<BootMenu,String>{
+    if output.len()>65536{return Err("Boot manager output is too large.".into())}
+    // Unknown/localized output is not guessed. English field names and exact
+    // identifiers are necessary for a verified timeout-only edit.
+    let text=std::str::from_utf8(output).map_err(|_|"Unrecognized boot manager output.")?;
+    if !text.is_ascii()||text.chars().any(|c|c.is_control()&&!matches!(c,'\r'|'\n'|'\t')){
+        return Err("Boot manager output is not a supported review format.".into())
+    }
+    let mut identifier=None;let mut default_id=None;let mut timeout=None;let mut other_lines=Vec::new();
+    for line in text.lines().map(str::trim).filter(|s|!s.is_empty()){
+        let (key,value)=line.split_once(char::is_whitespace).map(|(a,b)|(a,b.trim())).unwrap_or((line,""));
+        match key{
+            "identifier"=>{if identifier.replace(value).is_some(){return Err("Ambiguous boot manager identifier.".into())}},
+            "default"=>{if default_id.replace(value.to_ascii_lowercase()).is_some(){return Err("Ambiguous default boot entry.".into())}},
+            "timeout"=>{
+                let value=value.parse::<u32>().ok().filter(|v|*v<=9999).ok_or("Unrecognized boot menu timeout.")?;
+                if timeout.replace(value).is_some(){return Err("Ambiguous boot menu timeout.".into())}
+                continue
+            },
+            _=>{}
+        }
+        other_lines.push(line.to_owned());
+    }
+    if !identifier.is_some_and(|id|id.eq_ignore_ascii_case(BOOT_MANAGER)){
+        return Err("The Windows boot manager identity could not be verified.".into())
+    }
+    let default_id=default_id.filter(|id|guid_text(id)).ok_or("The default boot entry could not be verified.")?;
+    Ok(BootMenu{timeout:timeout.ok_or("The boot menu timeout is unavailable.")?,default_id,other_lines})
+}
+fn bcdedit(args:&[&str])->Result<Vec<u8>,String>{
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    if !winrust_common::proc::elevated(){return Err("Administrator rights are required.".into())}
+    let mut buf=[0u16;1024];
+    let n=unsafe{GetSystemWindowsDirectoryW(buf.as_mut_ptr(),buf.len() as u32)} as usize;
+    if n==0||n>=buf.len(){return Err("Cannot verify the Windows directory.".into())}
+    let root=PathBuf::from(String::from_utf16(&buf[..n]).map_err(|_|"Invalid Windows directory.")?);
+    let exe=root.join("System32").join("bcdedit.exe");
+    let out=std::process::Command::new(exe).args(args).creation_flags(0x08000000).output()
+        .map_err(|e|format!("Could not run Windows boot configuration: {e}"))?;
+    if !out.status.success(){return Err("Windows refused the boot configuration request. Inspect the system configuration; no retry.".into())}
+    Ok(out.stdout)
+}
+fn query_boot_menu()->Result<BootMenu,String>{parse_boot_menu(&bcdedit(&["/enum","{bootmgr}","/v"])? )}
+fn boot_edit_matches(before:&BootMenu,after:&BootMenu,target:u32)->bool{
+    BOOT_CHOICES.contains(&target)&&before.timeout!=target&&after.timeout==target&&before.default_id==after.default_id&&before.other_lines==after.other_lines
+}
+fn apply_boot_menu(before:&BootMenu,target:u32)->Result<BootMenu,String>{
+    if !BOOT_CHOICES.contains(&target)||before.timeout==target{return Err("No supported timeout change is selected.".into())}
+    if query_boot_menu()?!=*before{return Err("Boot manager settings changed. Nothing modified; review again.".into())}
+    let value=target.to_string();
+    bcdedit(&["/timeout",&value])?;
+    let after=query_boot_menu().map_err(|e|format!("Timeout requested but readback failed. Inspect Windows configuration; no retry. {e}"))?;
+    if !boot_edit_matches(before,&after,target){return Err("Boot manager readback differs. Inspect Windows configuration; no rollback or retry.".into())}
+    Ok(after)
 }
 
 fn scan_services() -> Result<Snapshot, String> {
@@ -475,6 +551,14 @@ struct Config {
     apply_pending:Option<Receiver<Result<ServiceDetail,String>>>,
     notice:String,
     boot: &'static str,
+    boot_open:bool,
+    boot_data:Option<BootMenu>,
+    boot_target:Option<u32>,
+    boot_review:bool,
+    boot_fitted:bool,
+    boot_writing:bool,
+    boot_pending:Option<Receiver<Result<BootMenu,String>>>,
+    boot_notice:String,
     snapshot: Option<Snapshot>,
     pending: Option<Receiver<Result<Snapshot, String>>>,
     error: String,
@@ -487,7 +571,7 @@ impl Config {
     fn new() -> Self { let mut config=Self::with_boot(current_boot());config.admin=winrust_common::proc::elevated();config }
 
     fn with_boot(boot: &'static str) -> Self {
-        Self { services: false, admin:false,detail:None,detail_pending:None,review:None,review_fitted:false,apply_pending:None,notice:String::new(),boot, snapshot: None, pending: None,
+        Self { services: false, admin:false,detail:None,detail_pending:None,review:None,review_fitted:false,apply_pending:None,notice:String::new(),boot,boot_open:false,boot_data:None,boot_target:None,boot_review:false,boot_fitted:false,boot_writing:false,boot_pending:None,boot_notice:String::new(), snapshot: None, pending: None,
             error: String::new(), search: TextField::default(), filter: StatusFilter::All, page: 0 }
     }
 
@@ -612,6 +696,70 @@ impl Config {
         button(c,f,REVIEW_CANCEL,Rect::new(24.0,h-48.0,112.0,32.0),"Cancel",Kind::Quiet);
         if self.review_fitted{button(c,f,REVIEW_APPLY,Rect::new(w-194.0,h-48.0,170.0,32.0),"Apply startup change",Kind::Accent);}
     }
+    fn boot_query(&mut self,cx:&mut Cx){
+        if !self.admin||self.boot_pending.is_some(){return}
+        self.boot_data=None;self.boot_target=None;self.boot_review=false;self.boot_fitted=false;self.boot_notice.clear();
+        let (tx,rx)=mpsc::channel();
+        match std::thread::Builder::new().name("winrust-bcd-read".into()).spawn(move||{let _=tx.send(query_boot_menu());}){
+            Ok(_)=>{self.boot_pending=Some(rx);cx.wake_in(75);}
+            Err(e)=>self.boot_notice=format!("Could not read boot manager: {e}"),
+        }
+    }
+    fn boot_apply(&mut self,cx:&mut Cx){
+        if !self.admin||!self.boot_open||!self.boot_review||!self.boot_fitted||self.boot_pending.is_some(){return}
+        let (Some(data),Some(target))=(self.boot_data.clone(),self.boot_target)else{return};
+        if !BOOT_CHOICES.contains(&target)||target==data.timeout{return}
+        self.boot_review=false;self.boot_fitted=false;self.boot_data=None;self.boot_target=None;
+        let (tx,rx)=mpsc::channel();
+        match std::thread::Builder::new().name("winrust-bcd-timeout".into()).spawn(move||{let _=tx.send(apply_boot_menu(&data,target));}){
+            Ok(_)=>{self.boot_writing=true;self.boot_pending=Some(rx);cx.wake_in(75);}
+            Err(e)=>self.boot_notice=format!("Could not request timeout change: {e}"),
+        }
+    }
+    fn boot_page(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>,w:f32,h:f32){
+        self.boot_fitted=false;
+        c.text_fit(if self.boot_review{"Review boot menu timeout"}else{"Boot menu timeout"},Rect::new(24.0,55.0,w-48.0,34.0),Font::new(21.0,600),look::T1,Align::Start);
+        if self.boot_pending.is_some(){
+            c.text_fit(if self.boot_writing{"Saving and verifying the timeout…"}else{"Reading Windows boot manager…"},Rect::new(24.0,115.0,w-48.0,32.0),look::BODY,look::T1,Align::Start);
+            return
+        }
+        if !self.admin{
+            c.text_fit("Administrator consent is required to inspect boot configuration.",Rect::new(24.0,115.0,w-48.0,32.0),look::BODY,look::T2,Align::Start);
+            button(c,f,BOOT_ADMIN,Rect::new(24.0,160.0,150.0,32.0),"Run as admin",Kind::Quiet);
+        }else if let Some(data)=&self.boot_data{
+            let timeout=format!("{} seconds",data.timeout);
+            let manager=BOOT_MANAGER;let default=data.default_id.as_str();
+            c.fill(Rect::new(20.0,105.0,w-40.0,145.0),12.0,look::CARD);
+            for (i,(label,value)) in [("Boot manager",manager),("Default entry",default),("Current timeout",timeout.as_str())].into_iter().enumerate(){
+                let y=115.0+i as f32*42.0;
+                c.text_fit(label,Rect::new(36.0,y,144.0,38.0),look::BODY,look::T2,Align::Start);
+                c.text_fit(value,Rect::new(188.0,y,w-224.0,38.0),look::BODY,look::T1,Align::Start);
+            }
+            if self.boot_review{
+                let new_value=format!("{} seconds",self.boot_target.unwrap_or(0));
+                c.text_fit(&format!("Change timeout to {new_value}"),Rect::new(24.0,270.0,w-48.0,32.0),Font::new(18.0,600),look::T1,Align::Start);
+                let warning="Changes boot menu wait time only. No restart or boot entry change.";
+                c.text_fit(warning,Rect::new(24.0,310.0,w-48.0,28.0),look::BODY,look::T2,Align::Start);
+                c.text_fit("Cancel if you do not intend to change the Windows boot setting.",Rect::new(24.0,342.0,w-48.0,28.0),look::BODY,look::T2,Align::Start);
+                self.boot_fitted=w>=700.0&&h>=562.0&&[manager,default,&timeout].iter().all(|s|c.measure(s,look::BODY)<=w-224.0)&&c.measure(warning,look::BODY)<=w-48.0;
+                button(c,f,BOOT_CANCEL,Rect::new(24.0,h-48.0,112.0,32.0),"Cancel",Kind::Quiet);
+                if self.boot_fitted{button(c,f,BOOT_APPLY,Rect::new(w-184.0,h-48.0,160.0,32.0),"Apply timeout",Kind::Accent);}
+                return
+            }
+            c.text_fit("Choose the next boot menu wait time",Rect::new(24.0,270.0,w-48.0,30.0),look::BODY,look::T1,Align::Start);
+            for (i,value) in BOOT_CHOICES.into_iter().enumerate(){
+                button(c,f,BOOT_CHOICE+i as Id,Rect::new(24.0+i as f32*112.0,308.0,104.0,34.0),&format!("{value} s"),if self.boot_target==Some(value){Kind::Accent}else{Kind::Quiet});
+            }
+            if self.boot_target.is_some_and(|target|target!=data.timeout){
+                button(c,f,BOOT_REVIEW,Rect::new(w-192.0,h-48.0,168.0,32.0),"Review timeout",Kind::Accent);
+            }
+        }
+        if !self.boot_notice.is_empty(){let area=Rect::new(24.0,360.0,w-48.0,48.0);f.item(DETAIL_HINT_FIRST,area);f.tip(self.boot_notice.clone());c.text_fit(&self.boot_notice,area,look::BODY,look::T2,Align::Start);}
+        c.text_fit("Other boot settings stay in Windows System Configuration.",Rect::new(24.0,418.0,w-48.0,28.0),look::BODY,look::T2,Align::Start);
+        button(c,f,WINDOWS,Rect::new(24.0,450.0,194.0,32.0),"Open Windows msconfig",Kind::Quiet);
+        button(c,f,BOOT_BACK,Rect::new(24.0,h-48.0,112.0,32.0),"Back",Kind::Quiet);
+        if self.admin{button(c,f,BOOT_REFRESH,Rect::new(144.0,h-48.0,112.0,32.0),"Refresh",Kind::Quiet);}
+    }
     fn overview(&self, c: &mut Canvas<'_>, f: &mut Frame<'_>, w: f32) {
         c.text_fit("Startup and troubleshooting", Rect::new(24.0, 90.0, w-48.0, 30.0), Font::new(23.0, 600), look::T1, Align::Start);
         c.text_fit("Review the current session before making changes.", Rect::new(24.0, 124.0, w-48.0, 24.0), look::BODY, look::T2, Align::Start);
@@ -625,9 +773,9 @@ impl Config {
         button(c, f, STARTUP, Rect::new(w-230.0, 296.0, 194.0, 34.0), "WinRust Task Manager", Kind::Accent);
         c.fill(Rect::new(20.0, 366.0, w-40.0, 96.0), 12.0, look::CARD);
         c.text_fit("Boot and advanced settings", Rect::new(36.0, 377.0, w-284.0, 24.0), Font::new(15.0, 600), look::T1, Align::Start);
-        c.text_fit("Not editable in WinRust yet.", Rect::new(36.0, 403.0, w-284.0, 21.0), look::BODY, look::T2, Align::Start);
-        c.text_fit("Windows may request administrator consent.", Rect::new(36.0, 425.0, w-284.0, 21.0), look::BODY, look::T2, Align::Start);
-        button(c, f, WINDOWS, Rect::new(w-230.0, 395.0, 194.0, 34.0), "Open Windows msconfig", Kind::Quiet);
+        c.text_fit("Review boot menu timeout; other options in Windows.", Rect::new(36.0, 403.0, w-284.0, 21.0), look::BODY, look::T2, Align::Start);
+        c.text_fit("Administrator consent required for boot settings.", Rect::new(36.0, 425.0, w-284.0, 21.0), look::BODY, look::T2, Align::Start);
+        button(c, f, BOOT_MENU, Rect::new(w-230.0, 395.0, 194.0, 34.0), "Boot settings", Kind::Quiet);
     }
 
     fn service_page(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, w: f32) {
@@ -692,6 +840,7 @@ impl App for Config {
         c.fill(title, 0.0, look::MENU_SOLID);
         let right = caption::window_buttons(c, f, title);
         c.text_fit("System Configuration", Rect::new(16.0, 0.0, (right-28.0).max(1.0), 38.0), look::BODY, look::T1, Align::Start);
+        if self.boot_open{self.boot_page(c,f,w,h);return}
         if self.apply_pending.is_some()||self.detail_pending.is_some(){
             c.text_fit(if self.apply_pending.is_some(){"Applying and verifying the reviewed startup change…"}else{"Reading exact service configuration…"},Rect::new(24.0,90.0,w-48.0,44.0),Font::new(20.0,600),look::T1,Align::Start);
             return
@@ -710,6 +859,18 @@ impl App for Config {
 
     fn click(&mut self, id: Id, b: Button, _x: f32, _y: f32, cx: &mut Cx) {
         if b != Button::Left { return; }
+        if self.boot_open{
+            if self.boot_pending.is_some(){return}
+            if self.boot_review{match id{BOOT_CANCEL=>{self.boot_review=false;self.boot_fitted=false;cx.focus(BOOT_REVIEW);},BOOT_APPLY=>self.boot_apply(cx),_=>{}}}
+            else{match id{
+                BOOT_BACK=>{self.boot_open=false;cx.focus(BOOT_MENU);},BOOT_REFRESH=>self.boot_query(cx),
+                BOOT_ADMIN if !self.admin=>{if !open_admin(cx.hwnd()){cx.toast("Administrator request was cancelled or could not start.",None);}},
+                WINDOWS=>{if !open_windows(cx.hwnd()){cx.toast("Windows System Configuration could not start or was cancelled.",None);}},
+                BOOT_REVIEW if self.admin&&self.boot_data.as_ref().is_some_and(|d|self.boot_target.is_some_and(|v|v!=d.timeout))=>{self.boot_review=true;self.boot_fitted=false;cx.focus(BOOT_CANCEL);},
+                id if self.admin&&self.boot_data.is_some()&&id>=BOOT_CHOICE&&id<BOOT_CHOICE+BOOT_CHOICES.len() as Id=>{self.boot_target=Some(BOOT_CHOICES[(id-BOOT_CHOICE)as usize]);},_=>{}
+            }}
+            cx.invalidate();return
+        }
         if self.apply_pending.is_some()||self.detail_pending.is_some(){return}
         if self.review.is_some(){
             match id{REVIEW_CANCEL=>self.cancel_review(cx),REVIEW_APPLY=>self.confirm_review(cx),_=>{}}
@@ -737,6 +898,7 @@ impl App for Config {
                 self.boot = current_boot();
                 if self.services { self.scan(cx); }
             }
+            BOOT_MENU if !self.services && self.pending.is_none()=>{self.boot_open=true;self.boot_query(cx);cx.focus(BOOT_BACK);}
             STARTUP if !self.services => {
                 if !start_startup() { cx.toast("WinRust Task Manager is not installed or could not start.", None); }
             }
@@ -768,6 +930,12 @@ impl App for Config {
         if id == SEARCH { self.search.mouse_up(); }
     }
     fn key(&mut self, vk: u32, mods: Mods, cx: &mut Cx) -> bool {
+        if self.boot_open{
+            if self.boot_pending.is_some(){return true}
+            if vk==0x1b{if self.boot_review{self.boot_review=false;self.boot_fitted=false;cx.focus(BOOT_REVIEW);}else{self.boot_open=false;cx.focus(BOOT_MENU);}cx.invalidate();return true}
+            if self.boot_review&&vk==0x0d{if cx.focus==Some(BOOT_APPLY){self.boot_apply(cx)}else if cx.focus==Some(BOOT_CANCEL){self.boot_review=false;self.boot_fitted=false;}cx.invalidate();return true}
+            return false
+        }
         if self.apply_pending.is_some()||self.detail_pending.is_some(){return true}
         if self.review.is_some(){
             if vk==0x1b{self.cancel_review(cx);return true}
@@ -803,8 +971,16 @@ impl App for Config {
             cx.invalidate();
         }
     }
-    fn close(&mut self,_:&mut Cx)->bool{self.apply_pending.is_none()}
+    fn close(&mut self,_:&mut Cx)->bool{self.apply_pending.is_none()&&!self.boot_writing}
     fn wake(&mut self, cx: &mut Cx) {
+        if let Some(rx)=&self.boot_pending{
+            match rx.try_recv(){
+                Ok(result)=>{let writing=self.boot_writing;self.boot_pending=None;self.boot_writing=false;match result{Ok(data)=>{if writing{self.boot_notice=format!("Verified boot menu timeout: {} seconds.",data.timeout);cx.toast(self.boot_notice.clone(),None);}self.boot_data=Some(data);},Err(e)=>{self.boot_notice=e;self.boot_data=None;}}cx.focus(BOOT_BACK);cx.invalidate();},
+                Err(TryRecvError::Disconnected)=>{self.boot_pending=None;self.boot_writing=false;self.boot_data=None;self.boot_notice="Boot configuration worker stopped. Inspect current settings; no retry.".into();cx.invalidate();},
+                Err(TryRecvError::Empty)=>cx.wake_in(75),
+            }
+            return
+        }
         if let Some(rx)=&self.detail_pending{
             match rx.try_recv(){
                 Ok(result)=>{
@@ -868,6 +1044,20 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn boot_timeout_requires_unambiguous_boot_manager_and_exact_readback(){
+        let fixture=|timeout|format!("Windows Boot Manager\r\n--------------------\r\nidentifier {BOOT_MANAGER}\r\ndefault {{12345678-1234-1234-1234-123456789abc}}\r\ntimeout {timeout}\r\n");
+        let before=parse_boot_menu(fixture(30).as_bytes()).unwrap();
+        let after=parse_boot_menu(fixture(10).as_bytes()).unwrap();
+        assert!(boot_edit_matches(&before,&after,10));
+        assert!(!boot_edit_matches(&before,&after,0));
+        assert!(!boot_edit_matches(&before,&after,15));
+        assert!(parse_boot_menu(fixture(30).replace(BOOT_MANAGER,"{unknown}").as_bytes()).is_err());
+        assert!(parse_boot_menu(format!("{}timeout 10\n",fixture(30)).as_bytes()).is_err());
+        assert!(parse_boot_menu(fixture(30).replace("timeout","unknown").as_bytes()).is_err());
+        let changed=parse_boot_menu(fixture(10).replace("123456789abc","123456789abd").as_bytes()).unwrap();
+        assert!(!boot_edit_matches(&before,&changed,10));
+    }
     fn sample_detail()->ServiceDetail{
         ServiceDetail{stamp:ServiceStamp{
             name:"ExampleService".into(),display:"Example Service".into(),service_type:SERVICE_WIN32_OWN_PROCESS,
@@ -876,12 +1066,13 @@ mod tests {
         },state:SERVICE_STOPPED}
     }
     #[test]
-    fn native_startup_edit_admits_only_plain_manual_and_automatic(){
+    fn native_startup_edit_admits_only_plain_manual_automatic_and_reenable(){
         let original=sample_detail();
         assert_eq!(next_start(&original).unwrap(),SERVICE_AUTO_START);
         let mut d=original.clone();d.stamp.start=SERVICE_AUTO_START;
         assert_eq!(next_start(&d).unwrap(),SERVICE_DEMAND_START);
-        d.stamp.start=SERVICE_DISABLED;assert!(next_start(&d).is_err());
+        d.stamp.start=SERVICE_DISABLED;assert_eq!(next_start(&d).unwrap(),SERVICE_DEMAND_START);
+        d.stamp.start=SERVICE_BOOT_START;assert!(next_start(&d).is_err());
         d=original.clone();d.stamp.delayed=Some(1);assert!(next_start(&d).is_err());
         d=original.clone();d.stamp.launch_protected=None;assert!(next_start(&d).is_err());
         d.stamp.launch_protected=Some(1);assert!(next_start(&d).is_err());

@@ -183,8 +183,8 @@ impl NewLocalTree{
         Ok(tree)
     }
 }
-pub(crate) const MAX_TREE_DIRS:usize=8;
-pub(crate) const MAX_TREE_DEPTH:usize=3; // root plus three subfolder levels
+pub(crate) const MAX_TREE_DIRS:usize=16;
+pub(crate) const MAX_TREE_DEPTH:usize=4; // root plus four subfolder levels
 struct LocalDirectory{path:PathBuf,id:QueueDir,_locks:Vec<File>}
 pub(crate) struct LocalTree{_parent_locks:Vec<File>,dirs:Vec<LocalDirectory>}
 impl LocalTree{
@@ -214,17 +214,17 @@ impl LocalTree{
 }
 
 const MAX_IMPORT_DATA:u64=16*1024*1024*1024;
-pub(crate) const MAX_TRANSFER_BATCH:usize=8;
+pub(crate) const MAX_TRANSFER_BATCH:usize=16;
 pub(crate) const MAX_BATCH_BYTES:u64=32*1024*1024*1024;
 
 /// Keep the picker and this admission list aligned. Only a single ordinary
 /// file is admitted, never ADS, encrypted input, reparse points or aliases.
 pub(crate) const IMPORT_EXTENSIONS:&[&str]=&[
-    "txt","bin","pdf","zip","jpg","jpeg","png","gif","bmp","tif","tiff","mp3","wav","flac","mp4","avi",
+    "txt","bin","pdf","zip","7z","gz","docx","xlsx","pptx","webp","jpg","jpeg","png","gif","bmp","tif","tiff","mp3","wav","flac","mp4","avi",
 ];
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum ImportFormat{Text,Binary,Pdf,Zip,Jpeg,Jfif,Png,Gif,Bmp,Tiff,Mp3,Wav,Flac,Mp4,Avi}
+pub(crate) enum ImportFormat{Text,Binary,Pdf,Zip,SevenZip,Gzip,OfficeZip,Webp,Jpeg,Jfif,Png,Gif,Bmp,Tiff,Mp3,Wav,Flac,Mp4,Avi}
 
 impl ImportFormat{
     fn from_name(name:&str)->Option<Self>{
@@ -232,6 +232,7 @@ impl ImportFormat{
         let ext=Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
         Some(match ext.as_str(){
             "txt"=>Self::Text,"bin"=>Self::Binary,"pdf"=>Self::Pdf,"zip"=>Self::Zip,
+            "7z"=>Self::SevenZip,"gz"=>Self::Gzip,"docx"|"xlsx"|"pptx"=>Self::OfficeZip,"webp"=>Self::Webp,
             "jpg"|"jpeg"=>Self::Jpeg,"png"=>Self::Png,"gif"=>Self::Gif,"bmp"=>Self::Bmp,"tif"|"tiff"=>Self::Tiff,
             "mp3"=>Self::Mp3,"wav"=>Self::Wav,"flac"=>Self::Flac,"mp4"=>Self::Mp4,"avi"=>Self::Avi,_=>return None,
         })
@@ -240,6 +241,7 @@ impl ImportFormat{
     pub(crate) fn label(self)->&'static str{
         match self{
             Self::Text=>"Text",Self::Binary=>"Binary",Self::Pdf=>"PDF (generic file)",Self::Zip=>"ZIP (generic file)",
+            Self::SevenZip=>"7z (generic file)",Self::Gzip=>"gzip (generic file)",Self::OfficeZip=>"Office ZIP container (generic file)",Self::Webp=>"WebP (generic file)",
             Self::Jpeg|Self::Jfif=>"JPEG",Self::Png=>"PNG",Self::Gif=>"GIF",Self::Bmp=>"BMP",Self::Tiff=>"TIFF",
             Self::Mp3=>"MP3",Self::Wav=>"WAV",Self::Flac=>"FLAC",Self::Mp4=>"MP4",Self::Avi=>"AVI",
         }
@@ -253,6 +255,10 @@ impl ImportFormat{
             Self::Text|Self::Binary=>Some(self),
             Self::Pdf if h.starts_with(b"%PDF-")=>Some(self),
             Self::Zip if h.starts_with(b"PK\x03\x04")||h.starts_with(b"PK\x05\x06")=>Some(self),
+            Self::OfficeZip if h.starts_with(b"PK\x03\x04")=>Some(self),
+            Self::SevenZip if h.starts_with(b"7z\xbc\xaf\x27\x1c")=>Some(self),
+            Self::Gzip if h.starts_with(b"\x1f\x8b\x08")=>Some(self),
+            Self::Webp if h.starts_with(b"RIFF")&&at(8,b"WEBP")=>Some(self),
             Self::Jpeg if h.starts_with(&[0xff,0xd8,0xff])=>{
                 if at(3,&[0xe0])&&at(6,b"JFIF\0"){Some(Self::Jfif)}else{Some(Self::Jpeg)}
             }
@@ -314,7 +320,7 @@ impl ImportSource{
     /// expose without extensions.
     pub(crate) fn validate_batch(sources:&[Self])->Result<u64,String>{
         let first=sources.first().ok_or("No files selected.")?;
-        if sources.len()>MAX_TRANSFER_BATCH{return Err("Select at most eight files.".into())}
+        if sources.len()>MAX_TRANSFER_BATCH{return Err("Select at most sixteen files.".into())}
         let mut identities=HashSet::new();let mut names=HashSet::new();
         let mut total=0u64;
         for source in sources{
@@ -416,7 +422,7 @@ impl ImportFolder{
         let mut names=Vec::new();
         for entry in entries{
             let entry=entry.map_err(|e|format!("Incomplete source folder listing: {e}"))?;
-            if names.len()>=MAX_TRANSFER_BATCH{return Err("Folder contents copy-in supports at most eight files.".into())}
+            if names.len()>=MAX_TRANSFER_BATCH{return Err("Folder contents copy-in supports at most sixteen files.".into())}
             let name=entry.file_name().into_string().map_err(|_|"A source filename is not fully reviewable.")?;
             if !valid_import_name(&name)||!entry.file_type().map_err(|e|format!("Cannot inspect folder entry: {e}"))?.is_file(){
                 return Err("Folder contains a subfolder, link or unsupported filename. Nothing uploaded; choose files individually.".into())
@@ -505,7 +511,7 @@ impl ImportTree{
         let mut folder_ids=HashSet::new();
         let mut todo=vec![(path.to_owned(),PathBuf::new(),0usize)];
         while let Some((path,relative,depth))=todo.pop(){
-            if tree.folders.len()>=MAX_TREE_DIRS||depth>MAX_TREE_DEPTH{return Err("Source tree exceeds eight folders or three subfolder levels.".into())}
+            if tree.folders.len()>=MAX_TREE_DIRS||depth>MAX_TREE_DEPTH{return Err("Source tree exceeds sixteen folders or four subfolder levels.".into())}
             let (_locks,id)=ImportFolder::lock_dir(&path)?;
             let expected=if relative.as_os_str().is_empty(){root.canonical.clone()}else{root.canonical.join(&relative)};
             if id.canonical!=expected||id.volume!=root.volume||!folder_ids.insert((id.volume,id.index)){
@@ -518,7 +524,7 @@ impl ImportTree{
                     if depth>=MAX_TREE_DEPTH||tree.folders.len()+todo.len()+1>=MAX_TREE_DIRS{return Err("Source tree exceeds the directory or depth limit.".into())}
                     todo.push((child_path,relative.join(&child.name),depth+1));
                 }else{
-                    if items.len()>=MAX_TRANSFER_BATCH{return Err("Select a tree with at most eight files.".into())}
+                    if items.len()>=MAX_TRANSFER_BATCH{return Err("Select a tree with at most sixteen files.".into())}
                     let item=ImportSource::review(&child_path)?;
                     if item.parent!=id{return Err("Source file parent changed during tree review.".into())}
                     items.push(item);
@@ -531,7 +537,7 @@ impl ImportTree{
         Ok((tree,items))
     }
     fn validate_sources(&self,items:&[ImportSource])->Result<u64,String>{
-        if items.len()>MAX_TRANSFER_BATCH{return Err("Tree upload supports at most eight files.".into())}
+        if items.len()>MAX_TRANSFER_BATCH{return Err("Tree upload supports at most sixteen files.".into())}
         let expected:HashSet<PathBuf>=self.folders.iter().flat_map(|dir|dir.children.iter().filter(|child|!child.directory).map(move |child|dir.path.join(&child.name))).collect();
         if expected.len()!=items.len(){return Err("The reviewed tree file count changed.".into())}
         let mut paths=HashSet::new();
@@ -722,7 +728,7 @@ mod tests{
         fs::write(dir.0.join("extra.txt"),b"new").unwrap();
         assert!(tree.lock_all(&items,||Ok(())).is_err());
         let mut path=dir.0.join("Nested");
-        for i in 0..3{path=path.join(format!("deep{i}"));fs::create_dir(&path).unwrap();}
+        for i in 0..MAX_TREE_DEPTH{path=path.join(format!("deep{i}"));fs::create_dir(&path).unwrap();}
         fs::write(path.join("child.bin"),b"data").unwrap();
         assert!(ImportTree::review(&dir.0).is_err());
     }
@@ -732,7 +738,7 @@ mod tests{
         for ext in IMPORT_EXTENSIONS{
             assert!(valid_import_name(&format!("File.{}",ext.to_ascii_uppercase())),"{ext}");
         }
-        assert_eq!(IMPORT_EXTENSIONS.len(),16);
+        assert_eq!(IMPORT_EXTENSIONS.len(),22);
         assert!(ImportFormat::from_name("x.mp3.exe").is_none());
         assert!(ImportFormat::from_name("x.jpg:ads").is_none());
     }
@@ -753,6 +759,12 @@ mod tests{
             ("x.avi",&b"RIFF\0\0\0\0AVI "[..],ImportFormat::Avi),
             ("x.pdf",&b"%PDF-1.7"[..],ImportFormat::Pdf),
             ("x.zip",&b"PK\x05\x06"[..],ImportFormat::Zip),
+            ("x.7z",&b"7z\xbc\xaf\x27\x1c"[..],ImportFormat::SevenZip),
+            ("x.gz",&b"\x1f\x8b\x08"[..],ImportFormat::Gzip),
+            ("x.docx",&b"PK\x03\x04"[..],ImportFormat::OfficeZip),
+            ("x.xlsx",&b"PK\x03\x04"[..],ImportFormat::OfficeZip),
+            ("x.pptx",&b"PK\x03\x04"[..],ImportFormat::OfficeZip),
+            ("x.webp",&b"RIFF\0\0\0\0WEBP"[..],ImportFormat::Webp),
         ]{
             let format=ImportFormat::from_name(name).unwrap();
             assert_eq!(format.checked(header),Some(expected),"{name}");
@@ -852,7 +864,9 @@ mod tests{
         let bad_header=dir.0.join("wrong.jpg");fs::write(&bad_header,b"not jpeg").unwrap();
         assert!(ImportFolder::review(&dir.0).is_err());
         fs::remove_file(&bad_header).unwrap();
-        for i in 0..7{fs::write(dir.0.join(format!("extra{i}.txt")),b"extra").unwrap();}
+        for i in 0..MAX_TRANSFER_BATCH-2{fs::write(dir.0.join(format!("extra{i}.txt")),b"extra").unwrap();}
+        assert_eq!(ImportFolder::review(&dir.0).unwrap().1.len(),MAX_TRANSFER_BATCH);
+        fs::write(dir.0.join("excess.txt"),b"extra").unwrap();
         assert!(ImportFolder::review(&dir.0).is_err());
     }
 
@@ -885,7 +899,7 @@ mod tests{
     fn upload_review_refuses_unsupported_names_and_stale_source(){
         assert!(valid_import_name("notes.TXT"));
         assert!(valid_import_name("data.bin"));
-        for bad in ["a.exe","a.webp","旅行.txt","a.txt:stream","CON.txt","a\\b.txt"]{assert!(!valid_import_name(bad));}
+        for bad in ["a.exe","a.unknown","旅行.txt","a.txt:stream","CON.txt","a\\b.txt"]{assert!(!valid_import_name(bad));}
         let dir=Scratch::new();
         let path=dir.0.join("data.bin");fs::write(&path,b"old").unwrap();
         let source=ImportSource::review(&path).unwrap();
