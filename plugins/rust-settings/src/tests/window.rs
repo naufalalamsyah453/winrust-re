@@ -84,7 +84,7 @@ pub(super) struct Rig {
     surf: Surface,
     demo: Rc<Demo>,
     t: u64,
-    size: (u32, u32),
+    size: (i32, i32),
 }
 
 impl Rig {
@@ -92,7 +92,7 @@ impl Rig {
         Self::new_at(state, (1000, 720))
     }
 
-    fn new_at(state: &str, size: (u32, u32)) -> Self {
+    fn new_at(state: &str, size: (i32, i32)) -> Self {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         // SAFETY: COM for WIC on the test thread.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok() };
@@ -166,6 +166,18 @@ fn wallpaper_picker_is_reachable_in_compact_window_and_returns_on_escape() {
         r.frame();
         assert!(r.core.hits().get(choose).is_some());
         assert!(r.demo.log().is_empty(), "Escape never applies wallpaper");
+        assert_eq!(r.core.hits().focus, Some(choose), "focus returns to Choose");
+        // The restored focus is actionable, not merely part of the tab order.
+        assert!(r.core.key(0x0D, Mods::default(), false, r.t));
+        r.core.take_host();
+        r.frame();
+        r.frame();
+        assert!(r.core.hits().get(ID_NAV).is_none(), "Enter opens the picker");
+        assert!(r.core.key(0x1B, Mods::default(), false, r.t));
+        r.core.take_host();
+        r.frame();
+        assert!(r.core.hits().get(choose).is_some());
+        assert!(r.demo.log().is_empty());
     }
 }
 
@@ -229,7 +241,7 @@ fn at_rest_nothing_asks_for_a_frame_and_a_search_or_a_spinner_is_what_does() {
 fn light_and_dark_draw_every_state_of_the_design() {
     for light in [false, true] {
         winrust_common::style::set_light(light);
-        for st in demo::STATES {
+        for &st in demo::STATES {
             let mut r = Rig::new(st);
             r.frame();
         }

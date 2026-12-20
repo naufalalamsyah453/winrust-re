@@ -90,7 +90,11 @@ but failed the unchanged Settings architecture guard (159 Settings tests passed)
 Follow-up routes validation through Os, including the deterministic demo; tiles
 wrap at narrow widths, have keyboard focus-only outlines and labels, and the
 picker is included in light/dark render states. Added geometry and compact/default
-rendered Escape tests. Follow-up CI and desktop acceptance pending. Next:
+rendered Escape tests. Follow-up CI (50577247118) failed before tests at the
+stale fixed-size demo state array (91 actual states, 90 declared). Replace
+with a slice, align test Rig dimensions with Gfx::paint i32 parameters,
+and verify Escape restores focus and Enter reopens without applying changes.
+Retry CI and desktop acceptance pending. Next:
 inspect CI, continue remaining P0 coverage.
 Run one CI at a time; preserve the acceptance matrix below.
 
@@ -1109,7 +1113,9 @@ Run one CI at a time; preserve the acceptance matrix below.
   updated existing wallpaper tests. First CI failed the architecture boundary;
   follow-up keeps validation in the backend, wraps the wallpaper grid, adds
   keyboard focus and rendered compact/default-window cancellation coverage.
-  Follow-up CI and real-desktop acceptance pending.
+  Follow-up failed to compile the demo state list. Fix the list to a slice,
+  match the graphics API's signed dimensions, and test keyboard reopening.
+  Retry CI and real-desktop acceptance pending.
   Native picker
   does not yet create folders or browse virtual namespaces. Real visual/keyboard
   checks remain.

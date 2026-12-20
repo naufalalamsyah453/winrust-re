@@ -26,7 +26,7 @@ use windows_sys::core::GUID;
 mod answers; // impl Os for Demo
 
 /// What `--render-all` goes through: the states of the design's "Preview states" list, the pages, and a few more.
-pub const STATES: [&str; 90] = [
+pub const STATES: &[&str] = &[
     "display", "sound", "power", "network", "bluetooth", "apps", "update", "personal", "personal-wallpaper-picker", "about", "battery-charging", "battery-on-battery", "battery-low", "battery-none", "net-wifi", "net-ethernet", "net-no-wifi-adapter",
     "net-offline", "net-airplane", "identify", "bt-paired", "bt-searching", "bt-needs-pin", "bt-off", "wu-up-to-date", "wu-available", "wu-installing", "wu-restart", "dialog-none", "dialog-keep-display", "appearance-dark",
     "appearance-light", "appearance-night-light", "wifi-password", "wifi-connected-open", "adapter-open", "dropdown", "search", "search-page", "search-none", "display-single", "sound-muted", "power-plans-many", "update-checking",
@@ -662,7 +662,7 @@ pub fn cli(args: &[String]) -> Option<i32> {
     {
         return Some(crate::identify::selftest());
     }
-    winrust_ui::render::cli(args, app, &STATES)
+    winrust_ui::render::cli(args, app, STATES)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
