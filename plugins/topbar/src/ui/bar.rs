@@ -642,8 +642,6 @@ impl Layout {
 // motion
 
 const BG: u8 = 0;
-const PLATE: u8 = 1;
-const PLATE_K: u8 = 2;
 const LIFT: u8 = 3;
 const ZOOM: u8 = 4;
 const DROP: u8 = 5;
@@ -1138,7 +1136,12 @@ impl Bar {
                 }
                 Kind::App => {
                     let a = &v.apps[it.idx];
-                    m.go(key, BG, if a.active || live.jump == Some(key) { 0.11 } else { 0.0 }, now, 250, EASE);
+                    // Active and jump-list states already have a backing.
+                    // Hover on those states must not add another rounded
+                    // shape; inactive hover uses the very same backing and
+                    // changes only its opacity. Icon motion stays independent.
+                    let backing = if a.active || live.jump == Some(key) { 0.11 } else if hover { 0.10 } else { 0.0 };
+                    m.go(key, BG, backing, now, 250, EASE);
                     let pressed = hover && live.press == key;
                     let near = live.hot >= 1 && (live.hot - key).abs() == 1;
                     let (ty, zoom) = match (hover, pressed, near, vert) {
@@ -1153,8 +1156,6 @@ impl Bar {
                     m.go(key, LIFT, ty, now, dur, SPRING);
                     m.go(key, ZOOM, zoom, now, dur, SPRING);
                     m.go(key, DROP, f32::from(hover && !vert), now, 450, EASE);
-                    m.go(key, PLATE, f32::from(hover), now, 300, EASE);
-                    m.go(key, PLATE_K, if hover { 1.0 } else if vert { 0.85 } else { 0.7 }, now, 450, SPRING);
                     m.go(key, SLIDE, 0.0, now, 280, SPRING);
                     m.go(key, CARRY, f32::from(carried == Some(key)), now, 200, SPRING);
                     m.go(key, MARK, f32::from(carried == Some(key)), now, 120, EASE);

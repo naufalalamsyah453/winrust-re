@@ -213,6 +213,91 @@ fn hovering_an_app_lifts_it_out_of_the_region_and_leaving_takes_it_back() {
 }
 
 #[test]
+fn app_hover_uses_one_backing_without_relighting_the_active_window() {
+    // Drive actual motion in every style/side. The accent indicator, icon
+    // lift/zoom and jump-list backing are independent of hover opacity.
+    for style in [Style::Classic, Style::Floating, Style::Dock] {
+        for side in [Side::Bottom, Side::Left, Side::Right] {
+            let mut b = bar();
+            let mut v = view(3);
+            v.style = style;
+            v.side = side;
+            v.apps[1].active = true;
+            b.frame(&v, &live(0));
+            b.frame(&v, &live(10_000));
+            let alpha = |b: &Bar, key, now| b.motion.val(key, BG, now);
+            let eq = |a: f32, x: f32| assert!((a - x).abs() < 1e-3, "{a} != {x}");
+            eq(alpha(&b, 2, 10_000), 0.11);
+            eq(alpha(&b, 1, 10_000), 0.0);
+            let hot = Live { hot: 2, ..live(10_000) };
+            b.frame(&v, &hot);
+            for t in [10_050, 10_150, 10_450] {
+                b.frame(&v, &Live { now: t, ..hot });
+                eq(alpha(&b, 2, t), 0.11);
+            }
+            assert!(b.motion.val(2, ZOOM, 10_450) > 1.0, "active icon keeps its hover zoom");
+            let press = Live { hot: 2, press: 2, ..live(10_450) };
+            b.frame(&v, &press);
+            b.frame(&v, &Live { now: 10_750, ..press });
+            eq(alpha(&b, 2, 10_750), 0.11);
+            let other = Live { hot: 1, ..live(10_750) };
+            b.frame(&v, &other);
+            b.frame(&v, &Live { now: 11_200, ..other });
+            eq(alpha(&b, 2, 11_200), 0.11);
+            eq(alpha(&b, 1, 11_200), 0.10);
+            let jump = Live { hot: 1, jump: Some(1), ..live(11_200) };
+            b.frame(&v, &jump);
+            b.frame(&v, &Live { now: 11_650, ..jump });
+            eq(alpha(&b, 1, 11_650), 0.11);
+            let open = Live { jump: Some(1), ..live(11_650) };
+            b.frame(&v, &open);
+            b.frame(&v, &Live { now: 12_100, ..open });
+            eq(alpha(&b, 1, 12_100), 0.11);
+            b.frame(&v, &live(12_100));
+            b.frame(&v, &live(12_550));
+            eq(alpha(&b, 1, 12_550), 0.0);
+            eq(alpha(&b, 2, 12_550), 0.11);
+        }
+    }
+}
+
+#[test]
+fn active_app_backing_pixels_are_unchanged_during_hover_animation() {
+    // Read an actual DIB frame at the lower corners of the active button,
+    // away from the moving icon and the centred running-window indicator.
+    // The old inset hover plate overpainted these pixels.
+    gfx::compose_off();
+    let mut b = bar();
+    let mut v = view(3);
+    b.frame(&v, &live(0));
+    b.frame(&v, &live(10_000));
+    let sample = |b: &Bar| {
+        let r = b.layout().rect_of(2).expect("app 2");
+        let (w, h) = b.surfaces().0.size();
+        let pixels = b.surfaces().0.pixels();
+        assert_eq!(pixels.len(), (w * h) as usize, "DIB frame");
+        let y = (r.y + r.h - 9.0).round() as usize;
+        [(r.x + 8.0).round() as usize, (r.x + r.w - 8.0).round() as usize]
+            .map(|x| pixels[y * w as usize + x])
+    };
+    let bare = sample(&b);
+    v.apps[1].active = true;
+    b.frame(&v, &live(10_000));
+    b.frame(&v, &live(10_500));
+    let active = sample(&b);
+    assert_ne!(bare, active, "sample the actual active backing");
+    let hover = Live { hot: 2, ..live(10_500) };
+    b.frame(&v, &hover);
+    for now in [10_550, 10_650, 10_950] {
+        b.frame(&v, &Live { now, ..hover });
+        assert_eq!(sample(&b), active, "no second backing at {now}");
+    }
+    b.frame(&v, &live(10_950));
+    b.frame(&v, &live(11_400));
+    assert_eq!(sample(&b), active, "the active backing remains after hover");
+}
+
+#[test]
 fn a_dragged_app_button_follows_the_pointer_and_the_rest_of_the_bar_steps_back() {
     let mut b = bar();
     let v = view(8);
@@ -231,7 +316,7 @@ fn a_dragged_app_button_follows_the_pointer_and_the_rest_of_the_bar_steps_back()
     assert!(near(b.motion.val(BAR_KEY, DIM, 10_500), 1.0), "the rest of the bar has stepped back");
     assert!(near(b.motion.val(2, CARRY, 10_500), 1.0) && near(b.motion.val(2, MARK, 10_500), 1.0), "the button is lifted and its slot marked");
     assert!(near(b.motion.val(3, CARRY, 10_500), 0.0) && near(b.motion.val(3, MARK, 10_500), 0.0));
-    assert!(near(b.motion.val(2, LIFT, 10_500), 0.0) && near(b.motion.val(2, PLATE, 10_500), 0.0), "nothing lights up under the pointer while it carries");
+    assert!(near(b.motion.val(2, LIFT, 10_500), 0.0) && near(b.motion.val(2, BG, 10_500), 0.0), "nothing lights up under the pointer while it carries");
     assert!(near(shift(&b, &Live { now: 10_500, ..d }, 2), 10.0), "it is where the pointer has it");
 
     // it passes app 3: the list is reordered, so slot 3 is its own now and slot 2 shows the app that stood in 3, which

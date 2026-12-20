@@ -472,19 +472,8 @@ fn app(c: &mut Canvas<'_>, it: &Item, a: &AppView, m: &Motion, now: u64, pal: &P
     if a.flash {
         c.fill(r, 10.0, pal.accent.alpha(0.4));
     }
-    // the hover plate grows out of the middle
-    let (plate, pk) = (m.val(it.key, PLATE, now), m.val(it.key, PLATE_K, now));
-    if plate > 0.0 {
-        let base = if vert {
-            r
-        } else if dock {
-            Rect::new(r.x + 2.0, r.y + 3.0, r.w - 4.0, r.h - 7.0)
-        } else {
-            r.inset(1.0)
-        };
-        let p = base.scale(pk);
-        c.fill(p, 12.0 * pk, Rgba::white(if vert { 0.09 } else { 0.1 } * plate));
-    }
+    // One fixed backing for focus, jump-list and hover; animate the icon,
+    // never a second inset or scaled rounded rectangle over the active app.
     // the icon: 30 px (dock 40) or the size the settings ask for, centred above the indicator strip
     let size = icon_size(icon, dock);
     let pad_b = if vert { 0.0 } else if dock { 6.0 } else { 4.0 };
