@@ -117,7 +117,7 @@ impl NewLocalTree{
             return Err("The new folder already exists, cannot be verified, or is not on local NTFS. No merge or replacement.".into())
         }
         if directories.is_empty()||!directories[0].as_os_str().is_empty()||directories.len()>MAX_TREE_DIRS
-            ||files.is_empty()||files.len()>MAX_TRANSFER_BATCH{return Err("Unsupported tree size.".into())}
+            ||files.len()>MAX_TRANSFER_BATCH{return Err("Unsupported tree size.".into())}
         let mut dirs=HashSet::new();
         let mut names=HashSet::new();
         dirs.insert(String::new());
@@ -493,7 +493,6 @@ impl ImportTree{
             }
             children.push(LocalChild{name,directory:kind.is_dir()});
         }
-        if children.is_empty(){return Err("Empty folders are not supported for tree upload.".into())}
         children.sort_by(|a,b|a.name.cmp(&b.name));
         Ok(children)
     }
@@ -532,7 +531,7 @@ impl ImportTree{
         Ok((tree,items))
     }
     fn validate_sources(&self,items:&[ImportSource])->Result<u64,String>{
-        if items.is_empty()||items.len()>MAX_TRANSFER_BATCH{return Err("Tree upload requires one to eight files.".into())}
+        if items.len()>MAX_TRANSFER_BATCH{return Err("Tree upload supports at most eight files.".into())}
         let expected:HashSet<PathBuf>=self.folders.iter().flat_map(|dir|dir.children.iter().filter(|child|!child.directory).map(move |child|dir.path.join(&child.name))).collect();
         if expected.len()!=items.len(){return Err("The reviewed tree file count changed.".into())}
         let mut paths=HashSet::new();
@@ -664,12 +663,13 @@ mod tests{
     }
 
     #[test]
-    fn nested_upload_refuses_empty_unsupported_sibling_stems_and_hardlink_identity(){
+    fn nested_upload_accepts_empty_but_refuses_unsupported_sibling_stems_and_hardlink_identity(){
         let dir=Scratch::new();
         let nested=dir.0.join("Nested");
         fs::create_dir(&nested).unwrap();
         fs::write(dir.0.join("top.txt"),b"one").unwrap();
-        assert!(ImportTree::review(&dir.0).is_err());
+        let (tree,items)=ImportTree::review(&dir.0).unwrap();
+        assert_eq!(items.len(),1);assert_eq!(tree.folders.len(),2);
         fs::write(nested.join("child.exe"),b"unsupported").unwrap();
         assert!(ImportTree::review(&dir.0).is_err());
         fs::remove_file(nested.join("child.exe")).unwrap();
@@ -680,6 +680,37 @@ mod tests{
         fs::remove_file(dir.0.join("Nested.txt")).unwrap();
         fs::hard_link(dir.0.join("top.txt"),nested.join("alias.txt")).unwrap();
         assert!(ImportTree::review(&dir.0).is_err());
+    }
+
+    #[test]
+    fn fileless_tree_reviews_and_creates_exact_empty_directories(){
+        let dir=Scratch::new();
+        let dirs=vec![PathBuf::new(),PathBuf::from("Nested"),PathBuf::from("Nested").join("Empty")];
+        let plan=NewLocalTree::review(&dir.0,"Album",&dirs,&[]).unwrap();
+        assert!(!plan.root.exists());
+        let local=plan.begin(||Ok(()),||Ok(())).unwrap();
+        local.check(&[],None).unwrap();
+        assert!(plan.root.join("Nested").join("Empty").is_dir());
+        assert_eq!(fs::read_dir(plan.root.join("Nested").join("Empty")).unwrap().count(),0);
+        fs::write(plan.root.join("Nested").join("Empty").join("unexpected.txt"),b"late").unwrap();
+        assert!(local.check(&[],None).is_err());
+    }
+
+    #[test]
+    fn empty_local_tree_locks_every_reviewed_directory_and_rechecks_new_entries(){
+        let dir=Scratch::new();
+        let root=dir.0.join("OnlyFolders");
+        fs::create_dir(&root).unwrap();
+        let (single,items)=ImportTree::review(&root).unwrap();
+        assert_eq!(single.folders.len(),1);assert_eq!(single.size,0);assert!(items.is_empty());
+        fs::create_dir(root.join("Empty")).unwrap();
+        assert!(single.check().is_err());
+        let (tree,items)=ImportTree::review(&root).unwrap();
+        assert!(items.is_empty());assert_eq!(tree.folders.len(),2);
+        let (dirs,files)=tree.lock_all(&items,||Ok(())).unwrap();
+        assert!(!dirs.is_empty()&&files.is_empty());tree.check().unwrap();
+        fs::write(root.join("Empty").join("late.txt"),b"late").unwrap();
+        assert!(tree.check().is_err());
     }
 
     #[test]

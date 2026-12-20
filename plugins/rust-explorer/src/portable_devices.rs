@@ -171,8 +171,8 @@ impl Catalog{
     // Nothing is silently skipped. Check the name of every eventual local
     // item against both ordinary names and reserved partial filenames.
     fn tree_children(&self,parent:&UploadFolder)->WpdResult<Vec<TreeChild>>{
-        if self.partial||self.entries.is_empty()||self.entries.len()>MAX_TRANSFER_BATCH+MAX_TREE_DIRS{
-            return Err("Tree nodes require a complete, nonempty and bounded listing. Empty folders are not supported yet.".into())
+        if self.partial||self.entries.len()>MAX_TRANSFER_BATCH+MAX_TREE_DIRS{
+            return Err("Tree nodes require a complete and bounded listing.".into())
         }
         let mut children=Vec::new();
         let mut names=HashSet::new();
@@ -387,7 +387,6 @@ impl TreeExport{
                 }
             }
         }
-        if output.files.is_empty(){return Err("Device tree has no supported files.".into())}
         // Enumeration is deterministic: catalogs are sorted by opaque ID,
         // and every parent appears before its children.
         Ok(output)
@@ -551,6 +550,8 @@ impl Device{
         let mut confirmed=Vec::new();
         let count=plan.source.files.len();
         let result=(||->WpdResult<String>{
+            // Required even for a tree consisting only of empty directories.
+            progress.check()?;self.check_tree(&plan.source)?;local.check(&confirmed,None)?;
             for (i,file) in plan.source.files.iter().enumerate(){
                 let attempt=(||->WpdResult<PublishedFile>{
                     progress.check()?;
@@ -573,7 +574,8 @@ impl Device{
                     Err(e)=>return Err(format!("Copied and verified {i}/{count} files. Stopped at {}: {e} No later files attempted.",file.relative.display()))
                 }
             }
-            Ok(format!("Created {} and copied {count} byte-verified files ({} bytes), preserving the reviewed folder structure. The device was not changed.",plan.destination.root.display(),plan.source.size))
+            self.check_tree(&plan.source)?;local.check(&confirmed,None)?;progress.check()?;
+            Ok(format!("Created {} ({} directories) and copied {count} byte-verified files ({} bytes), preserving the reviewed folder structure. The device was not changed.",plan.destination.root.display(),plan.source.folders.len(),plan.source.size))
         })();
         result.map_err(|e|format!("{e} Created folders, confirmed files and any partial file remain at {}. No rollback or automatic retry.",plan.destination.root.display()))
     }
@@ -700,7 +702,9 @@ impl Device{
                     Err(e)=>return Err(format!("Uploaded and byte-verified {i}/{count} files. Stopped at {}: {e} No later files attempted.",relative.display()))
                 }
             }
-            Ok(format!("Created device folder tree {} and uploaded {count} byte-verified files ({} bytes). The local sources were not changed.",source_tree.name,source_tree.size))
+            // Fileless trees still require exact final source and device manifests.
+            source_tree.check()?;self.check_created_tree(&tree)?;p.check()?;
+            Ok(format!("Created device folder tree {} ({} directories) and uploaded {count} byte-verified files ({} bytes). The local sources were not changed.",source_tree.name,tree.folders.len(),source_tree.size))
         })();
         result.map_err(|e|format!("{e} Confirmed {} folder(s), {} file(s). Any created or uncertain object remains on device under the reviewed parent; inspect it. No merge, rollback, deletion or automatic retry.",tree.folders.len(),tree.files.len()))
     }
@@ -1013,11 +1017,26 @@ struct ImportPlan{token:u64,device_id:Vec<u16>,size:u64,items:Vec<ImportSource>,
 #[derive(Clone,Debug)]
 struct ImportItemPreview{source:PathBuf,name:String,size:u64,format:ImportFormat}
 #[derive(Clone,Debug)]
-struct ImportPreview{token:u64,size:u64,items:Vec<ImportItemPreview>,folder:String,trail:String,source_folder:Option<String>,new_folder:Option<String>,tree:bool}
+struct DirectoryPreview{source:String,destination:String}
+#[derive(Clone,Debug)]
+struct ImportPreview{token:u64,size:u64,items:Vec<ImportItemPreview>,folders:Vec<DirectoryPreview>,folder:String,trail:String,source_folder:Option<String>,new_folder:Option<String>,tree:bool}
+impl ImportPreview{
+    fn pages(&self)->usize{self.folders.len()+self.items.len()}
+}
 #[derive(Clone,Debug)]
 struct CopyItemPreview{name:String,size:u64,final_path:PathBuf,partial_path:PathBuf}
 #[derive(Clone,Debug)]
-struct CopyPreview{token:u64,size:u64,items:Vec<CopyItemPreview>,folder:Option<String>,tree:bool}
+struct CopyPreview{token:u64,size:u64,items:Vec<CopyItemPreview>,folders:Vec<DirectoryPreview>,folder:Option<String>,tree:bool}
+impl CopyPreview{
+    fn pages(&self)->usize{self.folders.len()+self.items.len()}
+}
+fn relative_label(path:&std::path::Path)->WpdResult<String>{
+    Ok(path.components().map(|part|part.as_os_str().to_str().map(str::to_owned).ok_or("Unreviewable tree path.")).collect::<Result<Vec<_>,_>>()?.join(" / "))
+}
+fn append_trail(base:&str,relative:&std::path::Path)->WpdResult<String>{
+    let suffix=relative_label(relative)?;
+    Ok(if suffix.is_empty(){base.to_owned()}else{format!("{base} / {suffix}")})
+}
 enum Request{
     Devices,Refresh,Back,Open{revision:u64,index:usize},
     PrepareCopy{revision:u64,indices:Vec<usize>,folder:PathBuf,tree:bool},
@@ -1112,8 +1131,13 @@ impl Browser{
             self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
             let token=self.last_token;
             let size=source.size;
+            // Every directory, including an empty root or leaf, gets its
+            // own exact review page. The file count remains independent.
+            let folders=source.folders.iter().map(|dir|->WpdResult<DirectoryPreview>{
+                Ok(DirectoryPreview{source:append_trail(&label,&dir.relative)?,destination:if dir.relative.as_os_str().is_empty(){destination.root.display().to_string()}else{destination.root.join(&dir.relative).display().to_string()}})
+            }).collect::<WpdResult<Vec<_>>>()?;
             self.pending=Some(CopyPlan{token,size,items:vec![],folder:None,tree:Some(TreeCopyPlan{source,destination})});
-            return Ok(CopyPreview{token,size,items:previews,folder:Some(label),tree:true})
+            return Ok(CopyPreview{token,size,items:previews,folders,folder:Some(label),tree:true})
         }
         let folder_export=if indices.len()==1{
             if let Some(entry)=self.catalog.entries.get(indices[0]).filter(|e|e.kind==ObjectKind::Folder){
@@ -1152,7 +1176,7 @@ impl Browser{
         self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
         let token=self.last_token;
         self.pending=Some(CopyPlan{token,size,items,folder:folder_export,tree:None});
-        Ok(CopyPreview{token,size,items:previews,folder:folder_label,tree:false})
+        Ok(CopyPreview{token,size,items:previews,folders:vec![],folder:folder_label,tree:false})
     }
     fn export(&mut self,token:u64,progress:Arc<TransferProgress>,_slot:ExclusiveSlot)->WpdResult<String>{
         let plan=self.pending.take().filter(|p|p.token==token).ok_or("The copy review expired. Review again.")?;
@@ -1230,11 +1254,18 @@ impl Browser{
         if !reviewable_trail(&trail){return Err("The device folder trail cannot be safely reviewed.".into())}
         let items=sources.iter().map(|source|->WpdResult<ImportItemPreview>{
             let name=if let Some(tree)=&tree{
-                tree.relative_file(source)?.components().map(|part|part.as_os_str().to_str().map(str::to_owned).ok_or("Unreviewable tree path.")).collect::<Result<Vec<_>,_>>()?.join(" / ")
+                relative_label(&tree.relative_file(source)?)?
             }else{source.name.clone()};
             Ok(ImportItemPreview{source:source.path.clone(),name,size:source.size,format:source.format})
         }).collect::<WpdResult<Vec<_>>>()?;
-        let preview=ImportPreview{token,size,items,folder:target.name.clone(),trail,source_folder:tree.as_ref().map(|f|f.path.display().to_string()).or_else(||source_folder.as_ref().map(|f|f.path.display().to_string())),new_folder:new_folder.clone(),tree:tree.is_some()};
+        let folders=if let Some(tree)=&tree{
+            let base=format!("{trail} / {}",tree.name);
+            tree.folders.iter().map(|dir|->WpdResult<DirectoryPreview>{
+                let path=if dir.relative.as_os_str().is_empty(){tree.path.clone()}else{tree.path.join(&dir.relative)};
+                Ok(DirectoryPreview{source:path.display().to_string(),destination:append_trail(&base,&dir.relative)?})
+            }).collect::<WpdResult<Vec<_>>>()?
+        }else{vec![]};
+        let preview=ImportPreview{token,size,items,folders,folder:target.name.clone(),trail,source_folder:tree.as_ref().map(|f|f.path.display().to_string()).or_else(||source_folder.as_ref().map(|f|f.path.display().to_string())),new_folder:new_folder.clone(),tree:tree.is_some()};
         self.pending_import=Some(ImportPlan{token,device_id:session.device_id.clone(),size,items:sources,folder:target,source_folder,new_folder,tree});
         Ok(preview)
     }
@@ -1537,7 +1568,7 @@ impl DeviceDialog{
         cx.invalidate();
     }
     fn review_count(&self)->usize{
-        self.import_review.as_ref().map(|r|r.items.len()).or_else(||self.review.as_ref().map(|r|r.items.len())).unwrap_or(0)
+        self.import_review.as_ref().map(ImportPreview::pages).or_else(||self.review.as_ref().map(CopyPreview::pages)).unwrap_or(0)
     }
     fn review_ready(&self)->bool{
         let count=self.review_count();
@@ -1575,11 +1606,11 @@ impl DeviceDialog{
                         match result{Ok(s)=>{self.snapshot=s;self.error.clear();},Err(e)=>{self.snapshot=Snapshot::empty();self.error=e;}}
                     }
                     Response::Review(result)=>match result{
-                        Ok(preview)=>{self.review_seen=vec![false;preview.items.len()];self.review_page=0;self.review=Some(preview);self.review_fitted=false;cx.focus(REVIEW_CANCEL);}
+                        Ok(preview)=>{self.review_seen=vec![false;preview.pages()];self.review_page=0;self.review=Some(preview);self.review_fitted=false;cx.focus(REVIEW_CANCEL);}
                         Err(e)=>self.error=e,
                     },
                     Response::ImportReview(result)=>match result{
-                        Ok(preview)=>{self.review_seen=vec![false;preview.items.len()];self.review_page=0;self.import_review=Some(preview);self.review_fitted=false;cx.focus(REVIEW_CANCEL);}
+                        Ok(preview)=>{self.review_seen=vec![false;preview.pages()];self.review_page=0;self.import_review=Some(preview);self.review_fitted=false;cx.focus(REVIEW_CANCEL);}
                         Err(e)=>self.error=e,
                     },
                     Response::Import(result,listing)=>{
@@ -1604,11 +1635,39 @@ impl DeviceDialog{
         }
         cx.invalidate();
     }
+    fn draw_directory_review(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>,dir:DirectoryPreview,count:usize,import:bool){
+        let(w,h)=f.size;
+        let title=format!("Review new directory · {} of {count}",self.review_page+1);
+        c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
+        let font=Font::new(13.0,400);
+        let fields=[(if import{"Exact local source folder"}else{"Exact device source folder"},dir.source),
+            (if import{"New device folder"}else{"New local directory"},dir.destination)];
+        let notice="Create this directory only if the name is free. No merge or replacement.";
+        let warning=if import{"Device changes are not atomic. Created folders remain on stop."}else{"The device remains read-only. Created directories remain on stop."};
+        self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0)
+            &&c.measure(notice,look::BODY)<=w-40.0&&c.measure(warning,look::BODY)<=w-40.0;
+        if let Some(seen)=self.review_seen.get_mut(self.review_page){*seen=self.review_fitted;}
+        for(i,(label,value))in fields.iter().enumerate(){
+            let y=67.0+i as f32*85.0;
+            c.text_fit(label,Rect::new(20.0,y,w-40.0,25.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(value,Rect::new(20.0,y+25.0,w-40.0,34.0),font,look::T1,Align::Start);
+        }
+        c.text_fit(notice,Rect::new(20.0,260.0,w-40.0,26.0),look::BODY,look::T1,Align::Start);
+        c.text_fit(warning,Rect::new(20.0,302.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        let status=if !self.review_fitted{"Enlarge this window to review the full paths."}
+            else if !self.status.is_empty(){self.status.as_str()}else if !self.review_ready(){"Review every directory and file before confirming."}else{""};
+        c.text_fit(status,Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+        button(c,f,REVIEW_CANCEL,Rect::new(20.0,h-48.0,100.0,32.0),"Cancel",Kind::Quiet);
+        if self.review_page>0{button(c,f,REVIEW_PREV,Rect::new(130.0,h-48.0,94.0,32.0),"Previous",Kind::Quiet);}
+        if self.review_page+1<count{button(c,f,REVIEW_NEXT,Rect::new(234.0,h-48.0,94.0,32.0),"Next",Kind::Quiet);}
+        if self.review_ready(){button(c,f,REVIEW_GO,Rect::new(w-202.0,h-48.0,182.0,32.0),"Create tree and verify",Kind::Accent);}
+    }
     fn draw_review(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         let Some(r)=self.review.as_ref()else{return};
-        let Some(item)=r.items.get(self.review_page)else{self.review_fitted=false;return};
-        let count=r.items.len();
+        let count=r.pages();
+        if let Some(dir)=r.folders.get(self.review_page).cloned(){self.draw_directory_review(c,f,dir,count,false);return}
+        let Some(item)=self.review_page.checked_sub(r.folders.len()).and_then(|i|r.items.get(i))else{self.review_fitted=false;return};
         let title=if r.tree{format!("Review folder tree · {} of {count}",self.review_page+1)}else if r.folder.is_some(){format!("Review folder contents · {} of {count}",self.review_page+1)}
             else if count>1{format!("Review copy from device · {} of {count}",self.review_page+1)}else{"Review copy from device".into()};
         c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
@@ -1633,7 +1692,7 @@ impl DeviceDialog{
         }else if !self.status.is_empty(){
             c.text_fit(&self.status,Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         }else if count>1&&!self.review_ready(){
-            c.text_fit("Review every file before copying.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Review every directory and file before copying.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         }
         button(c,f,REVIEW_CANCEL,Rect::new(20.0,h-48.0,100.0,32.0),"Cancel",Kind::Quiet);
         if self.review_page>0{button(c,f,REVIEW_PREV,Rect::new(130.0,h-48.0,94.0,32.0),"Previous",Kind::Quiet);}
@@ -1643,8 +1702,9 @@ impl DeviceDialog{
     fn draw_import_review(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>){
         let(w,h)=f.size;
         let Some(r)=self.import_review.as_ref()else{return};
-        let Some(item)=r.items.get(self.review_page)else{self.review_fitted=false;return};
-        let count=r.items.len();
+        let count=r.pages();
+        if let Some(dir)=r.folders.get(self.review_page).cloned(){self.draw_directory_review(c,f,dir,count,true);return}
+        let Some(item)=self.review_page.checked_sub(r.folders.len()).and_then(|i|r.items.get(i))else{self.review_fitted=false;return};
         let title=if r.tree{format!("Review new device folder tree · {} of {count}",self.review_page+1)}else if r.new_folder.is_some(){format!("Review new device folder · {} of {count}",self.review_page+1)}else if r.source_folder.is_some(){format!("Review folder files to device · {} of {count}",self.review_page+1)}
             else if count>1{format!("Review copy to device · {} of {count}",self.review_page+1)}else{"Review copy to device".into()};
         c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
@@ -1672,7 +1732,7 @@ impl DeviceDialog{
         }else if !self.status.is_empty(){
             c.text_fit(&self.status,Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         }else if count>1&&!self.review_ready(){
-            c.text_fit("Review every file before uploading.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
+            c.text_fit("Review every directory and file before uploading.",Rect::new(20.0,375.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         }
         button(c,f,REVIEW_CANCEL,Rect::new(20.0,h-48.0,100.0,32.0),"Cancel",Kind::Quiet);
         if self.review_page>0{button(c,f,REVIEW_PREV,Rect::new(130.0,h-48.0,94.0,32.0),"Previous",Kind::Quiet);}
@@ -1683,19 +1743,22 @@ impl DeviceDialog{
         let(w,h)=f.size;
         let state=p.state.load(Ordering::Acquire);
         let verifying=p.verifying.load(Ordering::Acquire);
-        let title=if state==CREATING_FOLDER{if self.progress_import{"Creating and verifying new folder…"}else{"Creating and verifying local directory…"}}else if state==CANCELLED{"Canceling copy…"}else if state==FINALIZING&&p.items>1&&p.stop_after_current.load(Ordering::Acquire){"Finishing current file, then stopping…"}else if state==FINALIZING&&!self.progress_import{"Publishing verified file…"}else if verifying{"Verifying copied bytes…"}else if state==FINALIZING{"Committing new device object…"}else if self.progress_import{"Copying to device…"}else{"Copying from device…"};
+        let title=if state==CREATING_FOLDER{if self.progress_import{"Creating and verifying new folder…"}else{"Creating and verifying local directory…"}}else if state==CANCELLED{"Canceling copy…"}else if state==FINALIZING&&p.items>1&&p.stop_after_current.load(Ordering::Acquire){"Finishing current file, then stopping…"}else if state==FINALIZING&&!self.progress_import{"Publishing verified file…"}else if verifying{"Verifying copied bytes…"}else if state==FINALIZING{"Committing new device object…"}else if p.items==0{"Checking reviewed folder tree…"}else if self.progress_import{"Copying to device…"}else{"Copying from device…"};
         c.text_fit(title,Rect::new(20.0,24.0,w-40.0,40.0),Font::new(23.0,600),look::T1,Align::Start);
+        if p.items==0{c.text_fit("Directory-only transfer · no file data to copy",Rect::new(20.0,67.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
         if p.items>1{c.text_fit(&format!("{} of {} files {}",p.completed.load(Ordering::Acquire),p.items,if self.progress_import{"uploaded and verified"}else{"published and verified"}),Rect::new(20.0,67.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);}
-        for(i,(label,done))in [("Copied",p.written.load(Ordering::Acquire)),("Verified",p.verified.load(Ordering::Acquire))].into_iter().enumerate(){
+        if p.items!=0{for(i,(label,done))in [("Copied",p.written.load(Ordering::Acquire)),("Verified",p.verified.load(Ordering::Acquire))].into_iter().enumerate(){
             let y=100.0+i as f32*68.0;
             c.text_fit(&format!("{label}: {done} / {} bytes",p.total),Rect::new(20.0,y,w-40.0,24.0),look::BODY,look::T1,Align::Start);
             let track=Rect::new(20.0,y+30.0,w-40.0,8.0);
             c.fill(track,4.0,look::CARD);
             let fraction=if p.total==0{0.0}else{(done as f64/p.total as f64).clamp(0.0,1.0) as f32};
             if fraction>0.0{c.fill(Rect::new(track.x,track.y,track.w*fraction,track.h),4.0,look::accent());}
-        }
+        }}
         c.text_fit("Cancellation stops between provider calls; a blocked device call may take time.",Rect::new(20.0,260.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
-        c.text_fit(if self.progress_import{
+        c.text_fit(if p.items==0{
+            "Created directories remain on stop; no files are copied or replaced."
+        }else if self.progress_import{
             if state==CREATING_FOLDER{"Stop after folder creation, before uploading any files."}else if p.items>1{"Stop after current commit/readback; inspect any uncertain device object."}else{"Cancellation ends before commit. An uncertain device result needs inspection."}
         }else if state==CREATING_FOLDER{"Stop after the current directory creation; no files copied yet."}else{"No existing files are replaced. Unpublished data uses the .winrust-partial name."},Rect::new(20.0,290.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         if state==RUNNING{button(c,f,CANCEL_COPY,Rect::new(20.0,h-48.0,110.0,32.0),"Cancel",Kind::Quiet);}
@@ -1724,7 +1787,7 @@ impl App for DeviceDialog{
         if self.import_review.is_some(){self.draw_import_review(c,f);return}
         if self.review.is_some(){self.draw_review(c,f);return}
         c.text_fit("Portable devices",Rect::new(20.0,12.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
-        c.text_fit("Browse devices and transfer supported files",Rect::new(20.0,48.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Browse devices and transfer supported files and folders",Rect::new(20.0,48.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
         if !self.busy&&self.tx.is_some(){
             if self.selecting&&self.error.is_empty(){
                 button(c,f,SELECT_BATCH,Rect::new(20.0,80.0,156.0,30.0),"Cancel selection",Kind::Quiet);
@@ -2031,17 +2094,57 @@ mod tests{
     }
 
     #[test]
-    fn tree_listing_refuses_partial_empty_and_directory_partial_name_collisions(){
+    fn tree_listing_accepts_empty_but_refuses_partial_and_directory_partial_name_collisions(){
         let root=reviewed_test_folder();
         let top=batch_stamp(1,"one.bin",2);
         let sub=UploadFolder{id:vec![902],parent:root.id.clone(),persistent:vec![102],name:"ONE.BIN.winrust-partial".into()};
         let mut catalog=flat_catalog(&[top]);
         catalog.entries.push(catalog_folder(&sub));
         assert!(catalog.tree_children(&root).is_err());
-        assert!(Catalog::empty().tree_children(&root).is_err());
+        assert!(Catalog::empty().tree_children(&root).unwrap().is_empty());
         let mut incomplete=flat_catalog(&[batch_stamp(2,"two.bin",3)]);
         incomplete.partial=true;
         assert!(incomplete.tree_children(&root).is_err());
+    }
+
+    #[test]
+    fn fileless_device_tree_preserves_all_folders_and_detects_late_child(){
+        let root=reviewed_test_folder();
+        let sub=UploadFolder{id:vec![902],parent:root.id.clone(),persistent:vec![102],name:"Empty".into()};
+        let query=|folder:&UploadFolder|->WpdResult<Vec<TreeChild>>{
+            if folder==&root{Catalog{entries:vec![catalog_folder(&sub)],partial:false}.tree_children(folder)}
+            else{Catalog::empty().tree_children(folder)}
+        };
+        let single=TreeExport::review(&root,|folder|Catalog::empty().tree_children(folder)).unwrap();
+        assert_eq!(single.folders.len(),1);assert!(single.files.is_empty());assert_eq!(single.size,0);
+        let tree=TreeExport::review(&root,query).unwrap();
+        assert_eq!(tree.folders.len(),2);assert!(tree.files.is_empty());assert_eq!(tree.size,0);
+        assert_eq!(tree.folders[1].relative,PathBuf::from("Empty"));
+        let mut late=batch_stamp(3,"late.bin",1);late.parent=sub.id.clone();
+        let changed=TreeExport::review(&root,|folder|if folder==&root{
+            Catalog{entries:vec![catalog_folder(&sub)],partial:false}.tree_children(folder)
+        }else{flat_catalog(&[late.clone()]).tree_children(folder)}).unwrap();
+        assert_ne!(tree,changed);
+    }
+
+    #[test]
+    fn directory_only_review_cannot_confirm_unseen_pages_or_count_folders_as_files(){
+        let mut dialog=DeviceDialog::new();
+        let root=DirectoryPreview{source:"Phone / Album".into(),destination:r"C:\Album".into()};
+        let child=DirectoryPreview{source:append_trail(&root.source,&PathBuf::from("Empty")).unwrap(),destination:r"C:\Album\Empty".into()};
+        dialog.review=Some(CopyPreview{token:1,size:0,items:vec![],folders:vec![root.clone(),child.clone()],folder:Some("Phone / Album".into()),tree:true});
+        dialog.review_seen=vec![true,false];dialog.review_fitted=true;
+        assert_eq!(dialog.review_count(),2);assert!(!dialog.review_ready());
+        dialog.move_review(true);assert!(!dialog.review_fitted);
+        dialog.review_seen[1]=true;dialog.review_fitted=true;
+        assert!(dialog.review_ready());assert!(dialog.review.as_ref().unwrap().items.is_empty());
+        dialog.review=None;
+        dialog.import_review=Some(ImportPreview{token:2,size:0,items:vec![],folders:vec![root,child],folder:"Album".into(),trail:"Phone / Album".into(),source_folder:Some(r"C:\Album".into()),new_folder:Some("Empty".into()),tree:true});
+        assert_eq!(dialog.review_count(),2);assert!(dialog.import_review.as_ref().unwrap().items.is_empty());
+        let progress=TransferProgress::batch(0,0);
+        progress.begin_folder_create().unwrap();progress.folder_created().unwrap();
+        progress.begin_folder_create().unwrap();progress.stop();progress.folder_created().unwrap();
+        assert!(progress.check().is_err());assert_eq!(progress.completed.load(Ordering::Acquire),0);
     }
 
     #[test]
@@ -2186,7 +2289,7 @@ mod tests{
         dialog.clear_selection();
         assert!(dialog.selected.is_empty()&&!dialog.selecting);
         let item=CopyItemPreview{name:"file.bin".into(),size:1,final_path:PathBuf::from("out"),partial_path:PathBuf::from("partial")};
-        dialog.review=Some(CopyPreview{token:1,size:2,items:vec![item.clone(),item],folder:None,tree:false});
+        dialog.review=Some(CopyPreview{token:1,size:2,items:vec![item.clone(),item],folders:vec![],folder:None,tree:false});
         dialog.review_seen=vec![true,false];dialog.review_fitted=true;
         assert!(!dialog.review_ready());
         dialog.move_review(true);
@@ -2217,7 +2320,7 @@ mod tests{
         let mut dialog=DeviceDialog::new();
         let first=ImportItemPreview{source:PathBuf::from("a.txt"),name:"a.txt".into(),size:1,format:ImportFormat::Text};
         let second=ImportItemPreview{source:PathBuf::from("b.bin"),name:"b.bin".into(),size:2,format:ImportFormat::Binary};
-        dialog.import_review=Some(ImportPreview{token:1,size:3,items:vec![first,second],folder:"Target".into(),trail:"Phone / Target".into(),source_folder:None,new_folder:None,tree:false});
+        dialog.import_review=Some(ImportPreview{token:1,size:3,items:vec![first,second],folders:vec![],folder:"Target".into(),trail:"Phone / Target".into(),source_folder:None,new_folder:None,tree:false});
         dialog.review_seen=vec![true,false];dialog.review_fitted=true;
         assert_eq!(dialog.review_count(),2);
         assert!(!dialog.review_ready());
