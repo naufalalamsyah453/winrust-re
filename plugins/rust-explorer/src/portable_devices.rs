@@ -33,7 +33,7 @@ const BATCH:usize=16;
 const PAGE:usize=7;
 const MAX_COPY_BYTES:u64=16*1024*1024*1024;
 const COPY_CHUNK:usize=256*1024;
-use crate::jobs::{ExclusiveSlot,device_export::{Target,ImportSource,valid_leaf}};
+use crate::jobs::{ExclusiveSlot,device_export::{Target,ImportSource,ImportFormat,IMPORT_EXTENSIONS,valid_leaf}};
 
 type WpdResult<T>=Result<T,String>;
 
@@ -185,6 +185,41 @@ fn discover()->WpdResult<Catalog>{
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct UploadFolder{id:Vec<u16>,parent:Vec<u16>,persistent:Vec<u16>,name:String}
 
+// WPD media content/format IDs are chosen from the reviewed signature,
+// not guessed by the provider. PDF/ZIP remain generic primary-data files.
+#[derive(Clone,Copy)]
+struct UploadSpec{content:GUID,format:GUID,require_format:bool}
+impl UploadSpec{
+    fn for_format(format:ImportFormat)->Self{
+        use ImportFormat::*;
+        let (content,format,require_format)=match format{
+            Text=>(WPD_CONTENT_TYPE_GENERIC_FILE,WPD_OBJECT_FORMAT_TEXT,false),
+            Binary|Pdf|Zip=>(WPD_CONTENT_TYPE_GENERIC_FILE,WPD_OBJECT_FORMAT_UNSPECIFIED,false),
+            Jpeg=>(WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_EXIF,true),
+            Jfif=>(WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_JFIF,true),
+            Png=>(WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_PNG,true),
+            Gif=>(WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_GIF,true),
+            Bmp=>(WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_BMP,true),
+            Tiff=>(WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_TIFF,true),
+            Mp3=>(WPD_CONTENT_TYPE_AUDIO,WPD_OBJECT_FORMAT_MP3,true),
+            Wav=>(WPD_CONTENT_TYPE_AUDIO,WPD_OBJECT_FORMAT_WAVE,true),
+            Flac=>(WPD_CONTENT_TYPE_AUDIO,WPD_OBJECT_FORMAT_FLAC,true),
+            Mp4=>(WPD_CONTENT_TYPE_VIDEO,WPD_OBJECT_FORMAT_MP4,true),
+            Avi=>(WPD_CONTENT_TYPE_VIDEO,WPD_OBJECT_FORMAT_AVI,true),
+        };
+        Self{content,format,require_format}
+    }
+    fn accepts_format(&self,reported:Option<GUID>)->bool{
+        if !self.require_format{return true}
+        // Several devices report the equivalent JPEG family identifier
+        // regardless of the requested JFIF/Exif variant. Byte verification
+        // still rejects any actual transcoding or changed metadata bytes.
+        reported==Some(self.format)
+            ||[WPD_OBJECT_FORMAT_EXIF,WPD_OBJECT_FORMAT_JFIF].contains(&self.format)
+                &&reported.is_some_and(|f|[WPD_OBJECT_FORMAT_EXIF,WPD_OBJECT_FORMAT_JFIF].contains(&f))
+    }
+}
+
 struct Device(IPortableDevice);
 impl Drop for Device{fn drop(&mut self){let _=unsafe{self.0.Close()};}}
 impl Device{
@@ -288,6 +323,25 @@ impl Device{
         Ok(listing)
     }
 
+    fn check_upload_format(&self,source:&SourceStamp,spec:UploadSpec)->WpdResult<()>{
+        if !spec.require_format{return Ok(())}
+        let content=api(unsafe{self.0.Content()},"Open uploaded content")?;
+        let properties=api(unsafe{content.Properties()},"Read uploaded format properties")?;
+        let keys:IPortableDeviceKeyCollection=api(unsafe{CoCreateInstance(&PortableDeviceKeyCollection,None,CLSCTX_INPROC_SERVER)},"Create upload format query")?;
+        for k in [&WPD_OBJECT_ID,&WPD_OBJECT_PARENT_ID,&WPD_OBJECT_PERSISTENT_UNIQUE_ID,&WPD_OBJECT_FORMAT]{
+            api(unsafe{keys.Add(k)},"Add upload format query")?;
+        }
+        let idw=nul(&source.id);
+        let values=api(unsafe{properties.GetValues(PCWSTR(idw.as_ptr()),&keys)},"Verify uploaded media format")?;
+        if property_string(&values,&WPD_OBJECT_ID).as_deref()!=Some(source.id.as_slice())
+            ||property_string(&values,&WPD_OBJECT_PARENT_ID).as_deref()!=Some(source.parent.as_slice())
+            ||property_string(&values,&WPD_OBJECT_PERSISTENT_UNIQUE_ID).as_deref()!=Some(source.persistent.as_slice())
+            ||!spec.accepts_format(unsafe{values.GetGuidValue(&WPD_OBJECT_FORMAT)}.ok()){
+            return Err("The device did not confirm the reviewed media format and object identity.".into())
+        }
+        Ok(())
+    }
+
     fn copy_in(&self,plan:&ImportPlan,p:&TransferProgress)->WpdResult<String>{
         p.check()?;
         let mut source=plan.source.begin()?;
@@ -297,14 +351,14 @@ impl Device{
         let values:IPortableDeviceValues=api(unsafe{CoCreateInstance(&PortableDeviceValues,None,CLSCTX_INPROC_SERVER)},"Create upload properties")?;
         let parent=nul(&plan.folder.id);
         let name=nul(&plan.source.name.encode_utf16().collect::<Vec<_>>());
-        let format=if plan.source.name.to_ascii_lowercase().ends_with(".txt"){WPD_OBJECT_FORMAT_TEXT}else{WPD_OBJECT_FORMAT_UNSPECIFIED};
+        let spec=UploadSpec::for_format(plan.source.format);
         unsafe{
             api(values.SetStringValue(&WPD_OBJECT_PARENT_ID,PCWSTR(parent.as_ptr())),"Set exact destination")?;
             api(values.SetStringValue(&WPD_OBJECT_NAME,PCWSTR(name.as_ptr())),"Set object name")?;
             api(values.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME,PCWSTR(name.as_ptr())),"Set filename")?;
             api(values.SetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE,plan.source.size),"Set file size")?;
-            api(values.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE,&WPD_CONTENT_TYPE_GENERIC_FILE),"Set generic content type")?;
-            api(values.SetGuidValue(&WPD_OBJECT_FORMAT,&format),"Set generic file format")?;
+            api(values.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE,&spec.content),"Set reviewed content type")?;
+            api(values.SetGuidValue(&WPD_OBJECT_FORMAT,&spec.format),"Set reviewed file format")?;
         }
         p.check()?;
         let mut stream=None;let mut optimal=0;let mut cookie=PWSTR(null_mut());
@@ -343,15 +397,17 @@ impl Device{
             }
             drop(data);drop(stream);
             let actual=self.read_source(&id,&plan.folder.id)?;
-            if actual.name!=plan.source.name||actual.size!=plan.source.size||actual.content!=WPD_CONTENT_TYPE_GENERIC_FILE
+            if actual.name!=plan.source.name||actual.size!=plan.source.size||actual.content!=spec.content
                 ||before.entries.iter().chain(&latest.entries).filter_map(|e|e.copy.as_ref()).any(|e|e.persistent==actual.persistent){
                 return Err("The new object identity, name, type, or size does not match the reviewed upload.".into())
             }
+            self.check_upload_format(&actual,spec)?;
             p.verifying.store(true,Ordering::Release);
             let mut readback=self.resource(&actual)?;
             source.file.seek(SeekFrom::Start(0)).map_err(|e|format!("Local readback seek failed: {e}"))?;
             verify_exact(&mut readback,&mut source.file,plan.source.size,p)?;
             self.check_source(&actual)?;
+            self.check_upload_format(&actual,spec)?;
             source.check(&plan.source)?;
             if self.upload_folder(&plan.folder.id,&plan.folder.parent)?!=plan.folder{
                 return Err("The destination folder changed after commit.".into())
@@ -495,7 +551,7 @@ fn verify_exact(remote:&mut impl Read,local:&mut impl Read,size:u64,p:&TransferP
 struct CopyPlan{token:u64,source:SourceStamp,target:Target}
 struct ImportPlan{token:u64,device_id:Vec<u16>,source:ImportSource,folder:UploadFolder}
 #[derive(Clone,Debug)]
-struct ImportPreview{token:u64,source:PathBuf,name:String,size:u64,folder:String,trail:String}
+struct ImportPreview{token:u64,source:PathBuf,name:String,size:u64,format:ImportFormat,folder:String,trail:String}
 #[derive(Clone,Debug)]
 struct CopyPreview{token:u64,name:String,size:u64,final_path:PathBuf,partial_path:PathBuf}
 enum Request{
@@ -595,7 +651,7 @@ impl Browser{
         session.device.upload_preflight(&target,&source.name)?;
         self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
         let token=self.last_token;
-        let preview=ImportPreview{token,source:path,name:source.name.clone(),size:source.size,folder:target.name.clone(),trail};
+        let preview=ImportPreview{token,source:path,name:source.name.clone(),size:source.size,format:source.format,folder:target.name.clone(),trail};
         self.pending_import=Some(ImportPlan{token,device_id:session.device_id.clone(),source,folder:target});
         Ok(preview)
     }
@@ -756,7 +812,7 @@ impl DeviceDialog{
         if self.busy||!self.snapshot.can_import||!self.error.is_empty(){return}
         self.pick_source=None;self.pick_import=Some(self.snapshot.revision);
         let near=self.near.as_ref().map(|p|p.join("placeholder"));
-        self.picker=Some(Picker::open_filtered(near.as_deref(),"Select local file to copy in","Text or binary (*.txt; *.bin)",&["txt","bin"],cx).local_only());
+        self.picker=Some(Picker::open_filtered(near.as_deref(),"Select local file to copy in","Supported media, PDF, ZIP, TXT, BIN",IMPORT_EXTENSIONS,cx).local_only());
         cx.invalidate();
     }
     fn picker_choice(&mut self,choice:Option<Choice>,cx:&mut Cx){
@@ -860,13 +916,14 @@ impl DeviceDialog{
         let fields=[("Local source (kept unchanged)",r.source.display().to_string()),("Selected device / folder",r.trail.clone()),("Exact destination folder / new filename",format!("{} / {}",r.folder,r.name))];
         let font=Font::new(13.0,400);
         let warning="Device-side changes are not atomic; do not modify this folder during upload.";
-        self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0)&&c.measure(warning,look::BODY)<=w-40.0;
+        let summary=format!("{} bytes · {} · primary data only",r.size,r.format.label());
+        self.review_fitted=w>=660.0&&h>=506.0&&fields.iter().all(|(_,s)|c.measure(s,font)<=w-40.0)&&c.measure(warning,look::BODY)<=w-40.0&&c.measure(&summary,look::BODY)<=w-40.0;
         for(i,(title,value))in fields.iter().enumerate(){
             let y=66.0+i as f32*64.0;
             c.text_fit(title,Rect::new(20.0,y,w-40.0,22.0),look::BODY,look::T2,Align::Start);
             c.text_fit(value,Rect::new(20.0,y+24.0,w-40.0,30.0),font,look::T1,Align::Start);
         }
-        c.text_fit(&format!("{} bytes · .txt/.bin · primary data only",r.size),Rect::new(20.0,268.0,w-40.0,30.0),look::BODY,look::T1,Align::Start);
+        c.text_fit(&summary,Rect::new(20.0,268.0,w-40.0,30.0),look::BODY,look::T1,Align::Start);
         c.text_fit("Creates a new device object only. Name conflicts are refused.",Rect::new(20.0,307.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         c.text_fit(warning,Rect::new(20.0,335.0,w-40.0,24.0),look::BODY,look::T2,Align::Start);
         if !self.review_fitted{
@@ -914,7 +971,7 @@ impl App for DeviceDialog{
         if self.import_review.is_some(){self.draw_import_review(c,f);return}
         if self.review.is_some(){self.draw_review(c,f);return}
         c.text_fit("Portable devices",Rect::new(20.0,12.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
-        c.text_fit("Browse, copy out, or review a .txt/.bin upload",Rect::new(20.0,48.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
+        c.text_fit("Browse devices and transfer supported files",Rect::new(20.0,48.0,w-40.0,22.0),look::BODY,look::T2,Align::Start);
         if !self.busy&&self.tx.is_some(){
             button(c,f,DEVICES,Rect::new(20.0,80.0,104.0,30.0),"Devices",Kind::Quiet);
             if !self.snapshot.trail.is_empty(){button(c,f,BACK,Rect::new(132.0,80.0,80.0,30.0),"Back",Kind::Quiet);}
@@ -1022,6 +1079,39 @@ pub(crate) fn show(owner:isize,near:PathBuf){
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]
+    fn upload_media_spec_requires_reported_format_and_only_jpeg_family_aliases(){
+        use ImportFormat::*;
+        for (input,content,format) in [
+            (Jpeg,WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_EXIF),
+            (Jfif,WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_JFIF),
+            (Png,WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_PNG),
+            (Gif,WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_GIF),
+            (Bmp,WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_BMP),
+            (Tiff,WPD_CONTENT_TYPE_IMAGE,WPD_OBJECT_FORMAT_TIFF),
+            (Mp3,WPD_CONTENT_TYPE_AUDIO,WPD_OBJECT_FORMAT_MP3),
+            (Wav,WPD_CONTENT_TYPE_AUDIO,WPD_OBJECT_FORMAT_WAVE),
+            (Flac,WPD_CONTENT_TYPE_AUDIO,WPD_OBJECT_FORMAT_FLAC),
+            (Mp4,WPD_CONTENT_TYPE_VIDEO,WPD_OBJECT_FORMAT_MP4),
+            (Avi,WPD_CONTENT_TYPE_VIDEO,WPD_OBJECT_FORMAT_AVI),
+        ]{
+            let spec=UploadSpec::for_format(input);
+            assert_eq!(spec.content,content);
+            assert_eq!(spec.format,format);
+            assert!(spec.accepts_format(Some(format)));
+            assert!(!spec.accepts_format(None));
+            assert!(!spec.accepts_format(Some(WPD_OBJECT_FORMAT_UNSPECIFIED)));
+        }
+        assert!(UploadSpec::for_format(Jpeg).accepts_format(Some(WPD_OBJECT_FORMAT_JFIF)));
+        assert!(UploadSpec::for_format(Jfif).accepts_format(Some(WPD_OBJECT_FORMAT_EXIF)));
+        assert!(!UploadSpec::for_format(Png).accepts_format(Some(WPD_OBJECT_FORMAT_JFIF)));
+        for input in [Text,Binary,Pdf,Zip]{
+            let spec=UploadSpec::for_format(input);
+            assert_eq!(spec.content,WPD_CONTENT_TYPE_GENERIC_FILE);
+            assert!(spec.accepts_format(None));
+        }
+    }
 
     #[test]
     fn upload_rejects_unknown_names_partial_lists_and_case_collisions(){

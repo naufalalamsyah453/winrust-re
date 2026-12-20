@@ -1,8 +1,8 @@
-//! Guarded staging and no-replacement publication for WPD copy-out.
-//! Only primary data is exported. An interrupted copy retains a clearly
-//! marked partial sibling; it never attempts pathname deletion or rollback.
+//! Guarded WPD local source and destination handling (primary data only).
+//! An interrupted copy-out retains a clearly marked partial sibling; it never
+//! attempts pathname deletion or rollback. Copy-in locks the reviewed source.
 use super::{QueueDir,cut_ntfs,destination_free,replace_stamp,replace_stamp_handle,recovery};
-use std::{fs::{File,OpenOptions},path::{Path,PathBuf},os::windows::fs::OpenOptionsExt};
+use std::{fs::{File,OpenOptions},io::{Read,Seek,SeekFrom},path::{Path,PathBuf},os::windows::fs::OpenOptionsExt};
 use windows_sys::Win32::{Foundation::{GENERIC_READ,GENERIC_WRITE},Storage::FileSystem::{DELETE,FILE_FLAG_OPEN_REPARSE_POINT}};
 
 fn reviewable_text(text:&str)->bool{
@@ -78,11 +78,72 @@ impl Stage{
 
 const MAX_IMPORT_DATA:u64=16*1024*1024*1024;
 
-/// Narrow initial upload types: generic, ordinary file data. Never upload
-/// an ADS, encrypted input, reparse point, or alternate spelling of a file.
-pub(crate) fn valid_import_name(name:&str)->bool{
-    valid_leaf(name)&&name.is_ascii()&&Path::new(name).extension().and_then(|e|e.to_str())
-        .is_some_and(|e|e.eq_ignore_ascii_case("txt")||e.eq_ignore_ascii_case("bin"))
+/// Keep the picker and this admission list aligned. Only a single ordinary
+/// file is admitted, never ADS, encrypted input, reparse points or aliases.
+pub(crate) const IMPORT_EXTENSIONS:&[&str]=&[
+    "txt","bin","pdf","zip","jpg","jpeg","png","gif","bmp","tif","tiff","mp3","wav","flac","mp4","avi",
+];
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ImportFormat{Text,Binary,Pdf,Zip,Jpeg,Jfif,Png,Gif,Bmp,Tiff,Mp3,Wav,Flac,Mp4,Avi}
+
+impl ImportFormat{
+    fn from_name(name:&str)->Option<Self>{
+        if !valid_leaf(name)||!name.is_ascii(){return None}
+        let ext=Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+        Some(match ext.as_str(){
+            "txt"=>Self::Text,"bin"=>Self::Binary,"pdf"=>Self::Pdf,"zip"=>Self::Zip,
+            "jpg"|"jpeg"=>Self::Jpeg,"png"=>Self::Png,"gif"=>Self::Gif,"bmp"=>Self::Bmp,"tif"|"tiff"=>Self::Tiff,
+            "mp3"=>Self::Mp3,"wav"=>Self::Wav,"flac"=>Self::Flac,"mp4"=>Self::Mp4,"avi"=>Self::Avi,_=>return None,
+        })
+    }
+
+    pub(crate) fn label(self)->&'static str{
+        match self{
+            Self::Text=>"Text",Self::Binary=>"Binary",Self::Pdf=>"PDF (generic file)",Self::Zip=>"ZIP (generic file)",
+            Self::Jpeg|Self::Jfif=>"JPEG",Self::Png=>"PNG",Self::Gif=>"GIF",Self::Bmp=>"BMP",Self::Tiff=>"TIFF",
+            Self::Mp3=>"MP3",Self::Wav=>"WAV",Self::Flac=>"FLAC",Self::Mp4=>"MP4",Self::Avi=>"AVI",
+        }
+    }
+
+    /// A bounded signature sanity check, not media decoding, full format
+    /// validation or a security scan. Refuse obvious extension/header mismatches.
+    fn checked(self,h:&[u8])->Option<Self>{
+        let at=|i:usize,b:&[u8]|h.get(i..i+b.len())==Some(b);
+        match self{
+            Self::Text|Self::Binary=>Some(self),
+            Self::Pdf if h.starts_with(b"%PDF-")=>Some(self),
+            Self::Zip if h.starts_with(b"PK\x03\x04")||h.starts_with(b"PK\x05\x06")=>Some(self),
+            Self::Jpeg if h.starts_with(&[0xff,0xd8,0xff])=>{
+                if at(3,&[0xe0])&&at(6,b"JFIF\0"){Some(Self::Jfif)}else{Some(Self::Jpeg)}
+            }
+            Self::Png if h.starts_with(b"\x89PNG\r\n\x1a\n")=>Some(self),
+            Self::Gif if h.starts_with(b"GIF87a")||h.starts_with(b"GIF89a")=>Some(self),
+            Self::Bmp if h.starts_with(b"BM")=>Some(self),
+            Self::Tiff if h.starts_with(b"II*\0")||h.starts_with(b"MM\0*")=>Some(self),
+            Self::Mp3 if h.starts_with(b"ID3")||h.get(..4).is_some_and(|b|
+                b[0]==0xff&&(b[1]&0xe0)==0xe0&&(b[1]&0x18)!=0x08&&(b[1]&0x06)==0x02
+                &&(b[2]&0xf0)!=0xf0&&(b[2]&0x0c)!=0x0c)=>Some(self),
+            Self::Wav if (h.starts_with(b"RIFF")||h.starts_with(b"RF64"))&&at(8,b"WAVE")=>Some(self),
+            Self::Flac if h.starts_with(b"fLaC")=>Some(self),
+            Self::Mp4 if h.len()>=16&&h.get(..4).is_some_and(|b|u32::from_be_bytes([b[0],b[1],b[2],b[3]])>=16)
+                &&at(4,b"ftyp")&&h.get(8..12).is_some_and(|b|
+                    [b"isom",b"iso2",b"iso4",b"iso5",b"iso6",b"mp41",b"mp42",b"avc1",b"M4V ",b"MSNV",b"dash"].iter().any(|brand|b==&brand[..]))=>Some(self),
+            Self::Avi if h.starts_with(b"RIFF")&&at(8,b"AVI ")=>Some(self),
+            _=>None,
+        }
+    }
+}
+pub(crate) fn valid_import_name(name:&str)->bool{ImportFormat::from_name(name).is_some()}
+
+fn inspect_format(file:&mut File,name:&str)->Result<ImportFormat,String>{
+    let format=ImportFormat::from_name(name).ok_or("Unsupported filename or extension.")?;
+    // Only a constant-size buffer is read, and the actual transfer starts
+    // from byte zero even for signature-checked files.
+    let mut header=Vec::with_capacity(32);
+    (&mut *file).take(32).read_to_end(&mut header).map_err(|e|format!("Cannot inspect source header: {e}"))?;
+    file.seek(SeekFrom::Start(0)).map_err(|e|format!("Cannot rewind source: {e}"))?;
+    format.checked(&header).ok_or_else(||format!("The file header does not match the supported {} signature. Nothing uploaded.",format.label()))
 }
 
 #[derive(Debug)]
@@ -90,6 +151,7 @@ pub(crate) struct ImportSource{
     pub(crate) path:PathBuf,
     pub(crate) name:String,
     pub(crate) size:u64,
+    pub(crate) format:ImportFormat,
     parent:QueueDir,
     stamp:super::ReplaceStamp,
 }
@@ -130,13 +192,14 @@ impl ImportSource{
     }
     pub(crate) fn review(path:&Path)->Result<Self,String>{
         let name=path.file_name().and_then(|n|n.to_str()).filter(|n|valid_import_name(n))
-            .ok_or("Choose an ordinary .txt or .bin file with an ASCII filename.")?.to_owned();
-        let (_file,_locks,parent,stamp)=Self::open(path)?;
-        Ok(Self{path:path.to_owned(),name,size:stamp.size,parent,stamp})
+            .ok_or("Choose a supported local text, binary, document, archive or media file with an ASCII filename.")?.to_owned();
+        let (mut file,_locks,parent,stamp)=Self::open(path)?;
+        let format=inspect_format(&mut file,&name)?;
+        Ok(Self{path:path.to_owned(),name,size:stamp.size,format,parent,stamp})
     }
     pub(crate) fn begin(&self)->Result<LockedImport,String>{
-        let (file,locks,parent,stamp)=Self::open(&self.path)?;
-        if parent!=self.parent||stamp!=self.stamp{
+        let (mut file,locks,parent,stamp)=Self::open(&self.path)?;
+        if parent!=self.parent||stamp!=self.stamp||inspect_format(&mut file,&self.name)?!=self.format{
             return Err("The reviewed local source changed. Nothing uploaded.".into())
         }
         Ok(LockedImport{file,_locks:locks})
@@ -157,10 +220,66 @@ mod tests{
     impl Drop for Scratch{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 
     #[test]
+    fn import_extension_picker_and_worker_admission_match(){
+        for ext in IMPORT_EXTENSIONS{
+            assert!(valid_import_name(&format!("File.{}",ext.to_ascii_uppercase())),"{ext}");
+        }
+        assert_eq!(IMPORT_EXTENSIONS.len(),16);
+        assert!(ImportFormat::from_name("x.mp3.exe").is_none());
+        assert!(ImportFormat::from_name("x.jpg:ads").is_none());
+    }
+
+    #[test]
+    fn media_and_generic_signatures_are_narrow_and_deterministic(){
+        for (name,header,expected) in [
+            ("x.jpg",&b"\xff\xd8\xff\xe0\x00\x10JFIF\0"[..],ImportFormat::Jfif),
+            ("x.jpeg",&b"\xff\xd8\xff\xe1\x00\x10Exif\0\0"[..],ImportFormat::Jpeg),
+            ("x.png",&b"\x89PNG\r\n\x1a\n"[..],ImportFormat::Png),
+            ("x.gif",&b"GIF89a"[..],ImportFormat::Gif),
+            ("x.bmp",&b"BM"[..],ImportFormat::Bmp),
+            ("x.tiff",&b"MM\0*"[..],ImportFormat::Tiff),
+            ("x.mp3",&b"\xff\xfb\x90\x00"[..],ImportFormat::Mp3),
+            ("x.wav",&b"RIFF\x00\x00\x00\x00WAVE"[..],ImportFormat::Wav),
+            ("x.flac",&b"fLaC"[..],ImportFormat::Flac),
+            ("x.mp4",&b"\0\0\0\x18ftypisom\0\0\0\0"[..],ImportFormat::Mp4),
+            ("x.avi",&b"RIFF\0\0\0\0AVI "[..],ImportFormat::Avi),
+            ("x.pdf",&b"%PDF-1.7"[..],ImportFormat::Pdf),
+            ("x.zip",&b"PK\x05\x06"[..],ImportFormat::Zip),
+        ]{
+            let format=ImportFormat::from_name(name).unwrap();
+            assert_eq!(format.checked(header),Some(expected),"{name}");
+            assert_eq!(format.checked(b"wrong"),None,"{name}");
+            assert_eq!(format.checked(b""),None,"{name}");
+        }
+        assert_eq!(ImportFormat::Mp4.checked(b"\0\0\0\x18ftypheic\0\0\0\0"),None);
+        assert_eq!(ImportFormat::Mp3.checked(b"\xff\xf1\x90\0"),None); // AAC, not MP3
+        assert_eq!(ImportFormat::Binary.checked(b""),Some(ImportFormat::Binary));
+        assert_eq!(ImportFormat::Text.checked(b"any bytes"),Some(ImportFormat::Text));
+    }
+
+    #[test]
+    fn header_review_rewinds_locked_source_and_refuses_mismatched_extension(){
+        let dir=Scratch::new();
+        let path=dir.0.join("image.png");
+        let fixture=b"\x89PNG\r\n\x1a\nsample data (signature fixture, not a decoded picture)";
+        fs::write(&path,fixture).unwrap();
+        let review=ImportSource::review(&path).unwrap();
+        assert_eq!(review.format,ImportFormat::Png);
+        let mut locked=review.begin().unwrap();
+        let mut bytes=Vec::new();
+        locked.file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.as_slice(),fixture);
+        drop(locked);
+        fs::write(&path,b"not a PNG").unwrap();
+        assert!(ImportSource::review(&path).is_err());
+        assert!(review.begin().is_err());
+    }
+
+    #[test]
     fn upload_review_refuses_unsupported_names_and_stale_source(){
         assert!(valid_import_name("notes.TXT"));
         assert!(valid_import_name("data.bin"));
-        for bad in ["a.jpg","旅行.txt","a.txt:stream","CON.txt","a\\b.txt"]{assert!(!valid_import_name(bad));}
+        for bad in ["a.exe","a.webp","旅行.txt","a.txt:stream","CON.txt","a\\b.txt"]{assert!(!valid_import_name(bad));}
         let dir=Scratch::new();
         let path=dir.0.join("data.bin");fs::write(&path,b"old").unwrap();
         let source=ImportSource::review(&path).unwrap();
