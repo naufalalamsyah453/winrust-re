@@ -428,6 +428,25 @@ impl ReviewFlow{
 }
 
 struct EjectReview{selected:char,members:Vec<VolumeMember>,flow:ReviewFlow,layout_ok:bool,closed:bool,approved:Arc<AtomicBool>}
+impl EjectReview{
+    fn new(selected:char,members:Vec<VolumeMember>,approved:Arc<AtomicBool>)->Self{
+        Self{selected,members,flow:ReviewFlow::default(),layout_ok:false,closed:false,approved}
+    }
+
+    fn turn_page(&mut self,forward:bool,cx:&mut Cx){
+        let old=self.flow.page;
+        if forward{
+            if !self.layout_ok{return}
+            self.flow.next(self.members.len());
+        }else{self.flow.previous()}
+        if self.flow.page!=old{
+            // A page visited earlier still needs a fresh frame: its old fit
+            // status cannot authorize a click on the newly displayed page.
+            self.layout_ok=false;
+            cx.invalidate();
+        }
+    }
+}
 impl App for EjectReview{
     fn title(&self)->String{"Safely remove device".into()}
     fn popup(&self)->bool{true}
@@ -467,8 +486,8 @@ impl App for EjectReview{
         if b!=Button::Left||self.closed{return}
         match id{
             CANCEL=>{self.closed=true;cx.close_window();}
-            PREV=>{self.flow.previous();cx.invalidate();}
-            NEXT if self.layout_ok=>{self.flow.next(self.members.len());cx.invalidate();}
+            PREV=>self.turn_page(false,cx),
+            NEXT=>self.turn_page(true,cx),
             EJECT_ALL if self.layout_ok&&self.flow.may_eject(self.members.len())=>{
                 self.closed=true;self.approved.store(true,Ordering::Relaxed);cx.close_window();
             }
@@ -482,7 +501,7 @@ impl App for EjectReview{
 
 fn review_all(plan:&RemovalPlan,selected:char)->bool{
     let approved=Arc::new(AtomicBool::new(false));
-    let _=run_window(Box::new(EjectReview{selected,members:plan.members.clone(),flow:ReviewFlow::default(),layout_ok:false,closed:false,approved:approved.clone()}),
+    let _=run_window(Box::new(EjectReview::new(selected,plan.members.clone(),approved.clone())),
         Options{class:"WinRustSafeRemoveDevice",size:(600.0,348.0),icon:0,place_file:None});
     approved.load(Ordering::Relaxed)
 }
@@ -670,23 +689,73 @@ mod tests{
         flow.next(3);assert!(flow.may_eject(3));
     }
 
+    fn demo_review(count:usize)->(EjectReview,Arc<AtomicBool>){
+        let choice=Arc::new(AtomicBool::new(false));
+        let members=(0..count).map(|i|VolumeMember{
+            guid:format!("demo-{i}"),extent:ex(7,(i*4096) as i64),paths:vec![format!("{}:\\",(b'E'+i as u8) as char)],
+        }).collect();
+        (EjectReview::new('E',members,choice.clone()),choice)
+    }
+
+    fn simulate_fitted_frame(review:&mut EjectReview){
+        review.flow.mark_drawn();
+        review.layout_ok=true;
+    }
+
     #[test]
     fn cancel_and_nonprimary_click_never_approve_removal(){
-        let choice=Arc::new(AtomicBool::new(false));
-        let mut review=EjectReview{selected:'E',members:vec![VolumeMember{guid:"demo".into(),extent:ex(7,0),paths:vec![r"E:\".into()]}],flow:ReviewFlow::default(),layout_ok:false,approved:choice.clone()};
+        let (mut review,choice)=demo_review(1);
         let mut cx=Cx::default();
         review.click(EJECT_ALL,Button::Left,0.0,0.0,&mut cx);
         assert!(!choice.load(Ordering::Relaxed));
-        review.flow.mark_drawn();review.layout_ok=true;
+        simulate_fitted_frame(&mut review);
         review.click(EJECT_ALL,Button::Right,0.0,0.0,&mut cx);
         assert!(!choice.load(Ordering::Relaxed));
         assert!(review.key(0x0d,Mods::default(),&mut cx));
         assert!(!choice.load(Ordering::Relaxed));
         review.click(CANCEL,Button::Left,0.0,0.0,&mut cx);
-        assert!(!choice.load(Ordering::Relaxed));
+        assert!(review.closed);
+        // Even a queued click after cancellation cannot approve.
         review.click(EJECT_ALL,Button::Left,0.0,0.0,&mut cx);
         assert!(!choice.load(Ordering::Relaxed));
-        review.closed=false; // simulate a fresh dialog after the canceled instance
+
+        let (mut escape,escape_choice)=demo_review(1);
+        simulate_fitted_frame(&mut escape);
+        assert!(escape.key(0x1b,Mods::default(),&mut Cx::default()));
+        escape.click(EJECT_ALL,Button::Left,0.0,0.0,&mut Cx::default());
+        assert!(!escape_choice.load(Ordering::Relaxed));
+
+        // A separately constructed dialog starts open and unapproved.
+        let (mut fresh,fresh_choice)=demo_review(1);
+        assert!(!fresh.closed&&!fresh.layout_ok);
+        simulate_fitted_frame(&mut fresh);
+        fresh.click(EJECT_ALL,Button::Left,0.0,0.0,&mut Cx::default());
+        assert!(fresh_choice.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn navigation_must_render_the_current_page_even_if_it_was_already_seen(){
+        let (mut review,choice)=demo_review(2);
+        let mut cx=Cx::default();
+        simulate_fitted_frame(&mut review);
+        review.click(NEXT,Button::Left,0.0,0.0,&mut cx);
+        assert_eq!(review.flow.page,1);
+        assert!(!review.layout_ok);
+        review.click(EJECT_ALL,Button::Left,0.0,0.0,&mut cx);
+        assert!(!choice.load(Ordering::Relaxed));
+        simulate_fitted_frame(&mut review);
+        assert!(review.flow.may_eject(2));
+        review.click(PREV,Button::Left,0.0,0.0,&mut cx);
+        assert_eq!(review.flow.page,0);
+        review.click(NEXT,Button::Left,0.0,0.0,&mut cx);
+        assert_eq!(review.flow.page,0,"old frame must not authorize Next");
+        simulate_fitted_frame(&mut review);
+        review.click(NEXT,Button::Left,0.0,0.0,&mut cx);
+        assert_eq!(review.flow.page,1);
+        assert!(review.flow.may_eject(2),"every page has been seen before");
+        review.click(EJECT_ALL,Button::Left,0.0,0.0,&mut cx);
+        assert!(!choice.load(Ordering::Relaxed),"but current layout is not verified");
+        simulate_fitted_frame(&mut review);
         review.click(EJECT_ALL,Button::Left,0.0,0.0,&mut cx);
         assert!(choice.load(Ordering::Relaxed));
     }

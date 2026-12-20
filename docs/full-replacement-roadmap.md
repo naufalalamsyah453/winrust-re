@@ -138,8 +138,15 @@ explicit paged WinRust review, showing full GUID, size and paths, no acceptance
 on Enter, nonprimary click, cancellation or closing. Each page must be drawn
 at adequate size before final approval is enabled. Hold the exclusive slot
 throughout, re-enumerate the full plan and exact PnP identity after consent.
-Five new focused tests and updated existing regressions; CI pending. Next:
-inspect CI, continue remaining device/network and other P0 code.
+Five new focused tests and updated existing regressions. Initial Windows CI
+[50585742418](https://github.com/naufalalamsyah453/winrust-re/actions/runs/50585742418)
+built all binaries but failed workspace test compilation (E0063: missing
+`closed` in EjectReview test fixture); remaining tests and publish skipped.
+Repair shares a single constructor between real and test dialogs, verifies
+Cancel/Escape with independent fresh positive fixture, and invalidates layout
+proof on each page transition (including navigation back to a previously
+rendered page). One new regression; retry CI pending. Next: inspect retry,
+continue remaining MTP/PTP, device/network and other P0 code.
 Run one CI at a time; preserve the acceptance matrix below.
 
 ## P0 — file manager and window reliability
@@ -1137,7 +1144,9 @@ Run one CI at a time; preserve the acceptance matrix below.
   and each path; confirm only after every page is rendered at supported size,
   then repeat the complete plan with the scheduler slot still held. Cancel,
   Escape, close and nonprimary clicks do not approve. Five new tests and
-  updated prior regressions; CI pending. Unmounted partitions not exposed
+  updated prior regressions; initial CI 50585742418 built but failed test compilation.
+  Constructor/test and page-layout invalidation follow-up; retry CI pending.
+  Unmounted partitions not exposed
   as volumes, long/Unicode paths, multi-extent and complex layouts and USB
   bridges that do not report USB remain unsupported or conservatively refused;
   no elevation or forced removal. The checks are not atomic with PnP or
