@@ -33,7 +33,7 @@ const BATCH:usize=16;
 const PAGE:usize=7;
 const MAX_COPY_BYTES:u64=16*1024*1024*1024;
 const COPY_CHUNK:usize=256*1024;
-use crate::jobs::{ExclusiveSlot,device_export::{Target,PublishedFile,NewLocalTree,ImportSource,ImportFolder,LockedImport,ImportFormat,IMPORT_EXTENSIONS,MAX_TRANSFER_BATCH,MAX_BATCH_BYTES,MAX_TREE_DIRS,valid_leaf}};
+use crate::jobs::{ExclusiveSlot,device_export::{Target,PublishedFile,NewLocalTree,ImportSource,ImportFolder,ImportTree,LockedImport,ImportFormat,IMPORT_EXTENSIONS,MAX_TRANSFER_BATCH,MAX_BATCH_BYTES,MAX_TREE_DIRS,MAX_TREE_DEPTH,valid_leaf}};
 
 type WpdResult<T>=Result<T,String>;
 
@@ -249,6 +249,18 @@ impl Catalog{
         }
         if found{Ok(())}else{Err("The created folder is not in its parent's complete listing.".into())}
     }
+    fn require_exact_tree_children(&self,parent:&UploadFolder,folders:&[UploadFolder],files:&[SourceStamp])->WpdResult<()>{
+        self.sibling_ids(parent)?;
+        self.require_confirmed(files)?;
+        if self.entries.len()!=folders.len()+files.len()||self.entries.iter().any(|entry|{
+            if let Some(expected)=folders.iter().find(|folder|folder.id==entry.id){
+                entry.folder.as_ref()!=Some(expected)||entry.collision_names.as_ref().is_none_or(|names|names.iter().any(|name|name!=&expected.name))
+            }else{!files.iter().any(|file|file.id==entry.id&&entry.copy.as_ref()==Some(file))}
+        })||folders.iter().any(|folder|!self.entries.iter().any(|entry|entry.folder.as_ref()==Some(folder))){
+            return Err("A created device directory contains unexpected, missing or changed objects.".into())
+        }
+        Ok(())
+    }
     fn require_exact_confirmed(&self,confirmed:&[SourceStamp])->WpdResult<()>{
         self.require_confirmed(confirmed)?;
         if self.partial||self.entries.len()!=confirmed.len()||self.entries.iter().any(|entry|
@@ -300,6 +312,36 @@ fn discover()->WpdResult<Catalog>{
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct UploadFolder{id:Vec<u16>,parent:Vec<u16>,persistent:Vec<u16>,name:String}
 struct CreatedFolder{parent:UploadFolder,folder:UploadFolder}
+struct CreatedTreeFolder{relative:PathBuf,created:CreatedFolder}
+struct CreatedUploadTree{parent:UploadFolder,folders:Vec<CreatedTreeFolder>,files:Vec<SourceStamp>}
+impl CreatedUploadTree{
+    fn new(parent:&UploadFolder)->Self{Self{parent:parent.clone(),folders:Vec::new(),files:Vec::new()}}
+    fn identity_free(&self,id:&[u16],persistent:&[u16])->bool{
+        valid_id(id)&&valid_id(persistent)&&id!=self.parent.id.as_slice()&&id!=self.parent.parent.as_slice()
+            &&persistent!=self.parent.persistent.as_slice()
+            &&self.folders.iter().all(|f|f.created.folder.id.as_slice()!=id&&f.created.folder.persistent.as_slice()!=persistent)
+            &&self.files.iter().all(|f|f.id.as_slice()!=id&&f.persistent.as_slice()!=persistent)
+    }
+    fn folder_for(&self,relative:&std::path::Path)->WpdResult<&UploadFolder>{
+        self.folders.iter().find(|entry|entry.relative.as_path()==relative).map(|entry|&entry.created.folder).ok_or_else(||"Missing verified created directory.".into())
+    }
+    fn record_folder(&mut self,relative:PathBuf,created:CreatedFolder)->WpdResult<()>{
+        let parent=if relative.as_os_str().is_empty(){&self.parent}else{self.folder_for(relative.parent().ok_or("Missing relative parent.")?)?};
+        if &created.parent!=parent||created.folder.parent!=parent.id||self.folders.iter().any(|f|f.relative==relative)
+            ||!self.identity_free(&created.folder.id,&created.folder.persistent){
+            return Err("Provider returned an unexpected or reused directory identity; inspect the device.".into())
+        }
+        self.folders.push(CreatedTreeFolder{relative,created});
+        Ok(())
+    }
+    fn record_file(&mut self,folder:&UploadFolder,stamp:SourceStamp)->WpdResult<()>{
+        if stamp.parent!=folder.id||!self.identity_free(&stamp.id,&stamp.persistent){
+            return Err("Provider returned a reused or unexpected file identity; inspect the device.".into())
+        }
+        self.files.push(stamp);
+        Ok(())
+    }
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 enum TreeChild{Folder(UploadFolder),File(SourceStamp)}
 impl TreeChild{
@@ -307,7 +349,6 @@ impl TreeChild{
     fn persistent(&self)->&[u16]{match self{Self::Folder(f)=>&f.persistent,Self::File(f)=>&f.persistent}}
     fn name(&self)->&str{match self{Self::Folder(f)=>&f.name,Self::File(f)=>&f.name}}
 }
-const MAX_TREE_DEPTH:usize=3; // root plus at most three subfolder levels
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct TreeFolder{stamp:UploadFolder,relative:PathBuf}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -573,7 +614,7 @@ impl Device{
         self.check_object_format(&folder.id,&folder.parent,&folder.persistent,UploadSpec{content:WPD_CONTENT_TYPE_FOLDER,format:WPD_OBJECT_FORMAT_PROPERTIES_ONLY,require_format:true})?;
         self.children(&new.parent.id)?.require_created_folder(&new.parent,folder)
     }
-    fn create_upload_folder(&self,parent:&UploadFolder,name:&str,source:&ImportFolder,p:&TransferProgress)->WpdResult<CreatedFolder>{
+    fn create_upload_folder(&self,parent:&UploadFolder,name:&str,p:&TransferProgress,mut guard:impl FnMut()->WpdResult<()>)->WpdResult<CreatedFolder>{
         let (before,ids)=self.new_folder_preflight(parent,name)?;
         let content=api(unsafe{self.0.Content()},"Open folder creation content")?;
         let values:IPortableDeviceValues=api(unsafe{CoCreateInstance(&PortableDeviceValues,None,CLSCTX_INPROC_SERVER)},"Create folder properties")?;
@@ -585,7 +626,7 @@ impl Device{
             api(values.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE,&WPD_CONTENT_TYPE_FOLDER),"Set folder content type")?;
             api(values.SetGuidValue(&WPD_OBJECT_FORMAT,&WPD_OBJECT_FORMAT_PROPERTIES_ONLY),"Set folder format")?;
         }
-        source.check()?;
+        guard()?;
         let (latest,latest_ids)=self.new_folder_preflight(parent,name)?;
         p.begin_folder_create()?;
         let mut raw=PWSTR(null_mut());
@@ -607,6 +648,61 @@ impl Device{
             Ok(new)
         })();
         verify.map_err(|e|format!("{e} No files uploaded. A folder may have been created; inspect the device. No automatic retry, delete or rollback."))
+    }
+    fn check_created_tree(&self,tree:&CreatedUploadTree)->WpdResult<()>{
+        for entry in &tree.folders{
+            self.check_created_folder(&entry.created)?;
+            let folder=&entry.created.folder;
+            let dirs=tree.folders.iter().filter(|child|child.created.folder.parent==folder.id).map(|child|child.created.folder.clone()).collect::<Vec<_>>();
+            let files=tree.files.iter().filter(|file|file.parent==folder.id).cloned().collect::<Vec<_>>();
+            self.children(&folder.id)?.require_exact_tree_children(folder,&dirs,&files)?;
+        }
+        Ok(())
+    }
+    fn import_tree(&self,source_tree:&ImportTree,items:&[ImportSource],locked:&mut [LockedImport],parent:&UploadFolder,p:&TransferProgress)->WpdResult<String>{
+        if items.len()!=locked.len()||items.len()!=p.items||source_tree.size!=p.total{return Err("Reviewed upload tree size changed.".into())}
+        source_tree.check()?;
+        self.new_folder_preflight(parent,&source_tree.name)?;
+        let mut tree=CreatedUploadTree::new(parent);
+        let result=(||->WpdResult<String>{
+            for dir in &source_tree.folders{
+                p.check()?;
+                let (dest,name)=if dir.relative.as_os_str().is_empty(){(parent.clone(),source_tree.name.clone())}else{
+                    let parent=tree.folder_for(dir.relative.parent().ok_or("Missing relative parent.")?)?.clone();
+                    (parent,dir.relative.file_name().and_then(|n|n.to_str()).ok_or("Invalid subfolder name.")?.to_owned())
+                };
+                let created=self.create_upload_folder(&dest,&name,p,||{
+                    source_tree.check()?;
+                    self.check_created_tree(&tree)
+                })?;
+                tree.record_folder(dir.relative.clone(),created)?;
+                self.check_created_tree(&tree)?;
+                p.folder_created()?;
+                p.check()?;
+            }
+            let count=items.len();
+            for (i,(reviewed,source)) in items.iter().zip(locked.iter_mut()).enumerate(){
+                let relative=source_tree.relative_file(reviewed)?;
+                let folder=tree.folder_for(relative.parent().ok_or("Missing tree file parent.")?)?.clone();
+                let prior=tree.files.iter().filter(|stamp|stamp.parent==folder.id).cloned().collect::<Vec<_>>();
+                let attempt=self.copy_in(&folder,reviewed,source,&prior,None,None,p,||{
+                    source_tree.check()?;
+                    self.check_created_tree(&tree)
+                });
+                match attempt{
+                    Ok((_,stamp))=>{
+                        tree.record_file(&folder,stamp)?;
+                        p.published()?;
+                        if let Err(e)=source_tree.check().and_then(|_|self.check_created_tree(&tree)){
+                            return Err(format!("Uploaded and byte-verified {}/{count} files. {e} No later uploads attempted.",i+1))
+                        }
+                    }
+                    Err(e)=>return Err(format!("Uploaded and byte-verified {i}/{count} files. Stopped at {}: {e} No later files attempted.",relative.display()))
+                }
+            }
+            Ok(format!("Created device folder tree {} and uploaded {count} byte-verified files ({} bytes). The local sources were not changed.",source_tree.name,source_tree.size))
+        })();
+        result.map_err(|e|format!("{e} Confirmed {} folder(s), {} file(s). Any created or uncertain object remains on device under the reviewed parent; inspect it. No merge, rollback, deletion or automatic retry.",tree.folders.len(),tree.files.len()))
     }
     fn check_upload_format(&self,source:&SourceStamp,spec:UploadSpec)->WpdResult<()>{
         self.check_object_format(&source.id,&source.parent,&source.persistent,spec)
@@ -630,7 +726,7 @@ impl Device{
         Ok(())
     }
 
-    fn copy_in(&self,folder:&UploadFolder,reviewed:&ImportSource,source:&mut LockedImport,confirmed:&[SourceStamp],source_folder:Option<&ImportFolder>,created:Option<&CreatedFolder>,p:&TransferProgress)->WpdResult<(String,SourceStamp)>{
+    fn copy_in(&self,folder:&UploadFolder,reviewed:&ImportSource,source:&mut LockedImport,confirmed:&[SourceStamp],source_folder:Option<&ImportFolder>,created:Option<&CreatedFolder>,p:&TransferProgress,mut guard:impl FnMut()->WpdResult<()>)->WpdResult<(String,SourceStamp)>{
         p.check()?;
         source.check(reviewed)?;
         source.file.seek(SeekFrom::Start(0)).map_err(|e|format!("Cannot rewind locked source: {e}"))?;
@@ -654,6 +750,7 @@ impl Device{
             api(values.SetGuidValue(&WPD_OBJECT_FORMAT,&spec.format),"Set reviewed file format")?;
         }
         if let Some(source_folder)=source_folder{source_folder.check()?;}
+        guard()?;
         p.check()?;
         let mut stream=None;let mut optimal=0;let mut cookie=PWSTR(null_mut());
         let create=unsafe{content.CreateObjectWithPropertiesAndData(&values,&mut stream,&mut optimal,&mut cookie)};
@@ -671,6 +768,7 @@ impl Device{
             copy_exact(&mut source.file,&mut writer,reviewed.size,p)?;
             source.check(reviewed)?;
             if let Some(created)=created{self.check_created_folder(created)?;}
+            guard()?;
             let latest=self.upload_preflight(folder,&reviewed.name)?;
             latest.require_confirmed(confirmed)?;
             if created.is_some(){latest.require_exact_confirmed(confirmed)?;}
@@ -696,7 +794,7 @@ impl Device{
             drop(data);drop(stream);
             let actual=self.read_source(&id,&folder.id)?;
             if actual.name!=reviewed.name||actual.size!=reviewed.size||actual.content!=spec.content
-                ||before.entries.iter().chain(&latest.entries).filter_map(|e|e.copy.as_ref()).any(|e|e.persistent==actual.persistent)
+                ||before.entries.iter().chain(&latest.entries).any(|e|e.copy.as_ref().is_some_and(|s|s.persistent==actual.persistent)||e.folder.as_ref().is_some_and(|f|f.persistent==actual.persistent))
                 ||confirmed.iter().any(|e|e.persistent==actual.persistent)||actual.persistent==folder.persistent{
                 return Err("The new object identity, name, type, or size does not match the reviewed upload.".into())
             }
@@ -911,11 +1009,11 @@ impl FolderExport{
 }
 struct TreeCopyPlan{source:TreeExport,destination:NewLocalTree}
 struct CopyPlan{token:u64,size:u64,items:Vec<CopyItem>,folder:Option<FolderExport>,tree:Option<TreeCopyPlan>}
-struct ImportPlan{token:u64,device_id:Vec<u16>,size:u64,items:Vec<ImportSource>,folder:UploadFolder,source_folder:Option<ImportFolder>,new_folder:Option<String>}
+struct ImportPlan{token:u64,device_id:Vec<u16>,size:u64,items:Vec<ImportSource>,folder:UploadFolder,source_folder:Option<ImportFolder>,new_folder:Option<String>,tree:Option<ImportTree>}
 #[derive(Clone,Debug)]
 struct ImportItemPreview{source:PathBuf,name:String,size:u64,format:ImportFormat}
 #[derive(Clone,Debug)]
-struct ImportPreview{token:u64,size:u64,items:Vec<ImportItemPreview>,folder:String,trail:String,source_folder:Option<String>,new_folder:Option<String>}
+struct ImportPreview{token:u64,size:u64,items:Vec<ImportItemPreview>,folder:String,trail:String,source_folder:Option<String>,new_folder:Option<String>,tree:bool}
 #[derive(Clone,Debug)]
 struct CopyItemPreview{name:String,size:u64,final_path:PathBuf,partial_path:PathBuf}
 #[derive(Clone,Debug)]
@@ -1096,20 +1194,26 @@ impl Browser{
         self.pending=None;self.pending_import=None;
         if revision!=self.revision{return Err("The listing changed before review. Refresh the device.".into())}
         if preserve&&source_folder.is_none()||source_folder.is_some()&&!paths.is_empty()||source_folder.is_none()&&(paths.is_empty()||paths.len()>MAX_TRANSFER_BATCH){
-            return Err("Select one to eight files or one whole flat source folder.".into())
+            return Err("Select one to eight files or one supported source folder tree.".into())
         }
         let session=self.session.as_ref().ok_or("No device session is open.")?;
         let [..,parent,folder]=session.stack.as_slice()else{return Err("Open an ordinary device folder first.".into())};
         if folder.kind!=ObjectKind::Folder{return Err("Copy-in is supported only in ordinary device folders.".into())}
-        let (source_folder,sources)=if let Some(path)=source_folder{
-            let (folder,items)=ImportFolder::review(&path)?;
-            (Some(folder),items)
+        let (source_folder,sources,tree)=if let Some(path)=source_folder{
+            match ImportFolder::review(&path){
+                Ok((folder,items))=>(Some(folder),items,None),
+                Err(_) if preserve=>{
+                    let (tree,items)=ImportTree::review(&path)?;
+                    (None,items,Some(tree))
+                }
+                Err(e)=>return Err(e),
+            }
         }else{
-            (None,paths.iter().map(|path|ImportSource::review(path)).collect::<WpdResult<Vec<_>>>()?)
+            (None,paths.iter().map(|path|ImportSource::review(path)).collect::<WpdResult<Vec<_>>>()?,None)
         };
-        let size=ImportSource::validate_batch(&sources)?;
+        let size=if let Some(tree)=&tree{tree.size}else{ImportSource::validate_batch(&sources)?};
         let target=session.device.upload_folder(&folder.id,&parent.id)?;
-        let new_folder=if preserve{Some(source_folder.as_ref().ok_or("Select a source folder.")?.preserved_name()?)}else{None};
+        let new_folder=if let Some(tree)=&tree{Some(tree.name.clone())}else if preserve{Some(source_folder.as_ref().ok_or("Select a source folder.")?.preserved_name()?)}else{None};
         let trail=session.stack.iter().map(|p|p.name.as_str()).collect::<Vec<_>>().join(" / ");
         // Check every proposed name against the same complete destination
         // catalog before displaying review, without opening write access.
@@ -1120,11 +1224,18 @@ impl Browser{
             for source in &sources{catalog.require_free_name(&source.name)?;}
         }
         if let Some(folder)=&source_folder{folder.check()?;}
+        if let Some(tree)=&tree{tree.check()?;}
         self.last_token=self.last_token.checked_add(1).ok_or("Review limit reached. Reopen the device browser.")?;
         let token=self.last_token;
-        let items=sources.iter().map(|source|ImportItemPreview{source:source.path.clone(),name:source.name.clone(),size:source.size,format:source.format}).collect();
-        let preview=ImportPreview{token,size,items,folder:target.name.clone(),trail,source_folder:source_folder.as_ref().map(|f|f.path.display().to_string()),new_folder:new_folder.clone()};
-        self.pending_import=Some(ImportPlan{token,device_id:session.device_id.clone(),size,items:sources,folder:target,source_folder,new_folder});
+        if !reviewable_trail(&trail){return Err("The device folder trail cannot be safely reviewed.".into())}
+        let items=sources.iter().map(|source|->WpdResult<ImportItemPreview>{
+            let name=if let Some(tree)=&tree{
+                tree.relative_file(source)?.components().map(|part|part.as_os_str().to_str().map(str::to_owned).ok_or("Unreviewable tree path.")).collect::<Result<Vec<_>,_>>()?.join(" / ")
+            }else{source.name.clone()};
+            Ok(ImportItemPreview{source:source.path.clone(),name,size:source.size,format:source.format})
+        }).collect::<WpdResult<Vec<_>>>()?;
+        let preview=ImportPreview{token,size,items,folder:target.name.clone(),trail,source_folder:tree.as_ref().map(|f|f.path.display().to_string()).or_else(||source_folder.as_ref().map(|f|f.path.display().to_string())),new_folder:new_folder.clone(),tree:tree.is_some()};
+        self.pending_import=Some(ImportPlan{token,device_id:session.device_id.clone(),size,items:sources,folder:target,source_folder,new_folder,tree});
         Ok(preview)
     }
     fn import(&mut self,token:u64,progress:Arc<TransferProgress>,_slot:ExclusiveSlot)->WpdResult<String>{
@@ -1133,6 +1244,12 @@ impl Browser{
         let session=self.session.as_ref().ok_or("The device session closed.")?;
         if session.device_id!=plan.device_id||session.stack.last().map(|f|&f.id)!=Some(&plan.folder.id){
             return Err("The selected device or folder changed.".into())
+        }
+        if let Some(tree)=&plan.tree{
+            let (_directory_locks,mut files)=tree.lock_all(&plan.items,||progress.check()).map_err(|e|format!("No files uploaded. Local tree preflight failed: {e}"))?;
+            progress.check()?;
+            let write_device=Device::open_access(&plan.device_id,true)?;
+            return write_device.import_tree(tree,&plan.items,&mut files,&plan.folder,&progress)
         }
         // Freeze all local files, their directory chains and reviewed signatures
         // before opening a separate read/write session. On any refusal, none
@@ -1144,7 +1261,7 @@ impl Browser{
         let created=if let Some(name)=&plan.new_folder{
             let source=plan.source_folder.as_ref().ok_or("Missing reviewed folder manifest.")?;
             if source.preserved_name()?!=*name{return Err("The source folder name changed.".into())}
-            Some(write_device.create_upload_folder(&plan.folder,name,source,&progress)?)
+            Some(write_device.create_upload_folder(&plan.folder,name,&progress,||source.check())?)
         }else{None};
         let target=created.as_ref().map(|new|&new.folder).unwrap_or(&plan.folder);
         let outcome=(||->WpdResult<String>{
@@ -1164,7 +1281,7 @@ impl Browser{
         let count=plan.items.len();
         let mut confirmed=Vec::with_capacity(count);
         for (i,(reviewed,source)) in plan.items.iter().zip(locked.iter_mut()).enumerate(){
-            match write_device.copy_in(target,reviewed,source,&confirmed,plan.source_folder.as_ref(),created.as_ref(),&progress){
+            match write_device.copy_in(target,reviewed,source,&confirmed,plan.source_folder.as_ref(),created.as_ref(),&progress,||Ok(())){
                 Ok((status,stamp))=>{
                     confirmed.push(stamp);
                     progress.published()?;
@@ -1528,7 +1645,7 @@ impl DeviceDialog{
         let Some(r)=self.import_review.as_ref()else{return};
         let Some(item)=r.items.get(self.review_page)else{self.review_fitted=false;return};
         let count=r.items.len();
-        let title=if r.new_folder.is_some(){format!("Review new device folder · {} of {count}",self.review_page+1)}else if r.source_folder.is_some(){format!("Review folder files to device · {} of {count}",self.review_page+1)}
+        let title=if r.tree{format!("Review new device folder tree · {} of {count}",self.review_page+1)}else if r.new_folder.is_some(){format!("Review new device folder · {} of {count}",self.review_page+1)}else if r.source_folder.is_some(){format!("Review folder files to device · {} of {count}",self.review_page+1)}
             else if count>1{format!("Review copy to device · {} of {count}",self.review_page+1)}else{"Review copy to device".into()};
         c.text_fit(&title,Rect::new(20.0,14.0,w-40.0,34.0),Font::new(23.0,600),look::T1,Align::Start);
         let mut fields=Vec::new();
@@ -1536,7 +1653,7 @@ impl DeviceDialog{
         fields.extend([("Local source (kept unchanged)",item.source.display().to_string()),("Selected device / folder",r.trail.clone()),("Exact destination folder / new filename",if let Some(new)=&r.new_folder{format!("{} / {} / {}",r.folder,new,item.name)}else{format!("{} / {}",r.folder,item.name)})]);
         let font=Font::new(13.0,400);
         let warning="Device-side changes are not atomic; do not modify this folder during upload.";
-        let notice=if r.new_folder.is_some(){"Creates one new folder; no merge. Folder and verified files remain on stop."}else if r.source_folder.is_some(){"Copies all reviewed files into the current device folder; no subfolder created."}
+        let notice=if r.tree{"Creates a new folder tree; no merge. Folders and verified files stay on stop."}else if r.new_folder.is_some(){"Creates one new folder; no merge. Folder and verified files remain on stop."}else if r.source_folder.is_some(){"Copies all reviewed files into the current device folder; no subfolder created."}
             else if count>1{"Creates new objects only. Earlier verified uploads remain if a later file stops."}else{"Creates a new device object only. Name conflicts are refused."};
         let summary=if count>1{format!("{} bytes · {} total bytes · {} · primary data only",item.size,r.size,item.format.label())}
             else{format!("{} bytes · {} · primary data only",item.size,item.format.label())};
@@ -1795,6 +1912,39 @@ mod tests{
 
     fn catalog_folder(folder:&UploadFolder)->Entry{
         Entry{id:folder.id.clone(),name:folder.name.clone(),kind:ObjectKind::Folder,size:None,copy:None,folder:Some(folder.clone()),collision_names:Some(vec![folder.name.clone()])}
+    }
+
+    #[test]
+    fn uploaded_tree_children_must_match_both_confirmed_folders_and_files(){
+        let parent=reviewed_test_folder();
+        let child=UploadFolder{id:vec![902],parent:parent.id.clone(),persistent:vec![102],name:"Nested".into()};
+        let file=batch_stamp(1,"one.bin",3);
+        let mut catalog=flat_catalog(&[file.clone()]);
+        catalog.entries.push(catalog_folder(&child));
+        assert!(catalog.require_exact_tree_children(&parent,&[child.clone()],&[file.clone()]).is_ok());
+        assert!(catalog.require_exact_tree_children(&parent,&[],&[file.clone()]).is_err());
+        assert!(catalog.require_exact_tree_children(&parent,&[child.clone()],&[]).is_err());
+        catalog.entries[1].collision_names=Some(vec!["Renamed".into()]);
+        assert!(catalog.require_exact_tree_children(&parent,&[child],&[file]).is_err());
+    }
+
+    #[test]
+    fn uploaded_tree_rejects_reused_ids_across_different_parents(){
+        let parent=reviewed_test_folder();
+        let root=UploadFolder{id:vec![902],parent:parent.id.clone(),persistent:vec![102],name:"Album".into()};
+        let nested=UploadFolder{id:vec![903],parent:root.id.clone(),persistent:vec![103],name:"Nested".into()};
+        let mut tree=CreatedUploadTree::new(&parent);
+        tree.record_folder(PathBuf::new(),CreatedFolder{parent:parent.clone(),folder:root.clone()}).unwrap();
+        tree.record_folder(PathBuf::from("Nested"),CreatedFolder{parent:root.clone(),folder:nested.clone()}).unwrap();
+        assert_eq!(tree.folder_for(std::path::Path::new("Nested")).unwrap(),&nested);
+        let mut file=batch_stamp(1,"one.bin",3);file.parent=root.id.clone();
+        tree.record_file(&root,file.clone()).unwrap();
+        let mut duplicate=batch_stamp(2,"two.bin",2);duplicate.parent=nested.id.clone();duplicate.persistent=file.persistent.clone();
+        assert!(tree.record_file(&nested,duplicate).is_err());
+        let reused=UploadFolder{id:vec![1],parent:nested.id.clone(),persistent:vec![104],name:"Other".into()};
+        assert!(tree.record_folder(PathBuf::from("Nested").join("Other"),CreatedFolder{parent:nested.clone(),folder:reused}).is_err());
+        assert_eq!(tree.files.len(),1);
+        assert_eq!(tree.folders.len(),2);
     }
 
     #[test]
@@ -2067,7 +2217,7 @@ mod tests{
         let mut dialog=DeviceDialog::new();
         let first=ImportItemPreview{source:PathBuf::from("a.txt"),name:"a.txt".into(),size:1,format:ImportFormat::Text};
         let second=ImportItemPreview{source:PathBuf::from("b.bin"),name:"b.bin".into(),size:2,format:ImportFormat::Binary};
-        dialog.import_review=Some(ImportPreview{token:1,size:3,items:vec![first,second],folder:"Target".into(),trail:"Phone / Target".into(),source_folder:None,new_folder:None});
+        dialog.import_review=Some(ImportPreview{token:1,size:3,items:vec![first,second],folder:"Target".into(),trail:"Phone / Target".into(),source_folder:None,new_folder:None,tree:false});
         dialog.review_seen=vec![true,false];dialog.review_fitted=true;
         assert_eq!(dialog.review_count(),2);
         assert!(!dialog.review_ready());

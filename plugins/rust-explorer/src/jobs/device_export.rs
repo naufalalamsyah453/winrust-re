@@ -184,6 +184,7 @@ impl NewLocalTree{
     }
 }
 pub(crate) const MAX_TREE_DIRS:usize=8;
+pub(crate) const MAX_TREE_DEPTH:usize=3; // root plus three subfolder levels
 struct LocalDirectory{path:PathBuf,id:QueueDir,_locks:Vec<File>}
 pub(crate) struct LocalTree{_parent_locks:Vec<File>,dirs:Vec<LocalDirectory>}
 impl LocalTree{
@@ -452,6 +453,137 @@ impl ImportFolder{
     }
 }
 
+/// A bounded, whole local tree. Preserve every ordinary directory and
+/// file, never silently flatten, skip, merge or follow links.
+#[derive(Debug,Clone,PartialEq,Eq)]
+struct LocalChild{name:String,directory:bool}
+#[derive(Debug)]
+pub(crate) struct ImportTreeFolder{
+    pub(crate) relative:PathBuf,
+    path:PathBuf,
+    id:QueueDir,
+    children:Vec<LocalChild>,
+}
+#[derive(Debug)]
+pub(crate) struct ImportTree{
+    pub(crate) path:PathBuf,
+    pub(crate) name:String,
+    pub(crate) folders:Vec<ImportTreeFolder>,
+    pub(crate) size:u64,
+}
+impl ImportTree{
+    fn children(path:&Path)->Result<Vec<LocalChild>,String>{
+        let mut children=Vec::new();
+        let mut names=HashSet::new();
+        for entry in std::fs::read_dir(path).map_err(|e|format!("Cannot list source tree directory: {e}"))?{
+            let entry=entry.map_err(|e|format!("Incomplete source directory listing: {e}"))?;
+            if children.len()>=MAX_TREE_DIRS+MAX_TRANSFER_BATCH{return Err("Source directory has too many entries.".into())}
+            let name=entry.file_name().into_string().map_err(|_|"A source name cannot be reviewed.")?;
+            if !name.is_ascii()||!valid_leaf(&name){return Err("Tree transfer requires exact ordinary ASCII names.".into())}
+            let kind=entry.file_type().map_err(|e|format!("Cannot inspect source tree entry: {e}"))?;
+            if kind.is_symlink()||!kind.is_dir()&&(!kind.is_file()||!valid_import_name(&name)){
+                return Err("Source tree contains a link or unsupported item.".into())
+            }
+            // WPD providers may expose a shortened extensionless label.
+            // Refuse conflicts between any sibling full name or stem.
+            let key=name.to_ascii_lowercase();
+            let stem=Path::new(&key).file_stem().and_then(|n|n.to_str()).filter(|n|valid_leaf(n)).ok_or("Ambiguous source filename stem.")?;
+            if !names.insert(key.clone())||stem!=key.as_str()&&!names.insert(stem.to_owned()){
+                return Err("Source tree has conflicting sibling names or stems.".into())
+            }
+            children.push(LocalChild{name,directory:kind.is_dir()});
+        }
+        if children.is_empty(){return Err("Empty folders are not supported for tree upload.".into())}
+        children.sort_by(|a,b|a.name.cmp(&b.name));
+        Ok(children)
+    }
+    pub(crate) fn review(path:&Path)->Result<(Self,Vec<ImportSource>),String>{
+        let (_root_locks,root)=ImportFolder::lock_dir(path)?;
+        let name=path.file_name().and_then(|n|n.to_str()).filter(|n|n.is_ascii()&&valid_leaf(n)&&root.canonical.file_name().and_then(|n|n.to_str())==Some(*n))
+            .ok_or("Choose an exact ordinary ASCII folder name.")?.to_owned();
+        let mut tree=Self{path:path.to_owned(),name,folders:Vec::new(),size:0};
+        let mut items=Vec::new();
+        let mut folder_ids=HashSet::new();
+        let mut todo=vec![(path.to_owned(),PathBuf::new(),0usize)];
+        while let Some((path,relative,depth))=todo.pop(){
+            if tree.folders.len()>=MAX_TREE_DIRS||depth>MAX_TREE_DEPTH{return Err("Source tree exceeds eight folders or three subfolder levels.".into())}
+            let (_locks,id)=ImportFolder::lock_dir(&path)?;
+            let expected=if relative.as_os_str().is_empty(){root.canonical.clone()}else{root.canonical.join(&relative)};
+            if id.canonical!=expected||id.volume!=root.volume||!folder_ids.insert((id.volume,id.index)){
+                return Err("Source directory is aliased, repeated or changed.".into())
+            }
+            let children=Self::children(&path)?;
+            for child in &children{
+                let child_path=path.join(&child.name);
+                if child.directory{
+                    if depth>=MAX_TREE_DEPTH||tree.folders.len()+todo.len()+1>=MAX_TREE_DIRS{return Err("Source tree exceeds the directory or depth limit.".into())}
+                    todo.push((child_path,relative.join(&child.name),depth+1));
+                }else{
+                    if items.len()>=MAX_TRANSFER_BATCH{return Err("Select a tree with at most eight files.".into())}
+                    let item=ImportSource::review(&child_path)?;
+                    if item.parent!=id{return Err("Source file parent changed during tree review.".into())}
+                    items.push(item);
+                }
+            }
+            tree.folders.push(ImportTreeFolder{relative,path,id,children});
+        }
+        tree.size=tree.validate_sources(&items)?;
+        tree.check()?;
+        Ok((tree,items))
+    }
+    fn validate_sources(&self,items:&[ImportSource])->Result<u64,String>{
+        if items.is_empty()||items.len()>MAX_TRANSFER_BATCH{return Err("Tree upload requires one to eight files.".into())}
+        let expected:HashSet<PathBuf>=self.folders.iter().flat_map(|dir|dir.children.iter().filter(|child|!child.directory).map(move |child|dir.path.join(&child.name))).collect();
+        if expected.len()!=items.len(){return Err("The reviewed tree file count changed.".into())}
+        let mut paths=HashSet::new();
+        let mut ids=HashSet::new();
+        let mut total=0u64;
+        for item in items{
+            if !expected.contains(&item.path)||!paths.insert(item.path.clone())||!ids.insert((item.stamp.volume,item.stamp.index))
+                ||item.path.file_name().and_then(|n|n.to_str())!=Some(item.name.as_str())||!valid_import_name(&item.name)
+                ||item.size!=item.stamp.size||item.size>MAX_IMPORT_DATA{
+                return Err("Tree file is duplicated, unsupported or changed.".into())
+            }
+            let parent=self.folders.iter().find(|dir|item.path.parent()==Some(dir.path.as_path())).ok_or("Missing reviewed tree file parent.")?;
+            if item.parent!=parent.id{return Err("Tree file parent identity changed.".into())}
+            total=total.checked_add(item.size).filter(|n|*n<=MAX_BATCH_BYTES).ok_or("Source tree exceeds 32 GiB.")?;
+        }
+        Ok(total)
+    }
+    pub(crate) fn relative_file(&self,source:&ImportSource)->Result<PathBuf,String>{
+        let relative=source.path.strip_prefix(&self.path).map_err(|_|"Reviewed source is outside the tree.")?;
+        if !valid_relative(relative){return Err("Source tree relative path is unsafe.".into())}
+        Ok(relative.to_owned())
+    }
+    pub(crate) fn check(&self)->Result<(),String>{
+        for dir in &self.folders{
+            let (_locks,id)=ImportFolder::lock_dir(&dir.path)?;
+            if id!=dir.id||Self::children(&dir.path)?!=dir.children{
+                return Err(format!("The reviewed source tree changed at {}. Review again.",dir.path.display()))
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn lock_all(&self,items:&[ImportSource],mut checkpoint:impl FnMut()->Result<(),String>)->Result<(Vec<File>,Vec<LockedImport>),String>{
+        if self.validate_sources(items)?!=self.size{return Err("Reviewed tree size changed.".into())}
+        let mut dirs=Vec::new();
+        for dir in &self.folders{
+            checkpoint()?;
+            let (locks,id)=ImportFolder::lock_dir(&dir.path)?;
+            if id!=dir.id{return Err("Reviewed local tree directory changed.".into())}
+            dirs.extend(locks);
+        }
+        let mut files=Vec::with_capacity(items.len());
+        for source in items{
+            checkpoint()?;
+            files.push(source.begin().map_err(|e|format!("{}: {e}",source.path.display()))?);
+        }
+        self.check()?;
+        checkpoint()?;
+        Ok((dirs,files))
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -509,6 +641,59 @@ mod tests{
         assert!(reviewed.root.is_dir());
         assert!(!reviewed.root.join("Nested").exists());
         assert_eq!(fs::read_dir(&reviewed.root).unwrap().count(),0);
+    }
+
+    #[test]
+    fn nested_upload_reviews_all_paths_and_locks_whole_source_tree(){
+        let dir=Scratch::new();
+        fs::create_dir(dir.0.join("Nested")).unwrap();
+        fs::write(dir.0.join("top.txt"),b"abc").unwrap();
+        fs::write(dir.0.join("Nested").join("child.bin"),b"defg").unwrap();
+        let (tree,items)=ImportTree::review(&dir.0).unwrap();
+        assert_eq!(tree.size,7);
+        assert_eq!(tree.folders.len(),2);
+        assert_eq!(items.len(),2);
+        assert!(items.iter().any(|item|tree.relative_file(item).unwrap()==PathBuf::from("Nested").join("child.bin")));
+        assert!(items.iter().any(|item|tree.relative_file(item).unwrap()==PathBuf::from("top.txt")));
+        let (_dirs,locked)=tree.lock_all(&items,||Ok(())).unwrap();
+        assert_eq!(locked.len(),2);
+        assert!(fs::write(dir.0.join("Nested").join("child.bin"),b"changed").is_err());
+        tree.check().unwrap();
+        fs::write(dir.0.join("Nested").join("extra.txt"),b"new").unwrap();
+        assert!(tree.check().is_err());
+    }
+
+    #[test]
+    fn nested_upload_refuses_empty_unsupported_sibling_stems_and_hardlink_identity(){
+        let dir=Scratch::new();
+        let nested=dir.0.join("Nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(dir.0.join("top.txt"),b"one").unwrap();
+        assert!(ImportTree::review(&dir.0).is_err());
+        fs::write(nested.join("child.exe"),b"unsupported").unwrap();
+        assert!(ImportTree::review(&dir.0).is_err());
+        fs::remove_file(nested.join("child.exe")).unwrap();
+        fs::write(nested.join("child.bin"),b"two").unwrap();
+        assert!(ImportTree::review(&dir.0).is_ok());
+        fs::write(dir.0.join("Nested.txt"),b"collision").unwrap();
+        assert!(ImportTree::review(&dir.0).is_err());
+        fs::remove_file(dir.0.join("Nested.txt")).unwrap();
+        fs::hard_link(dir.0.join("top.txt"),nested.join("alias.txt")).unwrap();
+        assert!(ImportTree::review(&dir.0).is_err());
+    }
+
+    #[test]
+    fn nested_upload_refuses_excess_depth_and_stale_source_before_locking(){
+        let dir=Scratch::new();
+        fs::create_dir(dir.0.join("Nested")).unwrap();
+        fs::write(dir.0.join("Nested").join("child.bin"),b"data").unwrap();
+        let (tree,items)=ImportTree::review(&dir.0).unwrap();
+        fs::write(dir.0.join("extra.txt"),b"new").unwrap();
+        assert!(tree.lock_all(&items,||Ok(())).is_err());
+        let mut path=dir.0.join("Nested");
+        for i in 0..3{path=path.join(format!("deep{i}"));fs::create_dir(&path).unwrap();}
+        fs::write(path.join("child.bin"),b"data").unwrap();
+        assert!(ImportTree::review(&dir.0).is_err());
     }
 
     #[test]
