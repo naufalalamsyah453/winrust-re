@@ -42,6 +42,10 @@
 > [!IMPORTANT]
 > Development is on [`dev-full-roadmap`](https://github.com/naufalalamsyah453/winrust-re/tree/dev-full-roadmap) ([v0.8.35 PR #1 — merged](https://github.com/naufalalamsyah453/winrust-re/pull/1); v0.8.36 continues in [draft PR #2](https://github.com/naufalalamsyah453/winrust-re/pull/2)). v0.8.35 was published by the owner's decision with P0 acceptance incomplete (see [the v0.8.35 decision and carry-over](#v0835-release-decision-and-carry-over-to-v0836-19-dec-2026)). Implemented below means source on the development branch, not completed acceptance testing. **v0.8.36 — consolidated bounded P0 release. The final versioned commit uses one main CI run; the existing build/tests must pass before signed publication. On 20 Dec 2026 the owner moved all manual Windows/device/network acceptance to after v0.8.36 publication; it is not a pre-release blocker and must remain recorded as unverified.** P1–P3 are later development milestones and do not block v0.8.36. Keep the signed updater version numeric; the release title may describe the milestone. UAC consent/credential prompts remain native Windows.
 
+### Snap Assist and tiling (development branch)
+
+Open **Bar settings → Windows → Arranging**. Turn on **Snap Assist** to choose a second window after dragging the first to a side. Escape dismisses the list. **Tile the windows** arranges eligible windows separately on each display using Auto, Columns, Rows or Grid. To change **Ctrl+Alt+W**, select **Tiling shortcut** and press a letter other than T. Delete disables the shortcut. The shortcut uses left Alt so AltGr remains available.
+
 ### Custom Start button icon (development branch)
 
 Open **Bar settings → Bar layout → Buttons on the bar → Start button icon**. Choose an image (PNG, ICO, JPG or BMP up to 8 MiB), review both sizes and select **Apply**. A transparent square PNG works well. The bar keeps a 96 × 96 copy per user, with aspect ratio preserved. Moving the original file does not affect the button. **Restore default → Apply** brings back the themed logo. Cancel discards the preview.

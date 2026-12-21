@@ -1342,7 +1342,11 @@ Run one CI at a time; preserve the acceptance matrix below.
 ## P1 — settings and desktop shell (after v0.8.36)
 - [ ] Third-party Windows notifications (supported identity/permission path).
 - [ ] Emoji/GIF input picker, hotkey.
-- [ ] Snap Assist and tiling settings, custom shortcuts.
+- [ ] Snap Assist and tiling settings, custom shortcuts. Implemented in the development branch. Windows CI and post-release desktop acceptance are tracked separately.
+  - Bar settings → Windows → Arranging. Edge snapping defaults on. Snap Assist defaults off. Enable it to pick a second eligible window from the same monitor after a left/right drag. Escape or dismissal leaves the second window alone. Windows' own snapping settings remain independent.
+  - Auto uses Windows tiling per monitor. Columns, Rows and Grid use the monitor work area and visible frame offsets. Fixed-size, hidden, hung, cloaked and minimized windows are excluded. Applications can enforce minimum sizes.
+  - Tiling shortcut uses Ctrl + left Alt + a letter. Select the row and press A–Z (except T for Terminal), Delete to disable or Escape to cancel. W is the default. Avoid chords already in use by other applications.
+  - After release, verify drag and dismissal, selecting a companion, changing or closing the source while the menu is open, mixed-DPI monitors, maximized windows, shortcut persistence, AltGr and reset.
 - [ ] Touchpad/gestures, accounts, accessibility.
 - [ ] Default-app coverage within Windows' association protections.
 - UAC is intentionally out of scope for UI replacement by user decision:

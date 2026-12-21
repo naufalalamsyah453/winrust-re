@@ -30,8 +30,8 @@ pub(crate) unsafe fn run_box() {
 
 /// Alt+Space is down (the hook swallowed it): its key repeat must not toggle the panel again.
 static ALT_SPACE_HELD: AtomicBool = AtomicBool::new(false);
-/// Ctrl+Alt+W / Ctrl+Alt+T was taken: its key repeat must not tile or open a terminal again, and its release is swallowed too.
-static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+/// The configured tiling or terminal shortcut was taken: its key repeat must not tile or open a terminal again, and its release is swallowed too.
+static TILE_KEY_DOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TERM_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// What the hook's Ctrl+Alt keys ask the bar for: the `wp` of `TILE_WINDOWS`.
@@ -41,12 +41,16 @@ pub(crate) const CTRL_ALT_T: WPARAM = 1;
 /// The bar's Ctrl+Alt key that `vk` is with these modifiers down, None for any other. Only with the left Alt: AltGr reaches Windows as
 /// Ctrl + right Alt, and AltGr+W types "|" on a Hungarian keyboard.
 fn ctrl_alt_key(vk: u32, ctrl: bool, left_alt: bool, shift: bool, win: bool) -> Option<WPARAM> {
+    configured_key(vk,ctrl,left_alt,shift,win,arrange::shortcut())
+}
+
+fn configured_key(vk:u32,ctrl:bool,left_alt:bool,shift:bool,win:bool,tile:u32) -> Option<WPARAM> {
     if !ctrl || !left_alt || shift || win {
         return None;
     }
     match vk {
         0x54 => Some(CTRL_ALT_T), // T
-        0x57 => Some(CTRL_ALT_W), // W
+        k if tile != 0 && k == tile => Some(CTRL_ALT_W),
         _ => None,
     }
 }
@@ -74,15 +78,16 @@ fn desk_key(vk: u32, shift: bool) -> Option<WPARAM> {
     }
 }
 
-/// `TILE_WINDOWS`: Ctrl+Alt+W tiles the windows like the gear menu. Ctrl+Alt+T opens WinRust's terminal in the home folder, as the bar's
-/// menu does, and tiles as it did before the terminal existed when that is not installed.
+/// Keep the old terminal fallback only with the original tiling shortcut.
 pub(crate) unsafe fn ctrl_alt(wp: WPARAM) {
     if wp == CTRL_ALT_T && terminal_exe().is_some() {
         // the key went to the hook, not to the window in front, so the bar may not be allowed to bring the new window up by itself
         AllowSetForegroundWindow(ASFW_ANY);
         open_terminal(None);
-    } else {
+    } else if wp == CTRL_ALT_W || (wp == CTRL_ALT_T && arrange::shortcut() == b'W' as u32) {
         tile_windows();
+    } else if wp == CTRL_ALT_T {
+        say("WinRust Terminal is not installed.");
     }
 }
 
@@ -117,16 +122,23 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Win+Shift+S is our own screenshot picker (also under Explorer); without explorer nobody opens the screen
             // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
-            // Ctrl+Alt+T opens the terminal (as on Linux) and Ctrl+Alt+W runs the gear menu's tiling, each once per key press
-            if k.vkCode == b'T' as u32 || k.vkCode == b'W' as u32 {
-                let taken = if k.vkCode == b'T' as u32 { &TERM_KEY_DOWN } else { &TILE_KEY_DOWN };
+            // Keep the swallowed key until its own release even if the shortcut changes.
+            let vk = k.vkCode;
+            let terminal = vk == b'T' as u32;
+            let tile_down = TILE_KEY_DOWN.load(Relaxed);
+            if terminal || (vk != 0 && (vk == arrange::shortcut() || vk == tile_down)) {
                 if !down0 {
-                    if taken.swap(false, Relaxed) { return 1; }
-                } else if let Some(wp) = ctrl_alt_key(k.vkCode, held(VK_CONTROL), held(VK_LMENU), held(VK_SHIFT), held(VK_LWIN) || held(VK_RWIN)) {
-                    if !taken.swap(true, Relaxed) {
-                        PostMessageW(BAR.load(Relaxed) as HWND, TILE_WINDOWS, wp, 0);
-                    }
+                    if terminal && TERM_KEY_DOWN.swap(false,Relaxed) { return 1; }
+                    if !terminal && vk == tile_down { TILE_KEY_DOWN.store(0,Relaxed); return 1; }
+                } else if (terminal && TERM_KEY_DOWN.load(Relaxed)) || vk == tile_down {
                     return 1;
+                } else if !held(VK_RMENU) && (terminal || tile_down == 0) {
+                    if let Some(wp) = ctrl_alt_key(vk,held(VK_CONTROL),held(VK_LMENU),held(VK_SHIFT),held(VK_LWIN)||held(VK_RWIN)) {
+                        if PostMessageW(BAR.load(Relaxed) as HWND,TILE_WINDOWS,wp,0) != 0 {
+                            if terminal { TERM_KEY_DOWN.store(true,Relaxed); } else { TILE_KEY_DOWN.store(vk,Relaxed); }
+                            return 1;
+                        }
+                    }
                 }
             }
             let snip_key = !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_SNAPSHOT as u32;
@@ -320,6 +332,15 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remapped_tiling_leaves_the_old_chord_and_altgr_alone() {
+        assert_eq!(configured_key(71,true,true,false,false,71),Some(CTRL_ALT_W));
+        assert_eq!(configured_key(87,true,true,false,false,71),None);
+        assert_eq!(configured_key(71,true,false,false,false,71),None);
+        assert_eq!(configured_key(87,true,true,false,false,0),None);
+        assert_eq!(configured_key(84,true,true,false,false,0),Some(CTRL_ALT_T));
+    }
 
     #[test]
     fn ctrl_alt_t_is_the_terminal_and_ctrl_alt_w_the_tiling() {

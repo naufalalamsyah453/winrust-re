@@ -23,18 +23,9 @@ unsafe fn win_num(n: usize) {
     }
 }
 
-/// Puts the open, not minimized windows side by side in the work area.
+/// Tile only eligible windows on their own monitor.
 pub(crate) unsafe fn tile_windows() {
-    let wins: Vec<HWND> = BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).filter(|&w| IsIconic(w) == 0).collect());
-    if wins.is_empty() {
-        return;
-    }
-    let mut wa: RECT = zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
-    for &w in &wins {
-        ShowWindow(w, SW_RESTORE); // a maximized window ignores tiling
-    }
-    TileWindows(null_mut(), MDITILE_VERTICAL, &wa, wins.len() as u32, wins.as_ptr());
+    arrange::tile();
 }
 
 unsafe fn click(h: i32, left: bool, mid: bool) {

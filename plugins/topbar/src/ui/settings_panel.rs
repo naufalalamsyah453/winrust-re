@@ -94,6 +94,10 @@ const GO_TEMPLATES: i32 = 31;
 const GO_LANG: i32 = 32;
 const GO_LAYOUT: i32 = 33;
 const TILE: i32 = 34;
+const EDGE_SNAP: i32 = 1060;
+const ASSIST: i32 = 1061;
+const TILE_KEY: i32 = 1062;
+const TILE_MODE: i32 = 1070;
 const GO_WIDGETS: i32 = 35;
 const GO_UPD: i32 = 36;
 const GO_RESET: i32 = 37;
@@ -482,6 +486,7 @@ pub struct SettingsPanel {
     /// The "Follow Windows" rows of the templates page.
     follow: style::Follow,
     tiled: bool,
+    choosing_key: bool,
     upd: Upd,
     /// What is typed in the search field of the main page.
     query: String,
@@ -511,6 +516,7 @@ impl SettingsPanel {
             themes,
             follow: style::follow(),
             tiled: false,
+            choosing_key: false,
             upd: Upd::Idle,
             query: String::new(),
             items: Vec::new(),
@@ -923,7 +929,14 @@ impl SettingsPanel {
                 },
             ],
         };
-        let tile = Row { val: Val::Text("Ctrl+Alt+W".to_string()), check: self.tiled, ..Row::new(TILE_ICON, t!("Разложить окна плиткой", "Tile the windows", ja: "ウィンドウを並べて表示", pt: "Lado a lado", zh: "平铺窗口")) };
+        let shortcut = crate::arrange::label();
+        let edge = !crate::arrange::enabled(crate::arrange::NO_EDGES);
+        let key = Row {
+            val: Val::Text(if self.choosing_key { "Press a letter".into() } else { shortcut.clone() }),
+            sub: if self.choosing_key { "Esc cancels · Delete disables · T is reserved" } else { "Ctrl + left Alt + letter" },
+            ..Row::new(TILE_ICON,"Tiling shortcut")
+        };
+        let tile = Row { val: Val::Text(shortcut), check: self.tiled, ..Row::new(TILE_ICON, t!("Разложить окна плиткой", "Tile the windows", ja: "ウィンドウを並べて表示", pt: "Lado a lado", zh: "平铺窗口")) };
         let windows = Cat {
             page: Page::Windows,
             go: GO_WINDOWS,
@@ -935,7 +948,10 @@ impl SettingsPanel {
             groups: vec![
                 Grp {
                     title: t!("Расстановка", "Arranging", ja: "配置", pt: "Organização", zh: "排列"),
-                    rows: vec![sw(BEHAVIOR + 4, t!("Окна прилипают к краям и друг к другу", "Windows stick to edges and each other", ja: "ウィンドウを端やほかのウィンドウに吸着", pt: "Janelas grudam nas bordas e umas nas outras", zh: "窗口吸附到屏幕边缘和其他窗口"), "", crate::stick()), R::Link(TILE, tile)],
+                    rows: vec![sw(BEHAVIOR + 4, t!("Окна прилипают к краям и друг к другу", "Windows stick to edges and each other", ja: "ウィンドウを端やほかのウィンドウに吸着", pt: "Janelas grudam nas bordas e umas nas outras", zh: "窗口吸附到屏幕边缘和其他窗口"), "", crate::stick()), sw(EDGE_SNAP,"Snap at screen edges","Drag to a side for half or to the top to maximize",edge),
+                        sw(if edge { ASSIST } else { 0 },"Snap Assist","Suggest a window for the other half",edge && crate::arrange::enabled(crate::arrange::ASSIST)),
+                        R::Seg { base:TILE_MODE,label:"Tiling layout",opts:vec!["Auto","Columns","Rows","Grid"],cur:crate::arrange::layout() },
+                        R::Link(TILE_KEY,key), R::Link(TILE, tile)],
                 },
                 Grp {
                     title: "Alt+Tab",
@@ -1436,6 +1452,20 @@ impl Content for SettingsPanel {
     }
 
     fn key(&mut self, vk: u32, _cx: &mut Cx) -> bool {
+        if self.choosing_key {
+            let act = self.info.act;
+            match vk {
+                0x1b => self.choosing_key = false,
+                84 => _cx.run(move || act(Act::Say("Ctrl+Alt+T is reserved for Terminal."))),
+                65..=90 | 0x2e => {
+                    if crate::arrange::set_key(if vk == 0x2e { 0 } else { vk }) {
+                        self.choosing_key = false;
+                    } else { _cx.run(move || act(Act::Say("Could not save the shortcut."))); }
+                }
+                _ => {}
+            }
+            return true;
+        }
         let max = (self.content_height - self.size.1).max(0.0);
         if max <= 0.0 { return false; }
         self.scroll = match vk { 0x21 => self.scroll - self.size.1 * 0.8, 0x22 => self.scroll + self.size.1 * 0.8, 0x24 => 0.0, 0x23 => max, _ => return false }.clamp(0.0, max);
@@ -1447,7 +1477,22 @@ impl Content for SettingsPanel {
             return;
         }
         let act = self.info.act;
+        if id != TILE_KEY { self.choosing_key = false; }
         match id {
+            EDGE_SNAP | ASSIST => {
+                if !crate::arrange::toggle(if id == EDGE_SNAP { crate::arrange::NO_EDGES } else { crate::arrange::ASSIST }) {
+                    cx.run(move || act(Act::Say("Could not save snapping settings.")));
+                }
+            }
+            i if (TILE_MODE..TILE_MODE+4).contains(&i) => {
+                if !crate::arrange::set_layout((i-TILE_MODE) as u32) {
+                    cx.run(move || act(Act::Say("Could not save the layout.")));
+                }
+            }
+            TILE_KEY => {
+                if self.page != Page::Windows { self.go(Page::Windows,true); }
+                self.choosing_key = !self.choosing_key;
+            }
             BACK => self.go(if self.page == Page::Reset { Page::Help } else if self.page == Page::Buttons { Page::Layout } else { Page::Main }, false),
             CLEAR => self.query.clear(),
             i if (THEME..THEME + 3).contains(&i) => {
@@ -1626,6 +1671,7 @@ impl Content for SettingsPanel {
             CANCEL => self.go(Page::Help, false),
             YES => {
                 style::reset_all();
+                if !crate::arrange::reset() { cx.run(move || act(Act::Say("Could not reset window layout."))); }
                 if !crate::start_icon::save(None) { cx.run(move || act(Act::Say("Could not reset the Start icon."))); }
                 super::qs_order::reset(); // the quick settings tiles go back to the design's order too
                 crate::reset_shown(); // the tray icons kept on the bar: none
