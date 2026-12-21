@@ -2072,3 +2072,26 @@ fn network_drive_action_is_disconnect_not_eject(){
     assert_eq!(t.calls(),[r#"DisconnectDrive("Z:\\")"#]);
     assert_eq!(t.toasts.last().map(String::as_str),Some("Checking network drive mapping…"));
 }
+
+#[test]
+fn dragging_a_box_selects_rows_and_is_neither_a_click_nor_a_file_drag() {
+    let mut t = T::new("folder");
+    t.fm.list.sel.clear();
+    t.fm.heads.clear();
+    t.fm.geo.list = winrust_ui::gfx::Rect::new(200.0, 100.0, 700.0, 500.0);
+    assert!(t.fm.rows.len() >= 3);
+    t.calls();
+    let mut cx = t.cx(false);
+    // from the margin at the left of the rows, down into the second one
+    t.fm.down(ID_LIST, Button::Left, 202.0, 106.0, &mut cx);
+    t.fm.drag(ID_LIST, 400.0, 100.0 + 4.0 + 37.0 + 5.0, &mut cx);
+    assert!(t.fm.band.is_some());
+    assert_eq!(t.fm.list.sel.iter().copied().collect::<Vec<_>>(), [0, 1]);
+    t.fm.release(ID_LIST, &mut cx);
+    t.fm.click(ID_LIST, Button::Left, 400.0, 146.0, &mut cx);
+    t.settle(cx);
+    assert!(t.fm.band.is_none());
+    assert_eq!(t.fm.list.sel.len(), 2, "the release keeps the selection");
+    assert!(!t.fm.dragging);
+    assert!(!t.calls().iter().any(|c| c.starts_with("Drag")), "no file drag");
+}

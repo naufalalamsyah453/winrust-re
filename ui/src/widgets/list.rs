@@ -282,6 +282,21 @@ fn grouped_y(i: usize, heads: &[Heading], pitch: f32, head_pitch: f32) -> f32 {
     i as f32 * pitch + k as f32 * head_pitch
 }
 
+/// Where row `i` of a list (grouped or not) is in its content, `x` from the left of a list `width` wide.
+#[must_use]
+pub fn row_box(i: usize, width: f32, heads: &[Heading], row_h: f32, head_h: f32, look: &ListLook) -> Rect {
+    let y = look.top + grouped_y(i, heads, row_h + look.gap, head_h + look.gap);
+    Rect::new(look.inset, y, width - 2.0 * look.inset, row_h)
+}
+
+/// Where tile `i` of a grid of `cols` tiles to a line is in its content.
+#[must_use]
+pub fn tile_box(i: usize, cols: usize, width: f32, cell_h: f32, look: &ListLook) -> Rect {
+    let cols = cols.max(1);
+    let w = (width - 2.0 * look.inset - (cols - 1) as f32 * look.gap) / cols as f32;
+    Rect::new(look.inset + (i % cols) as f32 * (w + look.gap), look.top + (i / cols) as f32 * (cell_h + look.gap), w, cell_h)
+}
+
 /// The height of the content of a grouped list of `n` rows.
 #[must_use]
 pub fn grouped_content(n: usize, heads: &[Heading], row_h: f32, head_h: f32, look: &ListLook) -> f32 {

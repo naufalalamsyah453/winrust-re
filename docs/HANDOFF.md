@@ -16,6 +16,8 @@ Kerjakan langsung sampai satu paket perubahan lengkap. Jalankan tes lokal yang t
 
 Bagian ini menggantikan catatan di bawah bila berbeda.
 
+- Rubber band (seret kotak untuk memilih) di Rust Explorer mode List dan Icons, serta di picker bersama saat multiselect diizinkan. Ctrl membalik pilihan, Shift menambah, Esc membatalkan. Di mode List, seret dari sebelah kanan kolom nama pada file yang belum dipilih menggambar kotak; seret dari nama tetap memindahkan file. Picker hanya memilih file pada halaman yang tampil. Belum diuji di desktop.
+
 - Multiselect: bila dialog Open asal mengizinkan beberapa file (dibaca lewat UI Automation pada tampilan file), picker pendamping juga mengizinkan Ctrl-click sampai 64 file dan mengisi path berkutip ke kotak nama file. Jika tidak terbaca, tetap satu file. Tes CI memakai dialog Windows asli; aplikasi nyata (Firefox, Chrome, Edge, Office) belum diuji di desktop.
 
 - File picker: dialog dikenali dari strukturnya (judul apa pun atau bahasa apa pun), nama awal dan filter mengikuti dialog asal, picker muncul di atas dialog asal, ada Back, kolom ukuran dan tanggal, serta urutan. Konfirmasi akhir tetap di aplikasi asal. Belum: aplikasi elevated, dialog non-Windows.

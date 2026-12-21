@@ -3,6 +3,7 @@
 //! opt-in destination pickers can explicitly review and create one folder.
 use std::{
     fs, io,
+    collections::BTreeSet,
     path::{Component, Path, PathBuf, Prefix},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -10,11 +11,12 @@ use crate::{
     anim::now_ms,
     frame::{Button, Cx, Frame, Id, Mods},
     gfx::{Align, Canvas, Font, Rect},
-    widgets::{button::{button, Kind}, field, field_model::{Ev, TextField}, look},
+    widgets::{band::Band, button::{button, Kind}, field, list_model::drag_threshold, field_model::{Ev, TextField}, look},
 };
 
 use super::explorer::{self as ex, IconKind, DriveKind, Special};
 
+const BACKDROP: Id = 226;
 const SIDE_PREV: Id = 301;
 const SIDE_NEXT: Id = 302;
 const PLACE: Id = 310;
@@ -248,6 +250,14 @@ pub struct Picker {
     going_back: bool,
     sort: SortBy,
     descending: bool,
+    /// Where the rows of this page were drawn, and from which x a drag on a row draws a box.
+    list_area: Rect,
+    band_edge: f32,
+    /// A press that a drag turns into a rubber band: where, with Ctrl, with Shift, and the selection then.
+    band_from: Option<(f32, f32, bool, bool, Vec<usize>)>,
+    band: Option<Band>,
+    /// The press became a rubber band: its release is no click.
+    banded: bool,
 }
 impl Picker {
     pub fn new(mode: Mode, near: Option<&Path>, suggested: Option<&Path>, cx: &mut Cx) -> Self {
@@ -264,7 +274,7 @@ impl Picker {
         Self { places: Vec::new(), side_page: 0, side_pages: 1, places_rx: None, mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
             filter_name: "Text (*.txt)".into(), title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }.into(), default_ext: "txt".into(), extensions: vec!["txt".into()], compat_groups: None, compat_index: 0, compat_extension: String::new(), multiple: true, max_selection: MAX_SELECTION,
-            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false,history:Vec::new(),going_back:false,sort:SortBy::Name,descending:false }
+            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false,history:Vec::new(),going_back:false,sort:SortBy::Name,descending:false,list_area:Rect::new(0.0,0.0,0.0,0.0),band_edge:f32::MAX,band_from:None,band:None,banded:false }
     }
     /// Deterministic, in-memory picture picker for renderers and demo models.
     /// Never starts a scan or checks files on the machine, even when navigating.
@@ -367,7 +377,7 @@ impl Picker {
         }
         self.address.set_text(&dir.to_string_lossy());
         self.ready = false;
-        self.chosen.clear(); self.entries.clear(); self.visible.clear(); self.page = 0;
+        self.chosen.clear(); self.entries.clear(); self.visible.clear(); self.page = 0; self.drop_band();
         self.error.clear(); self.truncated = false;
         if self.mode == Mode::Open { self.name.set_text(""); }
         let (tx, rx) = mpsc::channel();
@@ -434,6 +444,7 @@ impl Picker {
             (e.dir || (self.mode != Mode::Folder && (!self.txt || Path::new(&e.name).extension().is_some_and(|ext|self.extensions.iter().any(|n|ext.eq_ignore_ascii_case(n)))))).then_some(i)).collect();
         self.chosen.clear();
         self.page = 0;
+        self.drop_band();
     }
     fn pages(&self) -> usize { self.visible.len().div_ceil(self.rows.max(1)).max(1) }
     fn select(&mut self, i: usize, ctrl: bool, cx: &mut Cx) {
@@ -513,13 +524,55 @@ impl Picker {
         if self.folder_active(){return if id==FOLDER_NAME&&self.folder_review.is_none()&&self.folder_capture.is_none()&&self.folder_create.is_none(){self.folder_name.as_mut()}else{None}}
         match id { ADDRESS => Some(&mut self.address), NAME if self.mode != Mode::Folder => Some(&mut self.name), _ => None }
     }
+    fn drop_band(&mut self) { self.band_from = None; self.band = None; }
+    fn band_to(&mut self, x: f32, y: f32) {
+        if let Some(band) = self.band.as_mut() {
+            band.moved(x, y);
+        } else if let Some((px, py, ctrl, shift, before)) = &self.band_from {
+            if !drag_threshold(x - px, y - py) { return }
+            let start = self.page * self.rows;
+            let on_page: BTreeSet<usize> = self.visible.iter().skip(start).take(self.rows).enumerate()
+                .filter_map(|(k, i)| before.contains(i).then_some(k)).collect();
+            self.band = Some(Band::new(self.list_area, 0.0, (*px, *py), (x, y), &on_page, *ctrl, *shift));
+            self.banded = true;
+        }
+        self.band_select();
+    }
+    /// What the box covers on this page. Ctrl and Shift keep what was picked on other pages; folders are never picked.
+    fn band_select(&mut self) {
+        let (Some(band), Some((_, _, ctrl, shift, before))) = (&self.band, &self.band_from) else { return };
+        let page: Vec<usize> = self.visible.iter().skip(self.page * self.rows).take(self.rows).copied().collect();
+        let width = self.list_area.w;
+        let covered = band.select(self.list_area, 0.0, page.len(), |k| Rect::new(4.0, k as f32 * 26.0, width - 8.0, 25.0));
+        let mut chosen: Vec<usize> = if *ctrl || *shift { before.iter().copied().filter(|i| !page.contains(i)).collect() } else { Vec::new() };
+        chosen.extend(covered.iter().map(|&k| page[k]).filter(|&i| !self.entries[i].dir));
+        self.error = if chosen.len() > self.max_selection { format!("Select at most {} files.", self.max_selection) } else { String::new() };
+        chosen.truncate(self.max_selection);
+        self.chosen = chosen;
+        if self.chosen.len() == 1 { self.name.set_text(&self.entries[self.chosen[0]].name.to_string_lossy()); }
+        else { self.name.set_text(""); }
+    }
     pub fn down(&mut self, id: Id, x: f32, cx: &mut Cx) {
+        self.drop_band();
+        self.banded = false;
+        if self.mode == Mode::Open && self.multiple && !self.folder_active() {
+            let row = id >= FIRST && (id - FIRST) < self.rows as Id;
+            if let Some((_, y)) = cx.pointer {
+                if self.list_area.contains(x, y) && (id == BACKDROP || row && x >= self.band_edge) {
+                    self.band_from = Some((x, y, cx.mods.ctrl, cx.mods.shift, self.chosen.clone()));
+                }
+            }
+        }
         if let Some(f) = self.field(id) { f.mouse_down(x, cx.mods.shift, now_ms()); cx.invalidate(); }
     }
     pub fn drag(&mut self, id: Id, x: f32, cx: &mut Cx) {
+        if self.band_from.is_some() {
+            if let Some((_, y)) = cx.pointer { self.band_to(x, y); cx.invalidate(); }
+            return;
+        }
         if let Some(f) = self.field(id) { f.mouse_drag(x, now_ms()); cx.invalidate(); }
     }
-    pub fn release(&mut self, id: Id) { if let Some(f) = self.field(id) { f.mouse_up(); } }
+    pub fn release(&mut self, id: Id) { self.drop_band(); if let Some(f) = self.field(id) { f.mouse_up(); } }
     pub fn text(&mut self, value: &str, cx: &mut Cx) {
         if let Some(id) = cx.focus {
             if let Some(f) = self.field(id) { field::text(f, value, now_ms()); }
@@ -529,6 +582,7 @@ impl Picker {
     }
     pub fn click(&mut self, id: Id, b: Button, cx: &mut Cx) -> Option<Choice> {
         if b != Button::Left { return None; }
+        if self.banded && (id == BACKDROP || id >= FIRST && (id - FIRST) < self.rows as Id) { return None; }
         if self.folder_active(){
             match id{FOLDER_CANCEL=>self.cancel_folder(cx),FOLDER_REVIEW if self.folder_review.is_none()=>self.review_folder(cx),FOLDER_CREATE=>self.create_folder(cx),_=>{}}
             return None
@@ -589,6 +643,13 @@ impl Picker {
             if self.folder_capture.is_some()||self.folder_create.is_some(){return (true,None)}
             return (false,None)
         }
+        if vk == 0x1b && self.band.is_some() {
+            if let Some((.., before)) = self.band_from.take() { self.chosen = before; }
+            self.band = None;
+            cx.invalidate();
+            return (true, None);
+        }
+        self.banded = false;
         if vk == 0x1b { return (true, Some(Choice::Cancel)); }
         if let Some(id) = cx.focus {
             if let Some(f) = self.field(id) {
@@ -606,6 +667,7 @@ impl Picker {
     }
     pub fn wheel(&mut self, dy: f32, cx: &mut Cx) {
         if self.folder_active(){return}
+        self.drop_band();
         if dy > 0.0 { self.page = self.page.saturating_sub(1); }
         if dy < 0.0 { self.page = (self.page + 1).min(self.pages() - 1); }
         cx.invalidate();
@@ -733,6 +795,9 @@ impl Picker {
             let message = if self.loading() { "Reading folder…" } else if !self.ready { "Folder unavailable" } else { "No matching files" };
             c.text_fit(message,Rect::new(left+12.0,row_top,width-24.0,26.0),look::BODY,look::T2,Align::Start);
         }
+        self.list_area = Rect::new(left,row_top,width,(foot-27.0-row_top).max(0.0));
+        self.band_edge = if columns { modified_x } else if details { type_x } else { f32::MAX };
+        if self.mode == Mode::Open && self.multiple { f.item(BACKDROP, self.list_area); }
         for (n, &i) in self.visible.iter().skip(self.page*self.rows).take(self.rows).enumerate() {
             let e = &self.entries[i];
             let r = Rect::new(left+4.0,row_top+n as f32*26.0,width-8.0,25.0);
@@ -759,6 +824,7 @@ impl Picker {
                 if !e.dir { c.text_fit(&size_text(e.size),Rect::new(size_x,r.y,68.0,r.h),ex::SMALL,ex::T3,Align::Start); }
             }
         }
+        if let Some(band) = &self.band { band.draw(c, self.list_area, 0.0); }
         let py=foot-27.0;
         if self.page > 0 { button(c,f,PREV,Rect::new(left+6.0,py,74.0,24.0),"Previous",Kind::Quiet); }
         if self.page+1 < self.pages() { button(c,f,NEXT,Rect::new(x+w-88.0,py,72.0,24.0),"Next",Kind::Quiet); }
@@ -771,7 +837,7 @@ impl Picker {
         } else {
             c.text_fit(&self.dir.to_string_lossy(),Rect::new(x+12.0,foot+5.0,w-24.0,30.0),look::BODY,look::T2,Align::Start);
         }
-        let multi_hint=format!("Ctrl-click to select up to {} files.",self.max_selection);
+        let multi_hint=format!("Ctrl-click or drag a box to select up to {} files.",self.max_selection);
         let message=if !self.error.is_empty(){self.error.as_str()}else if self.mode==Mode::Open && self.multiple {multi_hint.as_str()}else{""};
         c.text_fit(message,Rect::new(x+12.0,foot+36.0,w-24.0,24.0),Font::new(11.0,400),if self.error.is_empty(){look::T2}else{look::RED},Align::Start);
         if self.allow_system{button(c,f,SYSTEM,Rect::new(x+12.0,y+h-39.0,(w-216.0).clamp(1.0,134.0),30.0),if self.mode==Mode::Folder{"System (pick file)"}else{"System dialog…"},Kind::Quiet);}
@@ -884,6 +950,41 @@ mod tests {
         assert_eq!(p.chosen.len(),2);
         p.chosen.push(0); // even a stale model cannot bypass accept()
         assert!(p.accept().is_none());
+    }
+    #[test]
+    fn dragging_a_box_picks_the_rows_it_crosses() {
+        let mut cx = Cx::default();
+        let mut p = Picker::preview_images("Open files", "Pictures", &["jpg", "png", "txt"], &mut cx);
+        p.multiple = true;
+        p.rows = 10;
+        p.list_area = Rect::new(100.0, 100.0, 400.0, 260.0);
+        p.band_edge = 300.0;
+        let drag = |p: &mut Picker, cx: &mut Cx, id: Id, from: (f32, f32), to: (f32, f32)| {
+            cx.pointer = Some(from);
+            p.down(id, from.0, cx);
+            cx.pointer = Some(to);
+            p.drag(id, to.0, cx);
+            p.release(id);
+        };
+        // from the empty space below the rows, up across the last two
+        drag(&mut p, &mut cx, BACKDROP, (110.0, 300.0), (200.0, 130.0));
+        assert_eq!(p.chosen, [1, 2]);
+        // the release is not a click on the row it started on
+        assert!(p.click(BACKDROP, Button::Left, &mut cx).is_none());
+        // Ctrl inverts what the box crosses
+        cx.mods.ctrl = true;
+        drag(&mut p, &mut cx, BACKDROP, (110.0, 300.0), (200.0, 160.0));
+        assert_eq!(p.chosen, [1]);
+        cx.mods.ctrl = false;
+        // past the name a row starts a box too; on the name it does not
+        drag(&mut p, &mut cx, FIRST, (350.0, 105.0), (360.0, 135.0));
+        assert_eq!(p.chosen, [0, 1]);
+        drag(&mut p, &mut cx, FIRST + 2, (150.0, 160.0), (160.0, 105.0));
+        assert_eq!(p.chosen, [0, 1]);
+        // a single-selection picker has no box
+        p.multiple = false;
+        drag(&mut p, &mut cx, BACKDROP, (110.0, 300.0), (200.0, 130.0));
+        assert_eq!(p.chosen, [0, 1]);
     }
     #[test]
     fn registry_picker_filters_and_defaults_to_reg_extension() {
