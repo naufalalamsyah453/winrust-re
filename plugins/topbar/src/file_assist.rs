@@ -83,7 +83,7 @@ unsafe extern "system" fn scan_child(h:HWND,data:isize)->i32{
     let scan=unsafe{&mut *(data as *mut Scan)};
     let name=unsafe{class(h)};
     if matches!(name.as_str(),"DUIViewWndClassName"|"SHELLDLL_DefView"){scan.view=true}
-    if unsafe{IsWindowVisible(h)}==0{return 1}
+    let visible=unsafe{IsWindowVisible(h)}!=0;
     let style=unsafe{GetWindowLongW(h,GWL_STYLE)};
     let parents=unsafe{ancestors(h,scan.dialog as HWND)};
     let id=unsafe{GetDlgCtrlID(h)};
@@ -92,8 +92,8 @@ unsafe extern "system" fn scan_child(h:HWND,data:isize)->i32{
         (id==1136 && parents.is_empty() || parents.first().is_some_and(|p|matches!(p.0.as_str(),"FloatNotifySink"|"AppControlHost"))) && scan.types==0{
         scan.types=h as isize;
     }
-    // Read-only and password boxes are never a file name.
-    if name!="Edit" || style & (0x20|0x800)!=0{return 1}
+    // Read-only, password and hidden boxes are never a file name.
+    if name!="Edit" || !visible || style & (0x20|0x800)!=0{return 1}
     if let Some(kind)=field_kind(id,&parents){
         if scan.field!=0{scan.ambiguous=true}
         scan.field=h as isize;
@@ -277,7 +277,7 @@ mod windows_dialogs{
     unsafe extern "system" fn describe(h:HWND,data:isize)->i32{
         let out=unsafe{&mut *(data as *mut (isize,String))};
         let parents=unsafe{ancestors(h,out.0 as HWND)};
-        out.1.push_str(&format!("{} id={} visible={} <- {parents:?}\n",unsafe{class(h)},unsafe{GetDlgCtrlID(h)},unsafe{IsWindowVisible(h)}));
+        out.1.push_str(&format!("{} id={} visible={} style={:#x} <- {parents:?}\n",unsafe{class(h)},unsafe{GetDlgCtrlID(h)},unsafe{IsWindowVisible(h)},unsafe{GetWindowLongW(h,GWL_STYLE)}));
         1
     }
     fn check(save:bool){
@@ -302,7 +302,11 @@ mod windows_dialogs{
             std::thread::sleep(Duration::from_millis(100));
             dialog=0;
             unsafe{EnumWindows(Some(find_dialog),&mut dialog as *mut isize as isize)};
-            if dialog!=0{result=unsafe{identify_window(dialog as HWND)};}
+            if dialog!=0{
+                // Give the view a moment to finish building its file type list.
+                let found=unsafe{identify_window(dialog as HWND)};
+                if found.is_some_and(|f|f.1!=0) || start.elapsed()>Duration::from_secs(10){result=found;}
+            }
         }
         assert!(dialog!=0,"the dialog never appeared");
         let mut tree=(dialog,String::new());
@@ -313,7 +317,11 @@ mod windows_dialogs{
         let Some((_,_,found))=result else{panic!("not recognized:\n{}",tree.1)};
         assert_eq!(found,if save{Mode::Save}else{Mode::Open},"{}",tree.1);
         let (name,filter)=texts.unwrap();
-        if save{assert_eq!(suggested_name(&name),Some(PathBuf::from("contoh.png")),"{}",tree.1);}
+        // Windows leaves the extension out when the user hides known extensions.
+        if save{
+            let name=suggested_name(&name);
+            assert!(name==Some(PathBuf::from("contoh.png"))||name==Some(PathBuf::from("contoh")),"name {name:?}\n{}",tree.1);
+        }
         assert_eq!(parse_filter(&filter).map(|f|f.extensions),Some(vec!["png".into(),"jpg".into()]),"filter {filter:?}\n{}",tree.1);
     }
     #[test]
