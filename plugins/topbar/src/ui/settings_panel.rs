@@ -104,6 +104,7 @@ const GO_HELP: i32 = 41;
 /// The cross of the search field.
 const CLEAR: i32 = 42;
 const GO_BUTTONS: i32 = 43;
+const START_ICON: i32 = 44;
 const COLOR_ROW: i32 = 100; // + row
 const CHIP: i32 = 2000; // + row * 20 + chip (12 is "as in the theme")
 const OPACITY: i32 = 300;
@@ -201,6 +202,7 @@ impl Page {
 /// What the panel asks the bar to do (always after the click is over, with the panel still open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
+    StartIcon,
     /// The bar's look, size or side changed: repaint, move, and bring the panel along.
     Relook,
     /// The language changed.
@@ -1057,7 +1059,7 @@ impl SettingsPanel {
                 label: t!("Значки программ", "App icons", ja: "アプリのアイコン", pt: "Ícones dos aplicativos", zh: "应用图标"),
                 opts: vec![t!("Авто", "Auto", ja: "自動", pt: "Auto", zh: "自动"), "16 px", "20 px", "24 px", "28 px", "32 px"],
                 cur: style::APP_ICON_SIZES.iter().position(|&s| s == style::app_icon()).unwrap_or(0),
-            }, R::Seg {
+            }, R::Link(START_ICON, Row::new("M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z", "Start button icon").chevron()), R::Seg {
                 base: START_LAYOUT,
                 label: t!("Меню Пуск", "Start menu layout", ja: "スタートメニューのレイアウト", pt: "Layout do menu Iniciar", zh: "开始菜单布局"),
                 opts: vec![t!("Полноэкранный", "Fullscreen", ja: "全画面", pt: "Tela inteira", zh: "全屏"), "Windows 11"],
@@ -1470,6 +1472,7 @@ impl Content for SettingsPanel {
             GO_LANG => self.go(Page::Lang, true),
             GO_LAYOUT => self.go(Page::Layout, true),
             GO_BUTTONS => self.go(Page::Buttons, true),
+            START_ICON => cx.run(move || act(Act::StartIcon)),
             GO_WIDGETS => self.go(Page::Widgets, true),
             GO_WINDOWS => self.go(Page::Windows, true),
             GO_KEYS => self.go(Page::Keys, true),
@@ -1623,6 +1626,7 @@ impl Content for SettingsPanel {
             CANCEL => self.go(Page::Help, false),
             YES => {
                 style::reset_all();
+                if !crate::start_icon::save(None) { cx.run(move || act(Act::Say("Could not reset the Start icon."))); }
                 super::qs_order::reset(); // the quick settings tiles go back to the design's order too
                 crate::reset_shown(); // the tray icons kept on the bar: none
                 crate::set_stick(false); // windows do not stick to edges

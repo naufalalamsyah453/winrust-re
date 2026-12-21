@@ -37,6 +37,7 @@ mod window_motion;
 mod lang;
 mod qs;
 mod settings;
+mod start_icon;
 mod menus;
 mod filemenu;
 mod filemenu_demo;

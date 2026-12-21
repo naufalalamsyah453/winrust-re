@@ -558,6 +558,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         TILE_WINDOWS => run::ctrl_alt(wp),
         DESK_KEY => desks_win::key(wp),
         desks_wall::WALL_READY => desks_wall::ready(),
+        crate::start_icon::CHANGED => bars::invalidate_all(),
         desks_wall::WALL_PICKED => desks_wall::picked(wp, lp),
         // the photo viewer offers a picture for the current desktop (`winrust_common::deskwall::offer_to_bar`): 1 = taken
         WM_COPYDATA if lp != 0 && (*(lp as *const Cds)).dw == winrust_common::deskwall::OFFER => {

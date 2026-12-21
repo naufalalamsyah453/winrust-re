@@ -125,6 +125,7 @@ fn act(a: Act) {
                 follow_windows();
                 theme_changed();
             }
+            Act::StartIcon => crate::start_icon::edit(),
             Act::Tile => tile_windows(),
             Act::OpenLog => open_log(),
             Act::Restart => restart_bar(),
