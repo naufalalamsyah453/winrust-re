@@ -16,10 +16,11 @@ SUDAH ADA DI PR #4
 - Perbaikan rute DxDiag, bantuan file dialog standar, Administration (monitor real-time dan aksi yang ditinjau).
 - Multiselect di picker pendamping bila dialog asal mengizinkan.
 - Rubber band di Rust Explorer (List dan Icons) dan di picker multiselect.
-- Kode terakhir 02cbf8c lolos CI Windows; commit sesudahnya hanya dokumen.
+- Administration → Services → Startup type memakai pemeriksaan System Configuration dan memerlukan administrator. Hanya Manual ↔ Automatic dan Disabled → Manual untuk layanan yang memenuhi syarat. Status berjalan tidak diubah.
+- Administration → Performance → Save CSV menyimpan hingga 1.800 sampel agregat terbaru dari Resources dan Performance selama jendela terbuka. Gunakan nama file baru. Periksa CI pada HEAD terbaru.
 
 KERJAKAN BERIKUTNYA (urut)
-1. P2: membuat dan mengedit scheduled task, firewall rule dan credential; sakelar profil firewall; jenis startup service; network dan disk per proses; log performa tersimpan.
+1. P2: membuat dan mengedit scheduled task, firewall rule dan credential; sakelar profil firewall; network dan disk per proses.
 2. Sisa P1: aplikasi elevated, dialog non-Windows, lokasi jaringan dan virtual.
 3. P3: plugin API dan theme engine; media dan arsip; font viewer dan editor gambar ringan.
 Untuk aksi yang mengubah sistem: tampilkan target dan dampak, minta konfirmasi, baca ulang hasilnya, jangan simpan atau catat rahasia, dan pertahankan jalan ke konsol Windows.

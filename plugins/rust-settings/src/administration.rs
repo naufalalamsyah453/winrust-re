@@ -5,6 +5,12 @@ use winrust_ui::{core::App, frame::{Button, Cx, Frame, Id, Mods}, gfx::{Align, C
     widgets::{caption, look, button::{button, Kind}}, window::{Options, post, quit, run as run_window}};
 use crate::{admin_monitor::{Monitor, HISTORY}, admin_ops::{self as ops, Action, Entry, Snapshot, Tab}};
 
+use crate::system_configuration::{review_startup, StartupReview};
+use winrust_ui::widgets::picker::{Picker, Choice};
+use winrust_common::guarded_save::SaveTarget;
+
+const STARTUP: Id = 13;
+const EXPORT: Id = 14;
 const READY: u32 = 0x8041;
 const PAGE: usize = 10;
 const INTERVAL: u32 = 2000;
@@ -25,10 +31,10 @@ const ROW_FIRST: Id = 200;
 
 /// What a worker brings back: a list, or one object's properties after a
 /// change (its error, if the change failed).
-enum Reply { List(Snapshot), Detail(Option<String>, Snapshot) }
+enum Reply { Startup(Result<StartupReview, String>), Saved(Result<(), String>), List(Snapshot), Detail(Option<String>, Snapshot) }
 
 #[derive(Default)]
-struct Detail { key: String, name: String, rows: Vec<Entry>, page: usize, confirm: Option<Action> }
+struct Detail { key: String, name: String, rows: Vec<Entry>, page: usize, confirm: Option<Action>, startup: Option<StartupReview> }
 
 struct Admin {
     tab: Tab,
@@ -38,6 +44,8 @@ struct Admin {
     status: String,
     rx: Option<Receiver<Reply>>,
     detail: Option<Detail>,
+    picker: Option<Picker>,
+    saving: bool,
     monitor: Monitor,
     paused: bool,
     hwnd: isize,
@@ -99,7 +107,7 @@ fn open_elevated(tab: Tab) -> bool {
 impl Admin {
     fn new(tab: Tab) -> Self {
         Self { tab, page: 0, data: vec![], query: String::new(), status: String::new(), rx: None, detail: None,
-            monitor: Monitor::default(), paused: false, hwnd: 0, elevated: false }
+            picker: None, saving: false, monitor: Monitor::default(), paused: false, hwnd: 0, elevated: false }
     }
     /// Start a worker. A newer one simply replaces the receiver, so a late
     /// answer of an abandoned page is dropped.
@@ -169,10 +177,51 @@ impl Admin {
         self.status = "Reading properties…".into();
         self.work(move || Reply::Detail(None, ops::detail(tab, &key)));
     }
+    fn preview_startup(&mut self) {
+        if self.tab != Tab::Services || !self.elevated || self.rx.is_some() { return }
+        let Some(d) = &self.detail else { return };
+        if d.rows.is_empty() || ops::critical(&d.key) || d.confirm.is_some() || d.startup.is_some() { return }
+        let (key, name) = (d.key.clone(), d.name.clone());
+        self.status = "Checking startup configuration…".into();
+        self.work(move || Reply::Startup(review_startup(&key, &name)));
+    }
+    fn export_choice(&mut self, choice: Choice, cx: &mut Cx) {
+        if let Choice::Save(path) = choice {
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+                cx.toast("Choose a new .csv filename.", None);
+                return
+            }
+            let Ok(target @ SaveTarget::New(_)) = SaveTarget::capture(&path) else {
+                cx.toast("Choose a new file. Existing files are never replaced.", None);
+                return
+            };
+            let Some(bytes) = self.monitor.log.csv() else { return };
+            self.status = "Saving performance log…".into();
+            self.work(move || Reply::Saved(target.write(&path, &bytes).map(|_| ()).map_err(|e| e.to_string())));
+            self.saving = self.rx.is_some();
+        } else { self.status = "Export cancelled.".into(); }
+        self.picker = None;
+        if !self.paused {
+            self.monitor.restart();
+            self.monitor.sample();
+            self.data = live_rows(self.tab, &self.monitor);
+            cx.wake_in(INTERVAL);
+        }
+        cx.invalidate();
+    }
     fn confirm(&mut self) {
         if self.rx.is_some() { return }
         let tab = self.tab;
         let Some(d) = &mut self.detail else { return };
+        if let Some(edit) = d.startup.take() {
+            let key = d.key.clone();
+            self.status = "Updating startup type…".into();
+            self.work(move || {
+                let error = edit.apply().err().unwrap_or_default();
+                Reply::Detail(Some(error), ops::detail(Tab::Services, &key))
+            });
+            return
+        }
         let Some(action) = d.confirm.take() else { return };
         let key = d.key.clone();
         self.status = format!("{}: waiting for Windows…", action.label());
@@ -185,6 +234,18 @@ impl Admin {
     }
     fn finish(&mut self, reply: Reply) {
         match reply {
+            Reply::Saved(result) => {
+                self.saving = false;
+                self.status = match result {
+                    Ok(()) => "Performance log saved.".into(),
+                    Err(e) => format!("Could not save the log: {e}"),
+                };
+            }
+            Reply::Startup(Err(e)) => self.status = e,
+            Reply::Startup(Ok(edit)) => {
+                if let Some(d) = &mut self.detail { d.startup = Some(edit); }
+                self.status.clear();
+            }
             Reply::List(Ok(rows)) => {
                 self.status = match self.tab {
                     Tab::Credentials => "Names only. WinRust does not read passwords.".into(),
@@ -272,12 +333,13 @@ impl App for Admin {
             match rx.try_recv() {
                 Ok(reply) => self.finish(reply),
                 Err(mpsc::TryRecvError::Empty) => self.rx = Some(rx),
-                Err(mpsc::TryRecvError::Disconnected) => self.status = "The request stopped. Refresh to check the result.".into(),
+                Err(mpsc::TryRecvError::Disconnected) => { self.saving = false; self.status = "The request stopped. Refresh to check the result.".into(); }
             }
         }
         cx.invalidate();
     }
     fn wake(&mut self, cx: &mut Cx) {
+        if let Some(p) = &mut self.picker { p.poll(cx); return }
         if !self.tab.live() || self.paused { return }
         self.monitor.sample();
         self.data = live_rows(self.tab, &self.monitor);
@@ -293,6 +355,10 @@ impl App for Admin {
         let right = caption::window_buttons(c, f, cap);
         c.text_fit(if self.elevated { "WinRust Administration (administrator)" } else { "WinRust Administration" },
             Rect::new(16.0, 0.0, right - 30.0, 38.0), look::BODY, look::T1, Align::Start);
+        if let Some(p) = &mut self.picker {
+            p.draw(c, f, Rect::new(12.0, 46.0, w - 24.0, h - 58.0));
+            return
+        }
         let tw = (w - 40.0) / Tab::ALL.len() as f32;
         for (i, t) in Tab::ALL.iter().enumerate() {
             button(c, f, TAB_FIRST + i as Id, Rect::new(20.0 + i as f32 * tw, 52.0, tw - 4.0, 34.0), t.title(),
@@ -301,7 +367,7 @@ impl App for Admin {
         let foot = h - 52.0;
         // The pager of a long property list and the question of a change share this line.
         let paged = self.detail.as_ref().is_some_and(|d| d.rows.len() > PAGE);
-        let asking = self.detail.as_ref().is_some_and(|d| d.confirm.is_some());
+        let asking = self.detail.as_ref().is_some_and(|d| d.confirm.is_some() || d.startup.is_some());
         let status = Rect::new(22.0, h - 95.0, w - if paged { 236.0 } else { 44.0 }, 32.0);
         if !asking {
             f.item(12, status);
@@ -315,16 +381,27 @@ impl App for Admin {
             c.text_fit(&d.name, Rect::new(108.0, 95.0, w - 130.0, 36.0), Font::new(21.0, 600), look::T1, Align::Start);
             let rows: Vec<&Entry> = d.rows.iter().collect();
             self.table(c, f, table, ["Property", "Value", ""], [0.20, 0.80, 0.0], &rows, d.page, false);
-            if let Some(action) = d.confirm {
-                c.text_fit(&format!("{} \"{}\"?", action.label(), d.name), status, look::BODY, look::RED, Align::Start);
+            if asking {
+                let (label, summary) = if let Some(edit) = &d.startup {
+                    ("Apply startup", edit.summary())
+                } else {
+                    let action = d.confirm.unwrap();
+                    (action.label(), format!("{} “{}”?", action.label(), d.name))
+                };
+                f.item(12, status);
+                f.tip(summary.clone());
+                c.text_fit(&summary, status, look::BODY, look::RED, Align::Start);
                 // Cancel sits where the action button was: a double click never confirms.
                 button(c, f, CANCEL, Rect::new(20.0, foot, 110.0, 32.0), "Cancel", Kind::Quiet);
-                button(c, f, CONFIRM, Rect::new(w - 180.0, foot, 160.0, 32.0), action.label(), Kind::Accent);
+                button(c, f, CONFIRM, Rect::new(w - 180.0, foot, 160.0, 32.0), label, Kind::Accent);
             } else if self.rx.is_none() && !d.rows.is_empty() {
                 let mut x = 20.0;
                 for (i, a) in self.tab.actions().iter().enumerate() {
                     button(c, f, ACTION_FIRST + i as Id, Rect::new(x, foot, 110.0, 32.0), a.label(), Kind::Quiet);
                     x += 118.0;
+                }
+                if self.tab == Tab::Services && self.elevated && !ops::critical(&d.key) {
+                    button(c, f, STARTUP, Rect::new(x, foot, 145.0, 32.0), "Startup type", Kind::Quiet);
                 }
                 if self.tab.needs_admin() && !self.elevated {
                     button(c, f, ELEVATE, Rect::new(x + 8.0, foot, 180.0, 32.0), "Run as administrator", Kind::Quiet);
@@ -352,14 +429,32 @@ impl App for Admin {
         button(c, f, REFRESH, Rect::new(20.0, foot, 100.0, 32.0), "Refresh", Kind::Quiet);
         if !rows.is_empty() { button(c, f, COPY, Rect::new(128.0, foot, 126.0, 32.0), "Copy filtered", Kind::Quiet); }
         if self.page > 0 { button(c, f, PREV, Rect::new(270.0, foot, 92.0, 32.0), "Previous", Kind::Quiet); }
-        c.text_fit(&format!("{} / {}", self.page + 1, rows.len().div_ceil(PAGE).max(1)), Rect::new(370.0, foot, 90.0, 32.0), look::BODY, look::T2, Align::Center);
+        if self.tab == Tab::Performance {
+            button(c, f, EXPORT, Rect::new(345.0, foot, 128.0, 32.0), "Save CSV", Kind::Quiet);
+        } else {
+            c.text_fit(&format!("{} / {}", self.page + 1, rows.len().div_ceil(PAGE).max(1)), Rect::new(370.0, foot, 90.0, 32.0), look::BODY, look::T2, Align::Center);
+        }
         if (self.page + 1) * PAGE < rows.len() { button(c, f, NEXT, Rect::new(465.0, foot, 76.0, 32.0), "Next", Kind::Quiet); }
         if self.tab.live() { button(c, f, PAUSE, Rect::new(549.0, foot, 92.0, 32.0), if self.paused { "Resume" } else { "Pause" }, Kind::Quiet); }
         button(c, f, CONSOLE, Rect::new(w - 208.0, foot, 188.0, 32.0), "Open in Windows", Kind::Accent);
     }
     fn click(&mut self, id: Id, b: Button, _: f32, _: f32, cx: &mut Cx) {
-        if b != Button::Left { return }
+        if let Some(p) = &mut self.picker {
+            if let Some(choice) = p.click(id, b, cx) { self.export_choice(choice, cx); }
+            return
+        }
+        if b != Button::Left || self.saving { return }
+        if self.detail.as_ref().is_some_and(|d| d.confirm.is_some() || d.startup.is_some())
+            && !matches!(id, CONFIRM | CANCEL) { return }
         match id {
+            STARTUP => { self.preview_startup(); cx.focus(CANCEL); }
+            EXPORT if self.tab == Tab::Performance && self.rx.is_none() => {
+                if self.monitor.log.is_empty() { cx.toast("Wait for a performance sample first.", None); }
+                else {
+                    self.picker = Some(Picker::save_filtered(None, Some(std::path::Path::new("WinRust-Performance.csv")),
+                        "Save performance log", "CSV (*.csv)", &["csv"], "csv", cx).local_only());
+                }
+            }
             i if (TAB_FIRST..TAB_FIRST + Tab::ALL.len() as Id).contains(&i) => self.switch(Tab::ALL[(i - TAB_FIRST) as usize], cx),
             i if (ROW_FIRST..ROW_FIRST + PAGE as Id).contains(&i) && self.detail.is_none() => self.open_row((i - ROW_FIRST) as usize, cx),
             i if i >= ACTION_FIRST && i < ROW_FIRST => {
@@ -374,7 +469,7 @@ impl App for Admin {
                     }
                 }
             }
-            CANCEL => if let Some(d) = &mut self.detail { d.confirm = None; },
+            CANCEL => if let Some(d) = &mut self.detail { d.confirm = None; d.startup = None; },
             CONFIRM => self.confirm(),
             BACK => if self.rx.is_none() { self.back(cx); },
             REFRESH => self.refresh(cx),
@@ -402,17 +497,24 @@ impl App for Admin {
         cx.invalidate();
     }
     fn text(&mut self, v: &str, cx: &mut Cx) {
+        if let Some(p) = &mut self.picker { p.text(v, cx); return }
         if self.detail.is_some() { return }
         self.query.extend(v.chars().filter(|c| !c.is_control()).take(100usize.saturating_sub(self.query.chars().count())));
         self.page = 0;
         cx.invalidate();
     }
-    fn key(&mut self, vk: u32, _: Mods, cx: &mut Cx) -> bool {
+    fn key(&mut self, vk: u32, mods: Mods, cx: &mut Cx) -> bool {
+        if let Some(p) = &mut self.picker {
+            let (used, choice) = p.key(vk, mods, cx);
+            if let Some(choice) = choice { self.export_choice(choice, cx); }
+            return used
+        }
+        if self.saving { return true }
         match vk {
             8 if self.detail.is_none() => { self.query.pop(); self.page = 0; }
             27 => {
                 if let Some(d) = &mut self.detail {
-                    if d.confirm.take().is_none() && self.rx.is_none() { self.back(cx); }
+                    if d.startup.take().is_none() && d.confirm.take().is_none() && self.rx.is_none() { self.back(cx); }
                 } else if !self.query.is_empty() { self.query.clear(); self.page = 0; }
                 else { cx.close_window(); }
             }
@@ -424,7 +526,14 @@ impl App for Admin {
         cx.invalidate();
         true
     }
-    fn wheel(&mut self, _: Option<Id>, _: f32, dy: f32, _: Mods, cx: &mut Cx) { self.advance(dy < 0.0); cx.invalidate(); }
+    fn down(&mut self,id:Id,b:Button,x:f32,_:f32,cx:&mut Cx){if b==Button::Left{if let Some(p)=&mut self.picker{p.down(id,x,cx);}}}
+    fn drag(&mut self,id:Id,x:f32,_:f32,cx:&mut Cx){if let Some(p)=&mut self.picker{p.drag(id,x,cx);}}
+    fn release(&mut self,id:Id,_:&mut Cx){if let Some(p)=&mut self.picker{p.release(id);}}
+    fn close(&mut self, cx: &mut Cx) -> bool {
+        if self.picker.is_some() { self.export_choice(Choice::Cancel, cx); return false }
+        !(self.saving || (self.detail.is_some() && self.rx.is_some()))
+    }
+    fn wheel(&mut self, _: Option<Id>, _: f32, dy: f32, _: Mods, cx: &mut Cx) { if let Some(p) = &mut self.picker { p.wheel(dy, cx); return } self.advance(dy < 0.0); cx.invalidate(); }
 }
 
 impl Admin {
@@ -449,6 +558,18 @@ pub fn run(tab: usize) {
 mod tests {
     use super::*;
     fn row(a: &str, key: &str) -> Entry { [a.into(), "stopped".into(), "manual".into(), key.into()] }
+
+    #[test]
+    fn startup_review_blocks_unelevated_and_critical_services() {
+        let mut a = Admin::new(Tab::Services);
+        a.detail = Some(Detail { key: "Example".into(), rows: vec![row("Name", "")], ..Detail::default() });
+        a.preview_startup();
+        assert!(a.rx.is_none());
+        a.elevated = true;
+        a.detail.as_mut().unwrap().key = "RpcSs".into();
+        a.preview_startup();
+        assert!(a.rx.is_none());
+    }
 
     #[test]
     fn filter_ignores_the_hidden_key() {

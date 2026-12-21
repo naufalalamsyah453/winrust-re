@@ -345,6 +345,29 @@ fn build_edit(detail:&ServiceDetail)->Result<ServiceEdit,String>{
     let exe=outside_windows_exe(&detail.stamp.binary)?;
     Ok(ServiceEdit{before:detail.clone(),after,exe})
 }
+/// Share the same preflight, stale-state guard and SCM readback with Administration.
+pub(crate) struct StartupReview(ServiceEdit);
+
+pub(crate) fn review_startup(name: &str, display: &str) -> Result<StartupReview, String> {
+    if name.is_empty() || !reviewable(name) { return Err("Invalid service name.".into()) }
+    let (_scm, handle) = open_service(name, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)?;
+    let current = read_detail(&handle, name)?;
+    if current.stamp.display != display {
+        return Err("The service changed. Refresh the list before editing.".into())
+    }
+    build_edit(&current).map(StartupReview)
+}
+
+impl StartupReview {
+    pub(crate) fn summary(&self) -> String {
+        let s = &self.0.before.stamp;
+        format!("{}: {} → {}. Running state stays unchanged.", s.name,
+            start_label(Some(s.start), s.delayed), start_label(Some(self.0.after), Some(0)))
+    }
+    pub(crate) fn apply(self) -> Result<(), String> {
+        apply_edit(&self.0).map(|_| ())
+    }
+}
 fn changed_stamp(before:&ServiceStamp,after:u32)->ServiceStamp{
     let mut expected=before.clone();
     expected.start=after;
@@ -1065,6 +1088,14 @@ mod tests {
             group:String::new(),tag:0,dependencies:vec![],account:"LocalSystem".into(),delayed:Some(0),launch_protected:Some(0),triggers:Some(0),
         },state:SERVICE_STOPPED}
     }
+    #[test]
+    fn administration_review_identifies_service_and_change() {
+        let edit = StartupReview(ServiceEdit {
+            before: sample_detail(), after: SERVICE_AUTO_START, exe: PathBuf::new(),
+        });
+        assert!(edit.summary().contains("ExampleService: Manual → Automatic"));
+    }
+
     #[test]
     fn native_startup_edit_admits_only_plain_manual_automatic_and_reenable(){
         let original=sample_detail();

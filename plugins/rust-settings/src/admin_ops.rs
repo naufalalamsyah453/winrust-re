@@ -107,10 +107,13 @@ impl Tab {
 /// Stopping these takes the session, sign-in, networking protection or logging down.
 const CRITICAL: [&str; 16] = ["rpcss", "rpceptmapper", "dcomlaunch", "lsm", "samss", "plugplay", "power", "profsvc", "gpsvc",
     "eventlog", "schedule", "brokerinfrastructure", "systemeventsbroker", "bfe", "mpssvc", "windefend"];
+pub fn critical(name: &str) -> bool {
+    CRITICAL.iter().any(|s| name.eq_ignore_ascii_case(s))
+}
 /// Why this change is not offered here.
 pub fn refusal(tab: Tab, action: Action, key: &str) -> Option<&'static str> {
     (tab == Tab::Services && matches!(action, Action::Stop | Action::Restart)
-        && CRITICAL.iter().any(|s| key.eq_ignore_ascii_case(s)))
+        && critical(key))
         .then_some("Windows needs this service. Use the Windows console if you must change it.")
 }
 

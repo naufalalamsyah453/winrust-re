@@ -1,6 +1,6 @@
 //! Live, read-only sampling for the Resources and Performance views. Native
 //! counters only: no child process, so a two second refresh stays cheap.
-use std::{collections::HashMap, mem::{size_of, zeroed}, time::Instant};
+use std::{collections::{HashMap, VecDeque}, mem::{size_of, zeroed}, time::Instant};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME},
     NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2},
@@ -12,6 +12,28 @@ use windows_sys::Win32::{
 };
 
 pub const HISTORY: usize = 60;
+const LOG_LIMIT: usize = 1800;
+#[derive(Default)]
+pub struct PerformanceLog(VecDeque<(u128, Totals, bool)>);
+impl PerformanceLog {
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    fn record(&mut self, time: u128, totals: Totals, network_valid: bool) {
+        if self.0.len() == LOG_LIMIT { self.0.pop_front(); }
+        self.0.push_back((time, totals, network_valid));
+    }
+
+    pub fn csv(&self) -> Option<Vec<u8>> {
+        use std::fmt::Write;
+        if self.0.is_empty() { return None }
+        let mut out = String::from("unix_ms,cpu_percent,memory_percent,used_bytes,total_bytes,committed_bytes,processes,threads,handles,received_Bps,sent_Bps\r\n");
+        for (ms, t, valid) in &self.0 {
+            let network = if *valid { format!("{:.2},{:.2}", t.received, t.sent) } else { ",".into() };
+            let _ = write!(out, "{ms},{:.3},{:.3},{},{},{},{},{},{},{network}\r\n",
+                t.cpu, t.memory, t.used, t.total, t.commit, t.processes, t.threads, t.handles);
+        }
+        Some(out.into_bytes())
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Usage { created: u64, cpu: u64, io: u64 }
@@ -34,6 +56,7 @@ pub struct Totals {
 
 #[derive(Default)]
 pub struct Monitor {
+    pub log: PerformanceLog,
     previous: HashMap<u32, Usage>,
     system: Option<(u64, u64)>,
     network: Option<(u64, u64)>,
@@ -104,12 +127,16 @@ fn network_bytes() -> Option<(u64, u64)> {
 
 impl Monitor {
     /// Forget old readings, so a pause does not show up as one long average.
-    pub fn restart(&mut self) { *self = Self::default(); }
+    pub fn restart(&mut self) {
+        let log = std::mem::take(&mut self.log);
+        *self = Self { log, ..Self::default() };
+    }
 
     pub fn sample(&mut self) {
         let seconds = self.at.map_or(0.0, |t| t.elapsed().as_secs_f64());
         self.at = Some(Instant::now());
 
+        self.totals = Totals::default();
         let system = system_times();
         let elapsed = match (system, self.system) {
             (Some(now), Some(before)) => {
@@ -163,9 +190,13 @@ impl Monitor {
             self.totals.received = rate(now.0, before.0, seconds);
             self.totals.sent = rate(now.1, before.1, seconds);
         }
+        let valid = matches!((network, self.network), (Some(a), Some(b)) if a.0 >= b.0 && a.1 >= b.1 && seconds > 0.0);
         self.network = network;
 
         if elapsed > 0 {
+            if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                self.log.record(now.as_millis(), self.totals, valid);
+            }
             self.history.push((self.totals.cpu as f32, self.totals.memory as f32));
             if self.history.len() > HISTORY { self.history.remove(0); }
         }
@@ -175,6 +206,21 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rolling_csv_survives_restart_and_marks_unavailable_network() {
+        let mut m = Monitor::default();
+        assert!(m.log.csv().is_none());
+        for i in 0..=LOG_LIMIT {
+            m.log.record(i as u128, Totals { cpu: 12.5, received: 23.0, ..Totals::default() }, i != 1);
+        }
+        m.restart();
+        let csv = String::from_utf8(m.log.csv().unwrap()).unwrap();
+        assert_eq!(csv.lines().count(), LOG_LIMIT+1);
+        assert!(csv.lines().all(|s| s.split(',').count()==11));
+        let first=csv.lines().nth(1).unwrap();
+        assert!(first.starts_with("1,12.500,") && first.ends_with(",,"));
+        assert!(csv.lines().last().unwrap().ends_with(",23.00,0.00"));
+    }
     #[test]
     fn rates_are_bounded() {
         assert_eq!(percent(1, 0), 0.0);

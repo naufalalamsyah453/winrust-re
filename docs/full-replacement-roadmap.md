@@ -1376,7 +1376,9 @@ Settings → About → Administration, or `rust-settings.exe --administration [t
 - [x] Computer Management: hub for Event Viewer, Device Manager, Disk Management, users and groups (installed WinRust tools open in place of the snap-ins) and drive summary.
 - [x] Firewall: profiles and rule details; enable or disable one local rule.
 - [x] Credential Manager: target, type and user of the current user's credentials; reviewed delete. Secrets are wiped from the returned buffer and never shown.
-- [ ] Creating or editing tasks, rules and credentials; service startup type here (System Configuration has the bounded edit); firewall profile switches; per process network and disk; saved performance logs.
+- [x] Services offers the bounded System Configuration startup change with elevation, explicit review, stale configuration checks and readback. Advanced settings remain in Windows.
+- [x] Performance exports up to 1,800 recent aggregate samples from both live tabs to a new local CSV via the WinRust picker. No process names or persistent background recording. Unavailable network rates are blank.
+- [ ] Creating or editing tasks, rules and credentials; firewall profile switches; per process network and disk.
 - [ ] Desktop checks: standard user and administrator, refused UAC, localized Windows, denied access, mixed DPI, keyboard, install and uninstall with Settings.
 
 ## P3 — ecosystem (after v0.8.36)
