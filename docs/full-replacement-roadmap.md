@@ -1379,8 +1379,8 @@ Settings → About → Administration, or `rust-settings.exe --administration [t
 - [x] Services offers the bounded System Configuration startup change with elevation, explicit review, stale configuration checks and readback. Advanced settings remain in Windows.
 - [x] Performance exports up to 1,800 recent aggregate samples from both live tabs to a new local CSV via the WinRust picker. No process names or persistent background recording. Unavailable network rates are blank.
 - [x] Firewall profile switches for Domain, Private and Public. Review one local change as administrator, reject mismatched or stale state and verify local and effective settings. CI uses a simulated provider.
-- [x] Create and edit disabled local TCP/UDP rules with one port, one profile and unrestricted program, service and addresses. Review before saving, verify the local result and enable separately. The CI provider is simulated.
-- [ ] Creating or editing tasks and credentials, advanced firewall rules (multiple ports/profiles, program and address scopes), per process network and disk.
+- [x] Create and edit disabled local TCP/UDP rules with up to 16 distinct ports, one or more profiles and unrestricted program, service and addresses. Review before saving, verify the local result and enable separately. The CI provider is simulated.
+- [ ] Creating or editing tasks and credentials, advanced firewall rules (port ranges, program and address scopes), per process network and disk.
 - [ ] Desktop checks: standard user and administrator, refused UAC, localized Windows, denied access, mixed DPI, keyboard, install and uninstall with Settings.
 
 ## P3 — ecosystem (after v0.8.36)

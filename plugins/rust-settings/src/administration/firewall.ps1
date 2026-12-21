@@ -12,18 +12,18 @@ function snapshot($identity) {
     $port, $other = $ports.LocalPort, $ports.RemotePort
     if ([string]$r.Direction -eq 'Outbound') { $port, $other = $other, $port }
     if (($other -join ',') -ne 'Any') { throw 'Complex ports' }
-    @($r.DisplayName, $r.Direction, $r.Action, $r.Profile, $ports.Protocol, ($port -join ',')) -join '|'
+    @($r.DisplayName, $r.Direction, $r.Action, $r.Profile, $ports.Protocol, (($port | Sort-Object { [int]$_ }) -join ',')) -join '|'
 }
 $options = @{
     Direction=$direction
     Action=$decision
-    Profile=$scope
+    Profile=($scope -split ', ')
     Protocol=$transport
     LocalPort='Any'
     RemotePort='Any'
     PolicyStore='PersistentStore'
 }
-if ($direction -eq 'Inbound') { $options.LocalPort = $number } else { $options.RemotePort = $number }
+if ($direction -eq 'Inbound') { $options.LocalPort = $number.Split(',') } else { $options.RemotePort = $number.Split(',') }
 if ($id -eq '') {
     $id = 'WinRust-' + [guid]::NewGuid().ToString()
     $null = New-NetFirewallRule -Name $id -DisplayName $title -Enabled False @options

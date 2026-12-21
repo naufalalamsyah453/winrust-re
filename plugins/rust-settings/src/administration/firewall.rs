@@ -8,7 +8,7 @@ const REVIEW: Id = 710;
 const SAVE: Id = 711;
 const OPTIONS: [&[&str]; 4] = [
     &["Inbound", "Outbound"], &["Block", "Allow"],
-    &["Private", "Public", "Domain"], &["TCP", "UDP"],
+    &["Private", "Public", "Domain", "Domain, Private", "Domain, Public", "Private, Public", "Any"], &["TCP", "UDP"],
 ];
 
 #[derive(Default)]
@@ -50,8 +50,18 @@ impl Editor {
             || self.name.contains('|') || self.name.starts_with('@') || self.name.chars().any(char::is_control) {
             return Err("Enter a name up to 80 characters without |, leading @ or outer spaces.")
         }
-        let port = self.port.parse::<u16>().ok().filter(|&p| p != 0 && p.to_string() == self.port)
-            .ok_or("Enter one port from 1 to 65535 without leading zeros.")?;
+        if self.port.len() > 112 { return Err("Port list is too long.") }
+        let mut ports = Vec::new();
+        for item in self.port.split(',').map(str::trim) {
+            let number = item.parse::<u16>().ok().filter(|&n| n != 0 && n.to_string() == item)
+                .ok_or("Enter comma-separated ports from 1 to 65535 without leading zeros.")?;
+            if ports.len() >= 16 || ports.contains(&number) {
+                return Err("Choose up to 16 distinct ports.")
+            }
+            ports.push(number);
+        }
+        ports.sort_unstable();
+        let port = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
         let [direction, action, scope, protocol] = std::array::from_fn(|i| OPTIONS[i][self.selected[i]]);
         Ok(format!("{}|{direction}|{action}|{scope}|{protocol}|{port}", self.name))
     }
@@ -67,11 +77,13 @@ impl Editor {
 
     pub(super) fn text(&mut self, s: &str) {
         if self.review { return }
-        if self.field == PORT && (!s.bytes().all(|b| b.is_ascii_digit()) || self.port.len()+s.len() > 5) { return }
+
         for ch in s.chars() {
             if self.field == PORT {
-                if ch.is_ascii_digit() && self.port.len() < 5 { self.port.push(ch); }
-            } else if !ch.is_control() && self.name.chars().count() < 80
+                if !ch.is_control() && self.port.len() < 256 {
+                    self.port.push(if ch.is_ascii() { ch } else { '?' });
+                }
+            } else if !ch.is_control() && self.name.chars().count() <= 80
                 && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { self.name.push(ch); }
         }
     }
@@ -116,7 +128,7 @@ impl Editor {
         let title = if self.review { "Review disabled firewall rule" }
             else if self.original.is_some() { "Edit disabled port rule" } else { "New disabled port rule" };
         c.text_fit(title, Rect::new(24.,50.,w-48.,36.), Font::new(21.,600), look::T1, Align::Start);
-        let port = if self.selected[0] == 0 { "Local port" } else { "Remote port" };
+        let port = if self.selected[0] == 0 { "Local ports" } else { "Remote ports" };
         let step = ((h-265.)/6.).clamp(35.,52.);
         for (i, label) in ["Name", port, "Direction", "Action", "Profile", "Protocol"].iter().enumerate() {
             let y = 96. + step*i as f32;
@@ -145,7 +157,7 @@ impl Editor {
         f.item(713,r);
         f.tip(hint.clone());
         c.text_fit(&hint,r,look::BODY,look::T2,Align::Start);
-        c.text_fit("Saved disabled. Enable separately after checking the rule. Tab switches text fields.",
+        c.text_fit("Separate up to 16 ports with commas. Saved disabled. Tab switches text fields.",
             Rect::new(24.,h-112.,w-48.,34.),look::BODY,look::T1,Align::Start);
         button(c,f,CANCEL,Rect::new(24.,h-55.,120.,32.),"Cancel",Kind::Quiet);
         button(c,f,REVIEW,Rect::new(164.,h-55.,140.,32.),if self.review {"Back to edit"} else {"Review"},Kind::Quiet);
@@ -190,13 +202,29 @@ mod tests {
     }
 
     #[test]
+    fn port_input_is_never_silently_shortened() {
+        let mut e = Editor::new();
+        e.text("Web");
+        e.key(9);
+        e.text("12345");
+        e.text("6");
+        assert!(e.request().is_err());
+        e.port.clear();
+        e.text("443, 80");
+        e.selected[2] = 5;
+        assert_eq!(e.request().unwrap(), "|Web|Inbound|Block|Private, Public|TCP|80,443");
+        e.text(",443");
+        assert!(e.request().is_err());
+    }
+
+    #[test]
     fn exact_target_and_port_only() {
         let rows = sample();
         for id in ["rule:", "rule:*", "rule:a|b", "profile:Private"] {
             assert!(Editor::load(id,&rows).is_none());
         }
-        for (index, bad) in [(1,"GroupPolicy"), (2,"True"), (4,"Any"), (5,"ICMPv4"),
-                              (7,"80, 443"), (8,"443"), (9,"app.exe")] {
+        for (index, bad) in [(1,"GroupPolicy"), (2,"True"), (4,"Unknown"), (5,"ICMPv4"),
+                              (7,"80, 80"), (8,"443"), (9,"app.exe")] {
             let mut changed = rows.clone();
             changed[index][1] = bad.into();
             assert!(Editor::load("rule:Example",&changed).is_none());
@@ -242,6 +270,7 @@ function Set-NetFirewallRule($Name,$NewDisplayName,$LocalPort,$PolicyStore) {
         assert_eq!(rows[0][3],"rule:Example");
         assert!(run(&request.replace("8080","8090")).is_err());
         e.original = None;
+        e.port = "8443,443".into();
         let rows = ops::parse(&run(&e.request().unwrap()).unwrap()).unwrap();
         assert!(rows[0][3].starts_with("rule:WinRust-"));
     }

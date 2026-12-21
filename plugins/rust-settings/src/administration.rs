@@ -505,7 +505,7 @@ impl App for Admin {
                     None => Some(firewall::Editor::new()),
                 };
                 if self.editor.is_none() {
-                    self.status = "Edit disabled local TCP/UDP rules with one port and one profile. Use Windows for other rules.".into();
+                    self.status = "Edit disabled local TCP/UDP rules with up to 16 ports. Use Windows for other rules.".into();
                 }
             }
             STARTUP => { self.preview_startup(); cx.focus(CANCEL); }
