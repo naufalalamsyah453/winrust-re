@@ -5,11 +5,40 @@ Catatan serah terima 21 Desember 2026. Periksa kondisi GitHub terbaru sebelum me
 ## Prompt siap salin ke akun lain
 
 ```text
-Lanjutkan pengembangan https://github.com/naufalalamsyah453/winrust-refork dalam bahasa Indonesia. Baca README.md, docs/HANDOFF.md dan docs/full-replacement-roadmap.md dari branch yang memuat pekerjaan terbaru. Periksa status PR #4, HEAD, perubahan lokal, CI dan rilis terbaru. Jika PR #4 masih terbuka, lanjutkan dari HEAD fix/winrust-dialog-routing. Jika sudah digabung, gunakan main terbaru. Jangan mulai ulang dari tag rilis.
+Lanjutkan pengembangan https://github.com/naufalalamsyah453/winrust-refork dalam bahasa Indonesia.
 
-Prioritaskan sisa P1. Periksa dxdiag dari Win+R, Start, Search, Task Manager dan Rust Explorer. Perluas file picker mini Rust Explorer untuk Open, Save As, upload, folder dan lokasi unduhan di berbagai aplikasi, termasuk Firefox, Chrome, Edge dan Office. Bedakan dialog yang benar-benar diganti, dialog yang hanya dibantu, dan yang belum didukung. Lanjutkan P2 dari Settings > About > Administration. Mulai dari pemantauan real-time dan manajemen layanan yang aman. Ikuti kriteria dan batasan di HANDOFF.md.
+MULAI
+- Branch kerja: fix/winrust-dialog-routing (PR #4, draft). Jika PR #4 sudah digabung, pakai main terbaru. Jangan mulai dari tag rilis.
+- Baca README.md, docs/HANDOFF.md dan docs/full-replacement-roadmap.md dari branch itu. Jika berbeda, bagian teratas HANDOFF.md, riwayat commit dan CI yang berlaku.
+- Periksa HEAD remote, status PR, dan CI sebelum mengubah apa pun.
 
-Kerjakan langsung sampai satu paket perubahan lengkap. Jalankan tes lokal yang tersedia, perbarui dokumentasi, lalu commit dan push sekaligus ke branch pengembangan jika memiliki akses. Pantau CI Windows sampai selesai dan perbaiki kegagalan. Jangan merge ke main, mengubah versi atau menerbitkan rilis tanpa instruksi baru. Laporkan bukti tes, keterbatasan dan pekerjaan tersisa. Tes visual desktop akan saya lakukan setelah rilis. Tunda notifikasi pihak ketiga.
+SUDAH ADA DI PR #4
+- Perbaikan rute DxDiag, bantuan file dialog standar, Administration (monitor real-time dan aksi yang ditinjau).
+- Multiselect di picker pendamping bila dialog asal mengizinkan.
+- Rubber band di Rust Explorer (List dan Icons) dan di picker multiselect.
+- Kode terakhir 02cbf8c lolos CI Windows; commit sesudahnya hanya dokumen.
+
+KERJAKAN BERIKUTNYA (urut)
+1. P2: membuat dan mengedit scheduled task, firewall rule dan credential; sakelar profil firewall; jenis startup service; network dan disk per proses; log performa tersimpan.
+2. Sisa P1: aplikasi elevated, dialog non-Windows, lokasi jaringan dan virtual.
+3. P3: plugin API dan theme engine; media dan arsip; font viewer dan editor gambar ringan.
+Untuk aksi yang mengubah sistem: tampilkan target dan dampak, minta konfirmasi, baca ulang hasilnya, jangan simpan atau catat rahasia, dan pertahankan jalan ke konsol Windows.
+
+ATURAN
+- Tes langsung di Windows diabaikan. Syarat selesai: build dan unit test CI Windows lolos. Tulis unit test untuk fitur baru. Jangan mencentang tes desktop yang tidak dijalankan.
+- Selesaikan satu paket perubahan lengkap, perbarui dokumen, lalu commit dan push sekali ke branch kerja. Pantau CI sampai selesai dan perbaiki kegagalan. Commit khusus dokumen boleh [skip ci].
+- Commit atas nama pemilik repo, tanpa asisten AI sebagai author, contributor atau co-author di commit dan PR.
+- Jangan merge ke main, mengubah versi, menerbitkan rilis, atau force push tanpa instruksi baru.
+- Setiap informasi yang kamu sampaikan harus punya link sumber yang valid dan bisa dibuka. Jika tidak ada link valid, lewati informasinya.
+- Laporkan bukti CI, keterbatasan, dan pekerjaan tersisa. Tunda notifikasi pihak ketiga.
+
+CEK KOMPILASI DI LINUX (opsional, bukan pengganti CI)
+- Cargo.toml meminta Rust 1.100. Jika static.rust-lang.org diblokir, pasang paket apt rust-src yang cocok dengan rustc lokal (mis. rust-1.97-src) dan salin folder library ke /tmp/rustlib.
+- Paket Debian membuang dependensi windows-link. Tambahkan di /tmp/rustlib/std/Cargo.toml:
+  [target.'cfg(windows)'.dependencies.windows-link]
+  path = "../windows_link"
+- Jalankan:
+  __CARGO_TESTS_ONLY_SRC_ROOT=/tmp/rustlib RUSTC_BOOTSTRAP=1 cargo check --workspace --exclude plugin-launcher --all-targets --target x86_64-pc-windows-msvc -Zbuild-std -Zbuild-std-features=panic-unwind --ignore-rust-version
 ```
 
 ## Batch terbaru di PR #4 (21 Desember 2026, setelah 7638c0d)
