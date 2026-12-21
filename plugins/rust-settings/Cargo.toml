@@ -1,6 +1,7 @@
 [package]
 rust-version.workspace = true
 name = "rust-settings"
+default-run = "rust-settings"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"

@@ -23,6 +23,8 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
       - name: Test workspace
         run: cargo test --workspace
+      - name: Test Firefox picker WebExtension
+        run: node integrations/firefox/background.test.cjs
       - name: Test rust-search
         run: cargo test
         working-directory: plugins/rust-search

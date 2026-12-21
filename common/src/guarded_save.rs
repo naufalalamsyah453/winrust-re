@@ -160,6 +160,54 @@ impl SaveTarget {
             Ok(_)=>Err(io::Error::other("Select an ordinary file, not a folder or link.")),
         }
     }
+    /// New Internet-origin file only. Install a conservative Zone.Identifier
+    /// on the flushed temporary sibling before exposing the final filename.
+    /// Refuse volumes without alternate stream support. Never relabel or
+    /// overwrite an existing file; the original browser download remains.
+    pub fn write_new_internet(self,path:&Path,data:&[u8])->io::Result<Stamp>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_BACKUP_SEMANTICS,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,MoveFileExW};
+        let Self::New(expected)=self else{return Err(io::Error::other("Internet export requires a new filename."))};
+        let parent=path.parent().ok_or_else(||io::Error::other("No destination folder."))?;
+        let leaf=path.file_name().ok_or_else(||io::Error::other("No destination filename."))?;
+        if parent_stamp(parent)?!=expected{return Err(io::Error::other("Destination folder changed."))}
+        let canonical=std::fs::canonicalize(parent)?;
+        // Hold each actual ancestor without delete sharing and reject links.
+        // Rechecking the selected spelling also detects a changed alias.
+        let mut locks=Vec::new();
+        for p in canonical.ancestors(){
+            if p.as_os_str().is_empty(){continue}
+            let f=OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+            let m=f.metadata()?;
+            if !m.is_dir()||m.file_attributes()&0x400!=0{return Err(io::Error::other("Destination contains a reparse point."))}
+            locks.push(f);
+        }
+        if parent_stamp(parent)?!=expected||parent_stamp(&canonical)?!=expected{return Err(io::Error::other("Destination folder changed."))}
+        let target=canonical.join(leaf);
+        let tmp=temporary(&target,data)?;
+        // The marker is written and read back *before* rename. Do not try
+        // a simpler unmarked export if an alternate stream is unavailable.
+        let mut stream=tmp.as_os_str().to_os_string();stream.push(":Zone.Identifier");
+        let zone=PathBuf::from(stream);
+        let marker=b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        let mark=(||->io::Result<()>{
+            let mut f=OpenOptions::new().write(true).create_new(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&zone)?;
+            f.write_all(marker)?;f.sync_all()?;drop(f);
+            if std::fs::read(&zone)?.as_slice()!=marker{return Err(io::Error::other("Internet marker verification failed."))}
+            Ok(())
+        })();
+        if let Err(e)=mark{let _=std::fs::remove_file(&tmp);return Err(io::Error::other(format!("Cannot preserve the Internet security marker: {e}")))}
+        if parent_stamp(parent).ok()!=Some(expected)||parent_stamp(&canonical).ok()!=Some(expected){
+            return Err(io::Error::other(format!("Destination folder changed. Marked staged file retained: {}",tmp.display())))
+        }
+        if unsafe{MoveFileExW(wide_os(&tmp).as_ptr(),wide_os(&target).as_ptr(),0)}==0{
+            let error=io::Error::last_os_error();let _=std::fs::remove_file(&tmp);return Err(error)
+        }
+        let mut final_zone=target.as_os_str().to_os_string();final_zone.push(":Zone.Identifier");
+        if std::fs::read(PathBuf::from(final_zone)).ok().as_deref()!=Some(marker.as_slice()){return Err(io::Error::other("Export published but security marker readback failed. Inspect the file."))}
+        Stamp::of(&target).ok_or_else(||io::Error::from(io::ErrorKind::NotFound))
+    }
     pub fn write(self,path:&Path,data:&[u8])->io::Result<Stamp>{
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,MoveFileExW};
@@ -248,6 +296,22 @@ fn write_existing(f: &mut File, old: &[u8], data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod folder_tests {
     use super::*;
+    #[test]
+    fn internet_export_marks_new_target_and_refuses_late_arrivals(){
+        let dir=std::env::temp_dir().join(format!("wr-internet-export-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file=dir.join("image.png");
+        let target=SaveTarget::capture(&file).unwrap();
+        target.write_new_internet(&file,b"image-data").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(),b"image-data");
+        assert_eq!(std::fs::read(dir.join("image.png:Zone.Identifier")).unwrap(),b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert!(SaveTarget::capture(&file).unwrap().write_new_internet(&file,b"replace").is_err());
+        let late=dir.join("late.png");let target=SaveTarget::capture(&late).unwrap();
+        std::fs::write(&late,b"late").unwrap();
+        assert!(target.write_new_internet(&late,b"replace").is_err());
+        assert_eq!(std::fs::read(&late).unwrap(),b"late");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn folder_leaf_rejects_aliases_paths_and_hidden_direction_changes(){
         for name in ["","..",".","CON.txt","LPT¹","COM9.foo","bad.","bad ","a:b","a/b",r"a\b","$Recycle.Bin","System Volume Information","a\u{202e}b","a\0b"]{

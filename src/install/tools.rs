@@ -78,7 +78,12 @@ pub(crate) fn wz_installed() -> bool {
 }
 
 pub(crate) fn st_install() -> Result<(), String> {
-    tool_install("rust-settings.exe", &st_dir(), Some("WinRust Settings"))
+    tool_install("rust-settings.exe", &st_dir(), Some("WinRust Settings"))?;
+    // Explicit opt-in registration is separate: the host is installed with
+    // Settings, but no browser registry keys or consent settings are changed.
+    tool_install("winrust-firefox-host.exe",&st_dir(),None)?;
+    soft("DirectX Diagnostics shortcut was not created",shortcut(&start_lnk("WinRust DirectX Diagnostics"),&st_dir().join("rust-settings.exe"),"--directx-diagnostics"));
+    Ok(())
 }
 
 pub(crate) fn st_uninstall() -> Result<(), String> {
@@ -94,6 +99,8 @@ pub(crate) fn st_uninstall() -> Result<(), String> {
         }
         let _ = fs::remove_file(&policy);
     }
+    let _=fs::remove_file(start_lnk("WinRust DirectX Diagnostics"));
+    winrust_common::proc::kill_exe(&st_dir().join("winrust-firefox-host.exe"));
     let removed = tool_remove("rust-settings.exe", &st_dir(), Some("WinRust Settings")); // also ends the night-light helper (same exe)
     // what the night-light switch left for the user: its autostart value and its setting
     let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "WinRustNightLight", "/f"]);
