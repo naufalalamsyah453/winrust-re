@@ -200,14 +200,23 @@ fn the_window_does_not_close_while_it_installs() {
 }
 
 #[test]
+fn every_installer_title_uses_the_fork_name() {
+    let be = Arc::new(Fake::new());
+    for language in ui::app::LANGS {
+        let installer = Installer::new(be.clone(), language);
+        assert!(installer.title().contains("WinRust REfork"), "{}", installer.title());
+    }
+}
+
+#[test]
 fn the_switch_of_the_language_changes_the_texts_and_the_title_and_says_what_it_did() {
     let be = Arc::new(Fake::new());
     let mut a = app(&be);
     let cx = click(&mut a, ID_LANG + 1);
     assert_eq!(a.lang, Lang::Ru);
-    assert_eq!(a.title(), "Установка WinRust");
+    assert_eq!(a.title(), "Установка WinRust REfork");
     assert_eq!(toasts(&cx).len(), 1);
-    assert!(cx.reqs.iter().any(|r| matches!(r, Req::Title(t) if t == "Установка WinRust")));
+    assert!(cx.reqs.iter().any(|r| matches!(r, Req::Title(t) if t == "Установка WinRust REfork")));
     let (label, _) = a.install_button();
     assert_eq!(label, "Установить 8 модулей");
 }

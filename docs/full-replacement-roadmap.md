@@ -1431,4 +1431,3 @@ unverified gate unchecked and the draft PR/production release separate.
 - [ ] Legacy common dialog APIs and separate picker stacks; supported third-party application integration and acceptance. Stock Firefox Save Image As remains Windows until a supported integration exists.
 
 See [compatibility instructions](../integrations/file-dialog/README.md). This is one P1 prototype increment, not completion of P1. Prior CI #50698727762 built successfully but failed the updater payload-target test; the mapping is corrected here. Do not mark CI or desktop acceptance complete before verified.
-
