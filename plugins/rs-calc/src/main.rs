@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! rs-calc [C:\Windows\System32\calc.exe ...]   The calculator of WinRust:RE, a window of `winrust-ui` in the Obsidian design. Windows starts it in place of
+//! rs-calc [C:\Windows\System32\calc.exe ...]   The calculator of WinRust Refork, a window of `winrust-ui` in the Obsidian design. Windows starts it in place of
 //! its own one (Image File Execution Options) and then puts that one's path first: it is not an argument of ours.
 //!
 //! rs-calc --render <png> [state=]<name> [light] [scale=1.5] [lang=ru] [hover=id] [focus=id] [click=id,..]   a state of the design as a picture (no window)

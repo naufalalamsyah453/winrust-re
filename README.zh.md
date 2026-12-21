@@ -1,14 +1,14 @@
 <h1 align="center">
-  <img src="assets/logo.svg" alt="WinRust RE 标志" width="64" valign="middle"> WinRust RE
+  <img src="assets/logo.svg" alt="WinRust Refork 标志" width="80" valign="middle"> WinRust Refork
 </h1>
 
 <p align="center">
-  <img alt="Windows 10 和 11，x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-14b8a6?style=flat-square&logo=windows&logoColor=white&labelColor=0f172a">
-  <img alt="用 Rust 2024 版编写" src="https://img.shields.io/badge/Rust-2024%20edition-14b8a6?style=flat-square&logo=rust&logoColor=white&labelColor=0f172a">
-  <img alt="许可证：MIT 或 Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-14b8a6?style=flat-square&labelColor=0f172a">
-  <a href="https://github.com/limeflash/winrust-re/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/limeflash/winrust-re?style=flat-square&label=release&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/releases"><img alt="所有版本的下载量" src="https://img.shields.io/github/downloads/limeflash/winrust-re/total?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/stargazers"><img alt="GitHub 星标" src="https://img.shields.io/github/stars/limeflash/winrust-re?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
+  <img alt="Windows 10 和 11，x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-087f88?style=flat-square&logo=windows&logoColor=white&labelColor=071558">
+  <img alt="用 Rust 2024 版编写" src="https://img.shields.io/badge/Rust-2024%20edition-087f88?style=flat-square&logo=rust&logoColor=white&labelColor=071558">
+  <img alt="许可证：MIT 或 Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-087f88?style=flat-square&labelColor=071558">
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/naufalalamsyah453/winrust-refork?style=flat-square&label=release&color=087f88&labelColor=071558"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases"><img alt="所有版本的下载量" src="https://img.shields.io/github/downloads/naufalalamsyah453/winrust-refork/total?style=flat-square&color=087f88&labelColor=071558"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/stargazers"><img alt="GitHub 星标" src="https://img.shields.io/github/stars/naufalalamsyah453/winrust-refork?style=flat-square&color=087f88&labelColor=071558"></a>
 </p>
 
 <p align="center">
@@ -21,21 +21,21 @@
   任务栏、开始菜单、文件资源管理器、设置、任务管理器和 Windows 搜索，全部重做成由 GPU 绘制的小型原生程序，另外还有我们自己的终端。不用 .NET，也不用 WebView：每个窗口都在几十毫秒内打开，浅色深色都是同一套设计，安装程序改动的一切都能一键还原。
 </p>
 
-<h3 align="center"><a href="https://github.com/limeflash/winrust-re/releases/latest"><ins>下载 WinRust RE</ins></a> &nbsp;·&nbsp; <a href="#安装"><ins>安装</ins></a> &nbsp;·&nbsp; <a href="#功能"><ins>浏览功能 →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>下载 WinRust Refork</ins></a> &nbsp;·&nbsp; <a href="#安装"><ins>安装</ins></a> &nbsp;·&nbsp; <a href="#功能"><ins>浏览功能 →</ins></a></h3>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp">
-    <img src="docs/screenshots/hero.webp" width="960" alt="铺满屏幕的 WinRust RE 开始菜单：顶部一排三个桌面，下面是搜索框、应用标签、带文件夹的应用网格、最近打开的文件，底部是任务栏">
+    <img src="docs/screenshots/hero.webp" width="960" alt="铺满屏幕的 WinRust Refork 开始菜单：顶部一排三个桌面，下面是搜索框、应用标签、带文件夹的应用网格、最近打开的文件，底部是任务栏">
   </picture>
 </p>
 
 <p align="center"><sub>本页所有图片都由程序自己在无窗口模式下用演示数据绘制（<a href="scripts/readme-shots.py">scripts/readme-shots.py</a>），并跟随你的 GitHub 主题切换。</sub></p>
 
 > [!WARNING]
-> WinRust RE 会关闭 Windows 搜索、隐藏任务栏，还可以代替资源管理器成为外壳。exe 没有代码签名，所以 SmartScreen 会发出警告。如果已开启系统保护，安装前会创建还原点，卸载时会撤销所有改动，但请先在备用电脑或虚拟机上试用。
+> WinRust Refork 会关闭 Windows 搜索、隐藏任务栏，还可以代替资源管理器成为外壳。exe 没有代码签名，所以 SmartScreen 会发出警告。如果已开启系统保护，安装前会创建还原点，卸载时会撤销所有改动，但请先在备用电脑或虚拟机上试用。
 >
-> **请只从 [GitHub Releases](https://github.com/limeflash/winrust-re/releases) 下载。** WinRust RE 没有官方网站：`winrust.com` 与本项目无关。
+> **请只从 [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases) 下载。** WinRust Refork 没有官方网站：`winrust.com` 与本项目无关。
 
 ## 功能
 
@@ -240,7 +240,7 @@ Wi-Fi、蓝牙、夜间模式、声音、正在播放的媒体和电池，在任
 
 ## 安装
 
-1. 从[最新版本](https://github.com/limeflash/winrust-re/releases/latest)下载 `WinRust.exe`（Windows 10 或 11，x64），或[自行构建](#构建)。
+1. 从[最新版本](https://github.com/naufalalamsyah453/winrust-refork/releases/latest)下载 `WinRust.exe`（Windows 10 或 11，x64），或[自行构建](#构建)。
 2. 以管理员身份运行。SmartScreen 会提示 exe 未签名：**更多信息 → 仍要运行**。
 3. 窗口打开时已开启推荐的程序：任务栏、搜索、任务管理器、设置、终端、WinRust Disk、照片查看器和视频播放器，资源管理器保持不变。想让 rust-explorer 成为外壳就打开它，关掉不需要的，然后按 **Install**。组件按正确顺序安装；某个失败不会影响其他组件，最后一页列出每个组件的结果。
 
@@ -306,7 +306,7 @@ flowchart LR
 
 一台机器（Windows 11，Ryzen 笔记本，NTFS SSD）；只代表数量级，不是实验室结果。
 
-| 项目 | Windows | WinRust RE | |
+| 项目 | Windows | WinRust Refork | |
 |---|---|---|---|
 | 在整个 C: 中查找文件（rust-search 对比在一个文件夹上运行 `dir /s`） | 8,340 ms | 45 ms | **快 185 倍** |
 | 复制 5,000 个小文件，约 160 MB（自研复制器对比 IFileOperation） | 16.3 s | 2.3 s | **快 7 倍** |
@@ -366,7 +366,7 @@ plugin-launcher autoupdate                    (立即检查一次更新)
 
 ## 致谢
 
-WinRust RE 是 [Lemxy 的 WinRust](https://github.com/Lemxy/WinRust) 的分支。安装程序的基础、rust-search、文件复制器以及大部分系统层面的工作来自该项目及其[贡献者](CONTRIBUTORS.md)。WinRust RE 的问题和想法请提交到[我们的 issues](https://github.com/limeflash/winrust-re/issues)。
+WinRust Refork 是 [Lemxy 的 WinRust](https://github.com/Lemxy/WinRust) 的分支。安装程序的基础、rust-search、文件复制器以及大部分系统层面的工作来自该项目及其[贡献者](CONTRIBUTORS.md)。WinRust Refork 的问题和想法请提交到[我们的 issues](https://github.com/naufalalamsyah453/winrust-refork/issues)。
 
 ## 许可证
 

@@ -1,4 +1,4 @@
-/* WinRust RE: explicit, user-invoked image export. No content scripts or
+/* WinRust Refork: explicit, user-invoked image export. No content scripts or
  * website permissions, no private browsing, no global dialog interception. */
 "use strict";
 const HOST = "winrust.firefox_picker";

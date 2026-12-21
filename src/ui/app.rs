@@ -92,6 +92,7 @@ pub struct Installer {
     hwnd: Arc<AtomicIsize>,
     pub newer: Arc<Mutex<Option<String>>>,
     pub scroll: Scroll,
+    pub(super) brand: Option<Picture>,
     pub(super) pics: HashMap<Shot, Option<Picture>>,
     /// The preview (and the text under it) comes in: a new one starts its animation.
     pub shots: u32,
@@ -135,6 +136,7 @@ impl Installer {
             hwnd: Arc::new(AtomicIsize::new(0)),
             newer: Arc::new(Mutex::new(None)),
             scroll: Scroll::default(),
+            brand: None,
             pics: HashMap::new(),
             shots: 0,
             shot_fresh: true,

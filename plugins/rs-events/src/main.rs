@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! rs-events [/c:<log>] [/l:<file.evtx>] [/f:<xpath>]   The Event Viewer of WinRust:RE, a window of `winrust-ui`. It opens in place of
+//! rs-events [/c:<log>] [/l:<file.evtx>] [/f:<xpath>]   The Event Viewer of WinRust Refork, a window of `winrust-ui`. It opens in place of
 //! Windows' own (`eventvwr.exe` and `mmc eventvwr.msc` are sent here by the installer): see `cmdline` for what of their lines is read.
 //!
 //! rs-events --render <png> <state> [light] [scale=1.5] [lang=ru] [max]   a state of the design as a picture, on made-up events

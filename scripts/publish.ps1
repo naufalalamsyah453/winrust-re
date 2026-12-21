@@ -9,7 +9,7 @@ Set-Location (Split-Path $PSScriptRoot)
 
 function Fail($m) { git reset -q 2>&1 | Out-Null; Write-Host "publish: NOT pushed - $m" -ForegroundColor Yellow; exit 1 }
 
-if ((git remote get-url origin) -notmatch 'github\.com[/:]naufalalamsyah453/winrust-re') { Fail 'origin is not naufalalamsyah453/winrust-re' }
+if ((git remote get-url origin) -notmatch 'github\.com[/:]naufalalamsyah453/winrust-refork(?:\.git)?$') { Fail 'origin is not naufalalamsyah453/winrust-refork' }
 if ((git branch --show-current) -ne 'main') { Fail 'not on main' }
 if (-not (git status --porcelain)) { if (-not $Auto) { Write-Host 'publish: nothing to commit' }; exit 0 }
 

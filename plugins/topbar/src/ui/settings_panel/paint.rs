@@ -49,7 +49,7 @@ pub(super) fn draw_item(c: &mut Canvas<'_>, f: &mut Frame<'_>, it: &Item, d: &Dc
             c.fill(tile, 12.0, d.accent.fade(0.2));
             c.icon(icons::GEAR, (tile.cx(), tile.cy()), 20.0, 1.8, d.accent.accent_text(), 0.0);
             c.text(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置"), Rect::new(r.x + 60.0, r.y + 10.0, 300.0, 19.0), Font::new(15.0, 600), INK, Align::Start);
-            c.text(t!("Вид панели и программ WinRust:RE", "Look of the bar and the WinRust:RE programs", ja: "バーと WinRust:RE プログラムの外観", pt: "Aparência da barra e dos programas da WinRust:RE", zh: "任务栏与 WinRust:RE 程序的外观"), Rect::new(r.x + 60.0, r.y + 31.0, 300.0, 15.0), SMALL, DIM, Align::Start);
+            c.text(t!("Вид панели и программ WinRust Refork", "Look of the bar and the WinRust Refork programs", ja: "バーと WinRust Refork プログラムの外観", pt: "Aparência da barra e dos programas da WinRust Refork", zh: "任务栏与 WinRust Refork 程序的外观"), Rect::new(r.x + 60.0, r.y + 31.0, 300.0, 15.0), SMALL, DIM, Align::Start);
         }
         K::Text { s, font, ink, align } => c.text(s, r, *font, ink.rgba(d.accent), *align),
         K::Rule(col) => c.fill(r, 0.0, *col),
@@ -510,7 +510,7 @@ fn draw_hero(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, when: &str, d: &Dc<
         c.fill(Rect::new(lx + sx * k, ly + sy * k, 9.0 * k, 9.0 * k), 2.2 * k, d.accent.fade(if i == 0 { 1.0 } else { 0.7 }));
     }
     c.icon("M14.5 4.5h3.2a3.2 3.2 0 0 1 0 6.4h-3.2zM14.5 10.9l5.4 9.6M14.5 4.5v16", (logo.cx(), logo.cy()), 32.0, 2.2, INK, 0.0);
-    c.text("WinRust:RE", Rect::new(r.x + 88.0, r.y + 26.5, 150.0, 15.0), SMALL, SOFT, Align::Start);
+    c.text("WinRust Refork", Rect::new(r.x + 88.0, r.y + 26.5, 150.0, 15.0), SMALL, SOFT, Align::Start);
     c.text(&d.version, Rect::new(r.x + 88.0, r.y + 45.5, 150.0, 24.0), Font::new(24.0, 600).tracking(-0.02).tabular(), INK, Align::Start);
     // the status chip
     let busy = matches!(d.upd, Upd::Busy(_));

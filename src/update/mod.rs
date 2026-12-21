@@ -14,7 +14,7 @@ pub(crate) use swap::swap_all; // also the installer's update of the terminal, w
 
 /// The owner's ed25519 public key (`winrust-sign keygen`). The private half never enters the repository.
 const KEY: &str = include_str!("../../update-key.pub");
-pub(crate) const BASE: &str = "https://github.com/naufalalamsyah453/winrust-re/releases";
+pub(crate) const BASE: &str = "https://github.com/naufalalamsyah453/winrust-refork/releases";
 const TASK: &str = "WinRust-update";
 /// The "Installed apps" entry: WinRust can be removed from Windows Settings even when the downloaded exe is gone (#178).
 const ARP: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinRust";
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn update_channel_is_the_fork() {
-        assert_eq!(BASE, "https://github.com/naufalalamsyah453/winrust-re/releases");
+        assert_eq!(BASE, "https://github.com/naufalalamsyah453/winrust-refork/releases");
         assert_eq!(KEY.trim().len(), 64);
     }
 

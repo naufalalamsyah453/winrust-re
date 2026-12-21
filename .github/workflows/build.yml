@@ -52,7 +52,7 @@ jobs:
           path: target/release/plugin-launcher.exe
   publish:
     needs: build
-    if: github.repository == 'naufalalamsyah453/winrust-re' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.repository == 'naufalalamsyah453/winrust-refork' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write

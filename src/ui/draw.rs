@@ -33,7 +33,6 @@ const CLOSE: &str = "M7 7l10 10M17 7L7 17";
 const INFO: &str = "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 8h.01";
 /// The Windows mark of the badge on the tile of the file manager alone (the mockup's 12-unit squares on the 24-unit grid).
 const WINDOWS: &str = "M2 2h8.8v8.8H2zM13.2 2H22v8.8h-8.8zM2 13.2h8.8V22H2zM13.2 13.2H22V22h-8.8z";
-const LOGO_R: &str = "M14.5 5h3.5a3 3 0 0 1 0 6h-3.5zM14.5 11l5.5 9M14.5 5v15";
 
 /// An animation started at will, as the mockup's `animation: <name> <dur> <ease> <delay>`: 0 to 1, restarted when `fresh`.
 fn play(f: &mut Frame<'_>, key: i32, fresh: bool, dur: u32, delay: u32, ease: CubicBezier) -> f32 {
@@ -131,16 +130,18 @@ impl Installer {
         let acc = ui_look::accent();
         c.fill(Rect::new(0.0, 0.0, w, TITLE_H), 0.0, look::BAR);
         c.fill(Rect::new(0.0, TITLE_H, w, 1.0), 0.0, Rgba::white(0.05));
-        // the mark: two squares of the accent and an R
-        let k = 28.0 / 24.0;
-        let (lx, ly) = (18.0, 14.0);
-        c.fill(Rect::new(lx + 2.0 * k, ly + 2.0 * k, 9.5 * k, 9.5 * k), 2.4 * k, acc);
-        c.fill(Rect::new(lx + 2.0 * k, ly + 12.5 * k, 9.5 * k, 9.5 * k), 2.4 * k, acc.fade(0.72));
-        c.icon(LOGO_R, (lx + 14.0, ly + 14.0), 28.0, 2.0, T1, 0.0);
+        // The same artwork as resource 1, also available in the headless preview.
+        if self.brand.as_ref().is_none_or(|p| c.picture_stale(p)) {
+            self.brand = super::preview::decode(include_bytes!("../../assets/logo.png"))
+                .and_then(|d| c.pixels(&d.px, d.w as i32, d.h as i32));
+        }
+        if let Some(mark) = &self.brand {
+            c.picture_in(mark, Rect::new(14.0, 10.0, 36.0, 36.0), 0.0, 1.0, Sample::Smooth);
+        }
         // the name, the version and the line under them
         let name_f = Font::new(15.0, 600).tracking(-0.01);
-        let nw = c.measure("WinRust", name_f).ceil();
-        c.text("WinRust", Rect::new(58.0, 10.5, nw + 2.0, 18.0), name_f, T1, Align::Start);
+        let nw = c.measure("WinRust Refork", name_f).ceil();
+        c.text("WinRust Refork", Rect::new(58.0, 10.5, nw + 2.0, 18.0), name_f, T1, Align::Start);
         let mut x = 58.0 + nw + 8.0;
         x += pill(c, x, 19.5, 18.0, 7.0, 9.0, &self.version, Font::new(11.0, 500), Rgba::white(0.07), T2) + 8.0;
         if let Some(v) = self.newer_version() {

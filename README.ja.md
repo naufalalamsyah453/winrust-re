@@ -1,14 +1,14 @@
 <h1 align="center">
-  <img src="assets/logo.svg" alt="WinRust RE のロゴ" width="64" valign="middle"> WinRust RE
+  <img src="assets/logo.svg" alt="WinRust Refork のロゴ" width="80" valign="middle"> WinRust Refork
 </h1>
 
 <p align="center">
-  <img alt="Windows 10 / 11、x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-14b8a6?style=flat-square&logo=windows&logoColor=white&labelColor=0f172a">
-  <img alt="Rust 2024 エディション" src="https://img.shields.io/badge/Rust-2024%20edition-14b8a6?style=flat-square&logo=rust&logoColor=white&labelColor=0f172a">
-  <img alt="ライセンス: MIT または Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-14b8a6?style=flat-square&labelColor=0f172a">
-  <a href="https://github.com/limeflash/winrust-re/releases/latest"><img alt="最新リリース" src="https://img.shields.io/github/v/release/limeflash/winrust-re?style=flat-square&label=release&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/releases"><img alt="全リリースのダウンロード数" src="https://img.shields.io/github/downloads/limeflash/winrust-re/total?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/stargazers"><img alt="GitHub のスター" src="https://img.shields.io/github/stars/limeflash/winrust-re?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
+  <img alt="Windows 10 / 11、x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-087f88?style=flat-square&logo=windows&logoColor=white&labelColor=071558">
+  <img alt="Rust 2024 エディション" src="https://img.shields.io/badge/Rust-2024%20edition-087f88?style=flat-square&logo=rust&logoColor=white&labelColor=071558">
+  <img alt="ライセンス: MIT または Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-087f88?style=flat-square&labelColor=071558">
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><img alt="最新リリース" src="https://img.shields.io/github/v/release/naufalalamsyah453/winrust-refork?style=flat-square&label=release&color=087f88&labelColor=071558"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases"><img alt="全リリースのダウンロード数" src="https://img.shields.io/github/downloads/naufalalamsyah453/winrust-refork/total?style=flat-square&color=087f88&labelColor=071558"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/stargazers"><img alt="GitHub のスター" src="https://img.shields.io/github/stars/naufalalamsyah453/winrust-refork?style=flat-square&color=087f88&labelColor=071558"></a>
 </p>
 
 <p align="center">
@@ -21,21 +21,21 @@
   タスク バー、スタート、エクスプローラー、設定、タスク マネージャー、Windows Search を、GPU で描く小さなネイティブ プログラムとして作り直し、独自のターミナルも加えました。.NET も WebView も使いません。どのウィンドウも数十ミリ秒で開き、ライトでもダークでも同じデザインでそろい、インストーラーが変えたものはボタンひとつで元に戻ります。
 </p>
 
-<h3 align="center"><a href="https://github.com/limeflash/winrust-re/releases/latest"><ins>WinRust RE をダウンロード</ins></a> &nbsp;·&nbsp; <a href="#インストール"><ins>インストール</ins></a> &nbsp;·&nbsp; <a href="#機能"><ins>ツアー →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>WinRust Refork をダウンロード</ins></a> &nbsp;·&nbsp; <a href="#インストール"><ins>インストール</ins></a> &nbsp;·&nbsp; <a href="#機能"><ins>ツアー →</ins></a></h3>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp">
-    <img src="docs/screenshots/hero.webp" width="960" alt="画面全体を覆う WinRust RE のスタート。上に 3 つのデスクトップ、その下に検索欄、アプリのタブ、フォルダーを含むアプリのグリッド、最近使ったファイル、下端にバー">
+    <img src="docs/screenshots/hero.webp" width="960" alt="画面全体を覆う WinRust Refork のスタート。上に 3 つのデスクトップ、その下に検索欄、アプリのタブ、フォルダーを含むアプリのグリッド、最近使ったファイル、下端にバー">
   </picture>
 </p>
 
 <p align="center"><sub>このページの画像はすべて、プログラム自身がウィンドウを出さずにデモ データから描いたものです（<a href="scripts/readme-shots.py">scripts/readme-shots.py</a>）。GitHub のテーマに合わせて切り替わります。</sub></p>
 
 > [!WARNING]
-> WinRust RE は Windows Search を無効にし、タスク バーを隠し、エクスプローラーに代わってシェルになることもできます。exe はコード署名されていないため、SmartScreen の警告が出ます。システムの保護が有効なら、インストール前に復元ポイントが作られ、アンインストールですべての変更が元に戻りますが、まずは予備の PC か仮想マシンで試してください。
+> WinRust Refork は Windows Search を無効にし、タスク バーを隠し、エクスプローラーに代わってシェルになることもできます。exe はコード署名されていないため、SmartScreen の警告が出ます。システムの保護が有効なら、インストール前に復元ポイントが作られ、アンインストールですべての変更が元に戻りますが、まずは予備の PC か仮想マシンで試してください。
 >
-> **ダウンロードは [GitHub Releases](https://github.com/limeflash/winrust-re/releases) からのみ。** WinRust RE に公式サイトはありません。`winrust.com` は当プロジェクトとは無関係です。
+> **ダウンロードは [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases) からのみ。** WinRust Refork に公式サイトはありません。`winrust.com` は当プロジェクトとは無関係です。
 
 ## 機能
 
@@ -240,7 +240,7 @@ Windows 自身のコーデックで動く小さなプレーヤー: シーク時�
 
 ## インストール
 
-1. [最新リリース](https://github.com/limeflash/winrust-re/releases/latest)から `WinRust.exe` をダウンロード（Windows 10 または 11、x64）するか、[自分でビルド](#ビルド)します。
+1. [最新リリース](https://github.com/naufalalamsyah453/winrust-refork/releases/latest)から `WinRust.exe` をダウンロード（Windows 10 または 11、x64）するか、[自分でビルド](#ビルド)します。
 2. 管理者として実行します。署名のない exe なので SmartScreen が警告します: **詳細情報 → 実行**。
 3. ウィンドウは推奨プログラムがオンの状態で開きます: バー、検索、タスク マネージャー、設定、ターミナル、WinRust Disk、フォト ビューアー、ビデオ プレーヤー。エクスプローラーはそのまま残ります。rust-explorer をシェルにしたいならオンに、要らないものはオフにして **Install** を押します。コンポーネントは正しい順に入り、1 つが失敗してもほかは止まらず、最後のページにそれぞれの結果が並びます。
 
@@ -306,7 +306,7 @@ flowchart LR
 
 1 台のマシン（Windows 11、Ryzen ノート、NTFS の SSD）での計測です。桁の目安であり、厳密な実験値ではありません。
 
-| 項目 | Windows | WinRust RE | |
+| 項目 | Windows | WinRust Refork | |
 |---|---|---|---|
 | C: 全体からファイルを探す（rust-search と、1 フォルダーへの `dir /s`） | 8,340 ms | 45 ms | **185 倍速い** |
 | 小さなファイル 5,000 個、約 160 MB のコピー（独自のコピー機能と IFileOperation） | 16.3 秒 | 2.3 秒 | **7 倍速い** |
@@ -366,7 +366,7 @@ plugin-launcher autoupdate                    (今すぐ更新を 1 回確認)
 
 ## クレジット
 
-WinRust RE は [Lemxy による WinRust](https://github.com/Lemxy/WinRust) のフォークです。インストーラーの土台、rust-search、ファイルのコピー機能、システム周りの作業の多くは、そのプロジェクトと[コントリビューター](CONTRIBUTORS.md)によるものです。WinRust RE へのバグ報告やアイデアは[こちらの issues](https://github.com/limeflash/winrust-re/issues) へ。
+WinRust Refork は [Lemxy による WinRust](https://github.com/Lemxy/WinRust) のフォークです。インストーラーの土台、rust-search、ファイルのコピー機能、システム周りの作業の多くは、そのプロジェクトと[コントリビューター](CONTRIBUTORS.md)によるものです。WinRust Refork へのバグ報告やアイデアは[こちらの issues](https://github.com/naufalalamsyah453/winrust-refork/issues) へ。
 
 ## ライセンス
 

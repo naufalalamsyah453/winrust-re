@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! rs-notepad [/A | /W] [file]       The notepad of WinRust:RE, a window of `winrust-ui` in the Obsidian design.
+//! rs-notepad [/A | /W] [file]       The notepad of WinRust Refork, a window of `winrust-ui` in the Obsidian design.
 //! rs-notepad [/P | /PT] file [printer]   prints the file and ends
 //! rs-notepad --wait file            a window of its own, for a program that waits until the file is closed (see `single`)
 //!

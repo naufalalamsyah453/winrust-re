@@ -1,14 +1,14 @@
 <h1 align="center">
-  <img src="assets/logo.svg" alt="Логотип WinRust RE" width="64" valign="middle"> WinRust RE
+  <img src="assets/logo.svg" alt="Логотип WinRust Refork" width="80" valign="middle"> WinRust Refork
 </h1>
 
 <p align="center">
-  <img alt="Windows 10 и 11, x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-14b8a6?style=flat-square&logo=windows&logoColor=white&labelColor=0f172a">
-  <img alt="Написано на Rust, редакция 2024" src="https://img.shields.io/badge/Rust-2024%20edition-14b8a6?style=flat-square&logo=rust&logoColor=white&labelColor=0f172a">
-  <img alt="Лицензия MIT или Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-14b8a6?style=flat-square&labelColor=0f172a">
-  <a href="https://github.com/limeflash/winrust-re/releases/latest"><img alt="Последний релиз" src="https://img.shields.io/github/v/release/limeflash/winrust-re?style=flat-square&label=release&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/releases"><img alt="Скачивания всех релизов" src="https://img.shields.io/github/downloads/limeflash/winrust-re/total?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/stargazers"><img alt="Звёзды на GitHub" src="https://img.shields.io/github/stars/limeflash/winrust-re?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
+  <img alt="Windows 10 и 11, x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-087f88?style=flat-square&logo=windows&logoColor=white&labelColor=071558">
+  <img alt="Написано на Rust, редакция 2024" src="https://img.shields.io/badge/Rust-2024%20edition-087f88?style=flat-square&logo=rust&logoColor=white&labelColor=071558">
+  <img alt="Лицензия MIT или Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-087f88?style=flat-square&labelColor=071558">
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><img alt="Последний релиз" src="https://img.shields.io/github/v/release/naufalalamsyah453/winrust-refork?style=flat-square&label=release&color=087f88&labelColor=071558"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases"><img alt="Скачивания всех релизов" src="https://img.shields.io/github/downloads/naufalalamsyah453/winrust-refork/total?style=flat-square&color=087f88&labelColor=071558"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/stargazers"><img alt="Звёзды на GitHub" src="https://img.shields.io/github/stars/naufalalamsyah453/winrust-refork?style=flat-square&color=087f88&labelColor=071558"></a>
 </p>
 
 <p align="center">
@@ -21,21 +21,21 @@
   Панель задач, «Пуск», Проводник, Параметры, Диспетчер задач и поиск Windows — заново, в виде маленьких нативных программ, которые рисует видеокарта, и в придачу свой терминал. Никакого .NET и WebView: любое окно открывается за десятки миллисекунд, у всех один дизайн, светлый или тёмный, а всё, что изменил установщик, возвращается одной кнопкой.
 </p>
 
-<h3 align="center"><a href="https://github.com/limeflash/winrust-re/releases/latest"><ins>Скачать WinRust RE</ins></a> &nbsp;·&nbsp; <a href="#установка"><ins>Установка</ins></a> &nbsp;·&nbsp; <a href="#возможности"><ins>Обзор →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>Скачать WinRust Refork</ins></a> &nbsp;·&nbsp; <a href="#установка"><ins>Установка</ins></a> &nbsp;·&nbsp; <a href="#возможности"><ins>Обзор →</ins></a></h3>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp">
-    <img src="docs/screenshots/hero.webp" width="960" alt="«Пуск» WinRust RE на весь экран: сверху три рабочих стола, под ними поле поиска, вкладки приложений, сетка приложений с папками, недавние файлы и панель внизу">
+    <img src="docs/screenshots/hero.webp" width="960" alt="«Пуск» WinRust Refork на весь экран: сверху три рабочих стола, под ними поле поиска, вкладки приложений, сетка приложений с папками, недавние файлы и панель внизу">
   </picture>
 </p>
 
 <p align="center"><sub>Все картинки на этой странице нарисованы самими программами, без окна, по их демо-данным (<a href="scripts/readme-shots.py">scripts/readme-shots.py</a>), и подстраиваются под тему GitHub.</sub></p>
 
 > [!WARNING]
-> WinRust RE отключает поиск Windows, прячет панель задач и может заменить Проводник в роли оболочки. Exe не подписан, поэтому SmartScreen будет предупреждать. Перед установкой создаётся точка восстановления, если включена защита системы, а при удалении всё откатывается, но сначала попробуйте на запасном компьютере или в виртуальной машине.
+> WinRust Refork отключает поиск Windows, прячет панель задач и может заменить Проводник в роли оболочки. Exe не подписан, поэтому SmartScreen будет предупреждать. Перед установкой создаётся точка восстановления, если включена защита системы, а при удалении всё откатывается, но сначала попробуйте на запасном компьютере или в виртуальной машине.
 >
-> **Скачивайте только из [GitHub Releases](https://github.com/limeflash/winrust-re/releases).** Сайта у WinRust RE нет: `winrust.com` не наш.
+> **Скачивайте только из [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases).** Сайта у WinRust Refork нет: `winrust.com` не наш.
 
 ## Возможности
 
@@ -240,7 +240,7 @@ Win+Shift+S — снимок области, окна или всего экра
 
 ## Установка
 
-1. Скачайте `WinRust.exe` из [последнего релиза](https://github.com/limeflash/winrust-re/releases/latest) (Windows 10 или 11, x64) или [соберите сами](#сборка).
+1. Скачайте `WinRust.exe` из [последнего релиза](https://github.com/naufalalamsyah453/winrust-refork/releases/latest) (Windows 10 или 11, x64) или [соберите сами](#сборка).
 2. Запустите от имени администратора. SmartScreen предупредит о неподписанном exe: **Подробнее → Выполнить в любом случае**.
 3. Окно откроется с уже включёнными рекомендуемыми программами: панель, поиск, Диспетчер задач, Параметры, Терминал, WinRust Disk, просмотр фото и видеоплеер; Проводник остаётся на месте. Включите rust-explorer, если хотите сделать его оболочкой, выключите лишнее и нажмите **Install**. Компоненты ставятся в правильном порядке; если один не встал, остальные всё равно ставятся, а последняя страница показывает результат по каждому.
 
@@ -306,7 +306,7 @@ flowchart LR
 
 Один компьютер (Windows 11, ноутбук на Ryzen, NTFS на SSD); порядок величин, а не лабораторные замеры.
 
-| Что | Windows | WinRust RE | |
+| Что | Windows | WinRust Refork | |
 |---|---|---|---|
 | Найти файл на всём C: (rust-search против `dir /s` по одной папке) | 8 340 мс | 45 мс | **в 185 раз быстрее** |
 | Скопировать 5 000 мелких файлов, ~160 МБ (свой копировщик против IFileOperation) | 16,3 с | 2,3 с | **в 7 раз быстрее** |
@@ -366,7 +366,7 @@ plugin-launcher autoupdate                    (одна проверка обн�
 
 ## Благодарности
 
-WinRust RE — форк [WinRust от Lemxy](https://github.com/Lemxy/WinRust). Основа установщика, rust-search, копировщик файлов и большая часть системной работы пришли из этого проекта и от его [участников](CONTRIBUTORS.md). Ошибки и идеи для WinRust RE — в [наши issues](https://github.com/limeflash/winrust-re/issues).
+WinRust Refork — форк [WinRust от Lemxy](https://github.com/Lemxy/WinRust). Основа установщика, rust-search, копировщик файлов и большая часть системной работы пришли из этого проекта и от его [участников](CONTRIBUTORS.md). Ошибки и идеи для WinRust Refork — в [наши issues](https://github.com/naufalalamsyah453/winrust-refork/issues).
 
 ## Лицензия
 

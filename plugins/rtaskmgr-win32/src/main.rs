@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! rtaskmgr-win32   The Task Manager of WinRust:RE: a window of `winrust-ui` in the Obsidian design.
+//! rtaskmgr-win32   The Task Manager of WinRust Refork: a window of `winrust-ui` in the Obsidian design.
 //!
 //! rtaskmgr-win32 [--tray]                  the window (or, with --tray, only the tray icon until it is asked for)
 //! rtaskmgr-win32 --render <png> state=<name> [light] [scale=1.5] [max] [lang=ru]   a state of the design as a picture: no window, made-up processes
