@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="assets/logo.svg" alt="WinRust RE logo" width="64" valign="middle"> WinRust RE
+  <img src="assets/logo.svg" alt="WinRust RE logo" width="64" valign="middle"> WinRust REfork
 </h1>
 
 <p align="center">
