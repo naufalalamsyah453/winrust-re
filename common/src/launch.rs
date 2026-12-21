@@ -314,6 +314,9 @@ mod system_configuration_tests {
         assert!(directx_diagnostics_target("\"DXDIAG.EXE\"",""));
         assert!(is_program("dxdiag"));
         assert!(!directx_diagnostics_target("dxdiag","/t report.txt"));
+        assert!(!directx_diagnostics_target("dxdiag.exe","/x report.xml"));
+        assert!(!directx_diagnostics_target("dxdiag.exe.lnk",""));
+        assert!(directx_diagnostics_target("  DXDIAG  ","  "));
         assert!(!directx_diagnostics_target(r"D:\other\dxdiag.exe",""));
         assert!(!directx_diagnostics_target(r".\dxdiag.exe",""));
         if let Some(root)=std::env::var_os("SystemRoot"){

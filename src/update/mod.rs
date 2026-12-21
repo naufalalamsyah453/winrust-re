@@ -32,7 +32,8 @@ pub(crate) fn targets(name: &str) -> Vec<PathBuf> {
     let pf = program_files();
     match name {
         "WinRust.exe" => vec![self_exe()],
-        "rs.exe" | "rs-launcher.exe" => vec![prog_dir().join(name)],
+        "rs.exe" => vec![prog_dir().join(name)],
+        "rs-launcher.exe" => vec![prog_dir().join(name), bar_dir().join("winrust-run.exe")],
         "Task manager.exe" => vec![tm_dir().join("rtaskmgr-win32.exe")],
         "rs-du.exe" => vec![tm_dir().join(name)],
         "debloat.exe" => vec![tm_dir().join(name), db_dir().join(name)],
@@ -153,6 +154,22 @@ pub(crate) fn autoupdate() -> Result<String, String> {
     r.and(own)
 }
 
+// swap_all expects every target to have a previous version. Publish the first
+// copy separately, only for an existing taskbar. Never overwrite a racing file.
+fn add_run_helper(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dst = dir.join("winrust-run.exe");
+    if !dir.join("topbar.exe").is_file() || dst.try_exists()? { return Ok(()); }
+    let tmp = dir.join(format!("winrust-run-{}.tmp", std::process::id()));
+    let mut f = fs::File::create_new(&tmp)?;
+    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    let result = result.and_then(|_| fs::hard_link(&tmp, &dst));
+    let _ = fs::remove_file(tmp);
+    result
+}
+
+
 /// A release may ship WinRust.exe alone (the plugins ride inside it). Once the auto-updater has put such a release in
 /// (version.txt is this copy's own version), this copy replaces installed plugins that differ from the ones it carries,
 /// once per version (plugins.txt). A plugin updated by hand afterwards (`update`, a dev build) is left alone.
@@ -189,6 +206,11 @@ fn from_self(work: &Path) -> Result<String, String> {
         }
     }
     for (name, bytes) in PAYLOAD.iter() {
+        if *name == "rs-launcher.exe" {
+            if let Err(e) = add_run_helper(&bar_dir(), bytes) {
+                errs.push(format!("WinRust Run: {e}"));
+            }
+        }
         let sha = sha256_hex(bytes);
         let (stale, unreadable) = stale_targets(name, &sha);
         errs.extend(unreadable);
@@ -353,6 +375,20 @@ fn enable() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_helper_only_migrates_installed_taskbars() {
+        let dir = std::env::temp_dir().join(format!("wr-run-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("winrust-run.exe");
+        add_run_helper(&dir, b"first").unwrap();
+        assert!(!helper.exists());
+        fs::write(dir.join("topbar.exe"), b"bar").unwrap();
+        add_run_helper(&dir, b"first").unwrap();
+        add_run_helper(&dir, b"second").unwrap();
+        assert_eq!(fs::read(helper).unwrap(), b"first");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn update_channel_is_the_fork() {

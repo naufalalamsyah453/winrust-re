@@ -1358,7 +1358,17 @@ Run one CI at a time; preserve the acceptance matrix below.
   regression check, not a migration feature.
 - [x] Search local fixed/removable non-NTFS volumes under the caller identity, skip reparse points, bound traversal and discard results when media changes. The CLI allows longer scans than interactive clients.
 
-## P2 — administration (after v0.8.36)
+## Post-0.8.37 P1 corrections
+
+- [x] Route interactive DxDiag through the WinRust Settings component in Start, Run, launcher results, Rust Explorer and Task Manager. A bar-only install gets a one-shot Run window without registering Alt+Space. Explicit diagnostic export arguments remain with Windows. No machine-wide redirect for unrelated launchers.
+- [x] Bar settings → Integration → WinRust file dialogs. Opt in to a companion picker for recognized standard Windows dialogs across applications. The original application validates and confirms the selected path. Turning it off stops new assistance. The existing broker supports applications that integrate directly.
+- [ ] Desktop checks after release. Try Win+R with and without Search installed, run dxdiag from Start, request an export with /t, and compare with a same-named executable outside Windows. Confirm that DxDiag needs Settings. Try Firefox file upload, Save Image As, Chrome, Edge and a classic Win32 Open dialog. Test cancellation, switching tabs, closing the original window and turning assistance off. Custom dialogs, elevated targets, virtual locations and unsupported languages may keep the native workflow. No universal replacement claim.
+
+## P2 — administration (in development)
+
+Settings → About → Administration provides local, on-demand snapshots with filtering, paging, copy and refresh. The first six tabs query services, scheduled tasks, processes, performance counters, computer details and firewall profiles/rules. Queries use fixed Windows PowerShell commands on a worker. F5 refreshes. Windows handles credential management and configuration changes via explicit buttons. No credential enumeration. No service installation or policy changes.
+- [x] Initial administration views and native handoff integrated into Settings.
+- [ ] Verify counts and localized output as a normal user, unavailable providers, denied access, slow queries, switching tabs and removal with Settings. Full native editing remains open.
 - [ ] Services, Task Scheduler, Resource/Performance Monitor.
 - [ ] Computer Management, Firewall management, Credential Manager.
 - [ ] Integrate tools into Settings and safe installer/uninstaller, keep

@@ -533,7 +533,14 @@ fn run_command(cmd: &str, admin: bool) {
     let (exe, args) = split_command(&crate::expand_env(cmd), |p| std::path::Path::new(p).exists());
     // SAFETY: a lookup on PATH.
     let target = unsafe { crate::resolve_cmd(&exe) };
-    match start_of(target, &args, admin) {
+    let start = match winrust_common::launch::settings_tool_command(&exe, &args)
+        .or_else(|| winrust_common::launch::settings_tool_command(&target, &args))
+    {
+        Some((path, opts)) if admin => Start::Admin(path.to_string_lossy().into_owned(), opts.join(" ")),
+        Some((path, opts)) => Start::User(path.to_string_lossy().into_owned(), opts),
+        None => start_of(target, &args, admin),
+    };
+    match start {
         // SAFETY: `open` hands the path to the shell with the user's token.
         Start::Open(target) => unsafe { crate::open(&crate::wide(&target)) },
         Start::User(target, argv) => {
@@ -556,13 +563,14 @@ fn run_command(cmd: &str, admin: bool) {
 
 /// The tools the mockup lists, with what they are in the user's language.
 fn commands(q: &str) -> Vec<Row> {
-    let list: [(&str, &str, &'static str); 7] = [
+    let list: [(&str, &str, &'static str); 8] = [
         ("control", t!("Панель управления", "Control Panel", ja: "コントロール パネル", pt: "Painel de Controle", zh: "控制面板"), "M4 7h10M18 7h2M4 17h2M10 17h10M14 5v4M6 15v4"),
         ("taskmgr", t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器"), ""),
         ("regedit", t!("Редактор реестра", "Registry Editor", ja: "レジストリ エディター", pt: "Editor do Registro", zh: "注册表编辑器"), "M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5"),
         ("powershell", "Windows PowerShell", TERMINAL),
         ("cmd", t!("Командная строка", "Command Prompt", ja: "コマンド プロンプト", pt: "Prompt de Comando", zh: "命令提示符"), TERMINAL),
         ("%appdata%", t!("Папка AppData (Roaming)", "AppData folder (Roaming)", ja: "AppData フォルダー (Roaming)", pt: "Pasta AppData (Roaming)", zh: "AppData 文件夹 (Roaming)"), ""),
+        ("dxdiag", "DirectX Diagnostics", super::icons::GEAR),
         ("msconfig", t!("Конфигурация системы, загрузка", "System Configuration, boot", ja: "システム構成、ブート", pt: "Configuração do Sistema, inicialização", zh: "系统配置、启动"), super::icons::GEAR),
     ];
     let run = t!("Запустить", "Run", ja: "実行", pt: "Executar", zh: "运行");
@@ -837,6 +845,13 @@ mod tests {
         assert_eq!(sp("ms-settings:network-wifi"), ("ms-settings:network-wifi".into(), String::new()));
         assert_eq!(sp("https://example.test/a b"), ("https://example.test/a b".into(), String::new()));
         assert_eq!(sp("  ping  -n 1 localhost "), ("ping".into(), "-n 1 localhost".into()));
+    }
+
+    #[test]
+    fn directx_search_returns_a_command() {
+        let rows = commands("dxdiag");
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0].run, Run::Cmd(name) if name == "dxdiag"));
     }
 
     #[test]

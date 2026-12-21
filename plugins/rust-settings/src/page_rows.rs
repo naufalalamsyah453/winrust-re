@@ -482,5 +482,6 @@ pub(crate) fn about_rows() -> Vec<Group> {
     if o.flag(&more::Flag::AutoUpdate).is_some() {
         windows.push(Line::new(Row::Flag(t!("Обновлять автоматически", "Update automatically", ja: "自動的に更新する", pt: "Atualizar automaticamente", zh: "自动更新").into(), more::Flag::AutoUpdate)));
     }
+    windows.push(Line::new(Row::Item("Administration".into(),String::new(),Cmd::Administration)).key("admin-tools").subtitle("Services, scheduled tasks, resources, performance, computer, firewall and credentials"));
     vec![Group::new(t!("Устройство", "Device", ja: "デバイス", pt: "Dispositivo", zh: "设备")).act(t!("Копировать", "Copy"), false, GAct::Copy).rows(device), Group::new("Windows").rows(windows)]
 }

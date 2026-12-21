@@ -110,6 +110,7 @@ const CLEAR: i32 = 42;
 const GO_BUTTONS: i32 = 43;
 const START_ICON: i32 = 44;
 const EMOJI_GIF: i32 = 45;
+const FILE_ASSIST: i32 = 46;
 const COLOR_ROW: i32 = 100; // + row
 const CHIP: i32 = 2000; // + row * 20 + chip (12 is "as in the theme")
 const OPACITY: i32 = 300;
@@ -209,6 +210,7 @@ impl Page {
 pub enum Act {
     StartIcon,
     EmojiGif,
+    FileAssist,
     /// The bar's look, size or side changed: repaint, move, and bring the panel along.
     Relook,
     /// The language changed.
@@ -1042,6 +1044,7 @@ impl SettingsPanel {
                     rows: vec![
                         sw(0, t!("Отключить поиск Windows (WSearch)", "Turn off Windows Search (WSearch)", ja: "Windows Search (WSearch) をオフにする", pt: "Desativar a Pesquisa do Windows (WSearch)", zh: "关闭 Windows 搜索 (WSearch)"), t!("При удалении всё вернётся как было", "Put back when WinRust is removed", ja: "WinRust の削除時に元に戻ります", pt: "Volta ao normal ao remover o WinRust", zh: "卸载 WinRust 时恢复"), s.wsearch_off.unwrap_or(false)),
                         sw(0, t!("Скрыть панель задач Windows", "Hide the Windows taskbar", ja: "Windows のタスク バーを隠す", pt: "Ocultar a barra de tarefas do Windows", zh: "隐藏 Windows 任务栏"), "", s.taskbar_hidden),
+                        sw(FILE_ASSIST,"WinRust file dialogs","Help with Open and Save As in other apps. Confirm in the original window.",crate::file_assist::enabled()),
                     ],
                 },
             ],
@@ -1522,6 +1525,7 @@ impl Content for SettingsPanel {
             GO_BUTTONS => self.go(Page::Buttons, true),
             START_ICON => cx.run(move || act(Act::StartIcon)),
             EMOJI_GIF => cx.run(move || act(Act::EmojiGif)),
+            FILE_ASSIST => cx.run(move || act(Act::FileAssist)),
             GO_WIDGETS => self.go(Page::Widgets, true),
             GO_WINDOWS => self.go(Page::Windows, true),
             GO_KEYS => self.go(Page::Keys, true),

@@ -3,7 +3,7 @@ use crate::{
     core::App, frame::{Button, Cx, Frame, Id, Mods}, gfx::{Align, Canvas, Rect},
     window::{Options, post, run},
 };
-use super::{caption, explorer, picker::{Choice, Picker}};
+use super::{caption, explorer, picker::{Choice, Picker, Mode}};
 use std::{sync::mpsc::{self, Sender}};
 
 const READY: u32 = 0x8001;
@@ -11,8 +11,17 @@ const READY: u32 = 0x8001;
 /// Call only on a fresh worker with its own message queue.
 /// Cancellation and host failure never launch a second dialog.
 pub fn open(title: &'static str, label: &'static str, extensions: &'static [&'static str]) -> Choice {
+    display(title, label, extensions, None)
+}
+
+/// Assisted selection leaves the caller responsible for validation and confirmation.
+pub fn assist(mode: Mode, app: String) -> Choice {
+    display("WinRust Explorer", "All files", &[], Some((mode, app)))
+}
+
+fn display(title: &'static str, label: &'static str, extensions: &'static [&'static str], assist: Option<(Mode,String)>) -> Choice {
     let (send, recv) = mpsc::channel();
-    let dialog = Browser { title, label, extensions, picker: None, send };
+    let dialog = Browser { title, label, extensions, assist, picker: None, send };
     let code = run(Box::new(dialog), Options {
         class: "WinRustCompactBrowse", size: (744.0, 540.0), icon: 0, place_file: None,
     });
@@ -24,6 +33,7 @@ struct Browser {
     title: &'static str,
     label: &'static str,
     extensions: &'static [&'static str],
+    assist: Option<(Mode,String)>,
     picker: Option<Picker>,
     send: Sender<Choice>,
 }
@@ -48,7 +58,11 @@ impl App for Browser {
     fn start(&mut self, hwnd: isize) { post(hwnd, READY, 0, 0); }
     fn message(&mut self, msg: u32, _: usize, _: isize, cx: &mut Cx) {
         if msg == READY && self.picker.is_none() {
-            self.picker = Some(Picker::open_filtered(None, self.title, self.label, self.extensions, cx));
+            self.picker = Some(if let Some((mode, app)) = &self.assist {
+                let action = match mode { Mode::Open => "Open", Mode::Save => "Save as", Mode::Folder => "Select folder" };
+                let dir = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_default();
+                Picker::compatibility(*mode, &dir, None, &format!("{action} for {app}"), vec![], 0, "", false, cx)
+            } else { Picker::open_filtered(None, self.title, self.label, self.extensions, cx) });
             cx.invalidate();
         }
     }
@@ -58,7 +72,7 @@ impl App for Browser {
         let cap = Rect::new(0.0,0.0,w,36.0);
         c.fill(cap,0.0,explorer::BAR);
         let right = caption::window_buttons(c,f,cap);
-        c.text_fit("WinRust Explorer",Rect::new(14.0,0.0,right-24.0,36.0),
+        c.text_fit(if self.assist.is_some() { "WinRust Explorer  ·  Confirm in the original app" } else { "WinRust Explorer" },Rect::new(14.0,0.0,right-24.0,36.0),
                    explorer::BODY_M,explorer::T1,Align::Start);
         if let Some(p) = &mut self.picker { p.draw(c,f,Rect::new(0.0,36.0,w,h-36.0)); }
     }

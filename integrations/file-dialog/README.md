@@ -2,6 +2,12 @@
 
 Install Settings with WinRust REfork 0.8.37. Run the client as a normal user. Each request runs in its own process. The application retains responsibility for opening or writing the selected path.
 
+## Cross-application assistance (development branch)
+
+Enable **Bar settings → Integration → WinRust file dialogs** to use the WinRust picker alongside recognized Windows dialogs. It is off by default. The bar checks the foreground window for a standard dialog, an English or Indonesian Open, Save or folder title and a matching file-name field. A normal-user helper displays the receiving executable and lets you choose one local path. The helper checks the window, process, thread and field again before filling the path. Confirm in the original application. Cancel to keep using that dialog. No automatic submission, injection, file copying, system class overrides or clipboard transfers.
+
+This is separate from the direct integrations below. Applications that draw their own controls, windows with different captions or identifiers and higher-integrity dialogs may be unsupported. The original application retains its filters, overwrite prompts and validation. Disable the switch to stop the companion.
+
 ## Python and Tkinter
 
 Copy `winrust_dialog.py` and `winrust_tk.py` next to your application. For a real application example run `py winrust_tk.py` from this directory with Python 3.10+ and IDLE installed. Try File → Open and Save As. Launch IDLE normally to revert. This leaves Python, Windows and other applications unchanged.
