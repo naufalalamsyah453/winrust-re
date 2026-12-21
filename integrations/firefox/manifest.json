@@ -1,0 +1,25 @@
+{
+  "manifest_version": 2,
+  "name": "WinRust Image Picker",
+  "version": "0.1.0",
+  "description": "Save web images through the local WinRust picker, without replacing the browser's native dialogs.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "firefox-picker@winrust-re.local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "menus",
+    "downloads",
+    "nativeMessaging",
+    "notifications",
+    "cookies"
+  ],
+  "incognito": "not_allowed",
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  }
+}

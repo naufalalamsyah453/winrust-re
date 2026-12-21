@@ -94,6 +94,10 @@ const GO_TEMPLATES: i32 = 31;
 const GO_LANG: i32 = 32;
 const GO_LAYOUT: i32 = 33;
 const TILE: i32 = 34;
+const EDGE_SNAP: i32 = 1060;
+const ASSIST: i32 = 1061;
+const TILE_KEY: i32 = 1062;
+const TILE_MODE: i32 = 1070;
 const GO_WIDGETS: i32 = 35;
 const GO_UPD: i32 = 36;
 const GO_RESET: i32 = 37;
@@ -104,6 +108,8 @@ const GO_HELP: i32 = 41;
 /// The cross of the search field.
 const CLEAR: i32 = 42;
 const GO_BUTTONS: i32 = 43;
+const START_ICON: i32 = 44;
+const EMOJI_GIF: i32 = 45;
 const COLOR_ROW: i32 = 100; // + row
 const CHIP: i32 = 2000; // + row * 20 + chip (12 is "as in the theme")
 const OPACITY: i32 = 300;
@@ -201,6 +207,8 @@ impl Page {
 /// What the panel asks the bar to do (always after the click is over, with the panel still open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
+    StartIcon,
+    EmojiGif,
     /// The bar's look, size or side changed: repaint, move, and bring the panel along.
     Relook,
     /// The language changed.
@@ -480,6 +488,7 @@ pub struct SettingsPanel {
     /// The "Follow Windows" rows of the templates page.
     follow: style::Follow,
     tiled: bool,
+    choosing_key: bool,
     upd: Upd,
     /// What is typed in the search field of the main page.
     query: String,
@@ -509,6 +518,7 @@ impl SettingsPanel {
             themes,
             follow: style::follow(),
             tiled: false,
+            choosing_key: false,
             upd: Upd::Idle,
             query: String::new(),
             items: Vec::new(),
@@ -789,7 +799,7 @@ impl SettingsPanel {
     }
 
     fn lang_page(&self, b: &mut B, m: Measure<'_>) -> f32 {
-        let mut y = self.head(b, m, t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), t!("Язык всех программ WinRust:RE", "The language of every WinRust:RE program", ja: "すべての WinRust:RE プログラムの言語", pt: "O idioma de todos os programas da WinRust:RE", zh: "所有 WinRust:RE 程序的语言"));
+        let mut y = self.head(b, m, t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), t!("Язык всех программ WinRust REfork", "The language of every WinRust REfork program", ja: "すべての WinRust REfork プログラムの言語", pt: "O idioma de todos os programas da WinRust REfork", zh: "所有 WinRust REfork 程序的语言"));
         let cur = lang();
         for (i, (l, code)) in [(Lang::En, "EN"), (Lang::Ru, "RU"), (Lang::Ja, "JA"), (Lang::Pt, "PT"), (Lang::Zh, "ZH")].into_iter().enumerate() {
             b.put(LANG + i as i32, Rect::new(PAD, y, CW, 44.0), K::LangRow { code, name: l.name(), on: l == cur });
@@ -921,7 +931,14 @@ impl SettingsPanel {
                 },
             ],
         };
-        let tile = Row { val: Val::Text("Ctrl+Alt+W".to_string()), check: self.tiled, ..Row::new(TILE_ICON, t!("Разложить окна плиткой", "Tile the windows", ja: "ウィンドウを並べて表示", pt: "Lado a lado", zh: "平铺窗口")) };
+        let shortcut = crate::arrange::label();
+        let edge = !crate::arrange::enabled(crate::arrange::NO_EDGES);
+        let key = Row {
+            val: Val::Text(if self.choosing_key { "Press a letter".into() } else { shortcut.clone() }),
+            sub: if self.choosing_key { "Esc cancels · Delete disables · T is reserved" } else { "Ctrl + left Alt + letter" },
+            ..Row::new(TILE_ICON,"Tiling shortcut")
+        };
+        let tile = Row { val: Val::Text(shortcut), check: self.tiled, ..Row::new(TILE_ICON, t!("Разложить окна плиткой", "Tile the windows", ja: "ウィンドウを並べて表示", pt: "Lado a lado", zh: "平铺窗口")) };
         let windows = Cat {
             page: Page::Windows,
             go: GO_WINDOWS,
@@ -933,7 +950,10 @@ impl SettingsPanel {
             groups: vec![
                 Grp {
                     title: t!("Расстановка", "Arranging", ja: "配置", pt: "Organização", zh: "排列"),
-                    rows: vec![sw(BEHAVIOR + 4, t!("Окна прилипают к краям и друг к другу", "Windows stick to edges and each other", ja: "ウィンドウを端やほかのウィンドウに吸着", pt: "Janelas grudam nas bordas e umas nas outras", zh: "窗口吸附到屏幕边缘和其他窗口"), "", crate::stick()), R::Link(TILE, tile)],
+                    rows: vec![sw(BEHAVIOR + 4, t!("Окна прилипают к краям и друг к другу", "Windows stick to edges and each other", ja: "ウィンドウを端やほかのウィンドウに吸着", pt: "Janelas grudam nas bordas e umas nas outras", zh: "窗口吸附到屏幕边缘和其他窗口"), "", crate::stick()), sw(EDGE_SNAP,"Snap at screen edges","Drag to a side for half or to the top to maximize",edge),
+                        sw(if edge { ASSIST } else { 0 },"Snap Assist","Suggest a window for the other half",edge && crate::arrange::enabled(crate::arrange::ASSIST)),
+                        R::Seg { base:TILE_MODE,label:"Tiling layout",opts:vec!["Auto","Columns","Rows","Grid"],cur:crate::arrange::layout() },
+                        R::Link(TILE_KEY,key), R::Link(TILE, tile)],
                 },
                 Grp {
                     title: "Alt+Tab",
@@ -974,13 +994,13 @@ impl SettingsPanel {
             icon: KEYS,
             short: t!("Клавиши", "Shortcuts", ja: "ショートカット", pt: "Atalhos", zh: "快捷键"),
             title: t!("Горячие клавиши", "Keyboard shortcuts", ja: "ショートカット キー", pt: "Atalhos de teclado", zh: "键盘快捷键"),
-            sub: t!("Какие сочетания WinRust:RE берёт на себя", "Which shortcuts WinRust:RE takes over", ja: "WinRust:RE が受け持つショートカット", pt: "Quais atalhos o WinRust:RE assume", zh: "WinRust:RE 接管哪些快捷键"),
+            sub: t!("Какие сочетания WinRust REfork берёт на себя", "Which shortcuts WinRust REfork takes over", ja: "WinRust REfork が受け持つショートカット", pt: "Quais atalhos o WinRust REfork assume", zh: "WinRust REfork 接管哪些快捷键"),
             sum: tf!("{} из 4 вкл.", "{} of 4 on", ja: "{} / 4 オン", pt: "{} de 4 ativos", zh: "{} / 4 已开启", on),
             groups: vec![Grp {
                 title: "",
                 rows: vec![
-                    R::Sw { id: ALT_SPACE, label: t!("Поиск WinRust:RE", "WinRust:RE search", ja: "WinRust:RE 検索", pt: "Pesquisa do WinRust:RE", zh: "WinRust:RE 搜索"), sub: "", kbd: &["Alt", "Space"], on: s.search_key },
-                    R::Sw { id: 0, label: t!("Диспетчер задач WinRust:RE", "WinRust:RE Task Manager", ja: "WinRust:RE タスク マネージャー", pt: "Gerenciador de Tarefas do WinRust:RE", zh: "WinRust:RE 任务管理器"), sub: "", kbd: &["Ctrl", "Shift", "Esc"], on: s.taskmgr_key },
+                    R::Sw { id: ALT_SPACE, label: t!("Поиск WinRust REfork", "WinRust REfork search", ja: "WinRust REfork 検索", pt: "Pesquisa do WinRust REfork", zh: "WinRust REfork 搜索"), sub: "", kbd: &["Alt", "Space"], on: s.search_key },
+                    R::Sw { id: 0, label: t!("Диспетчер задач WinRust REfork", "WinRust REfork Task Manager", ja: "WinRust REfork タスク マネージャー", pt: "Gerenciador de Tarefas do WinRust REfork", zh: "WinRust REfork 任务管理器"), sub: "", kbd: &["Ctrl", "Shift", "Esc"], on: s.taskmgr_key },
                     R::Sw {
                         id: 0,
                         label: t!("История буфера обмена", "Clipboard history", ja: "クリップボードの履歴", pt: "Histórico da área de transferência", zh: "剪贴板历史记录"),
@@ -989,6 +1009,7 @@ impl SettingsPanel {
                         on: s.clipboard,
                     },
                     R::Sw { id: BEHAVIOR + 7, label: t!("Снимок выделенной области", "Capture a region", ja: "範囲を選択してキャプチャ", pt: "Capturar uma região", zh: "截取所选区域"), sub: t!("Вместо снимка всего экрана", "Instead of the whole screen", ja: "全画面の代わりに", pt: "Em vez da tela inteira", zh: "代替全屏截图"), kbd: &["PrtSc"], on: prt },
+                    R::Link(EMOJI_GIF, Row::new(KEYS, "Emoji and GIFs · Ctrl+Alt+.").chevron()),
                 ],
             }, Grp { title: "Screenshot", rows: vec![
                 R::Seg { base: SHOT_COPY, label: "Copy selection shortcut", opts: vec!["Ctrl+C", "Ctrl+Shift+C", "Alt+C"], cur: usize::from(capture.copy_key) },
@@ -1006,13 +1027,13 @@ impl SettingsPanel {
             icon: SYSTEM,
             short: t!("Интеграция", "Integration", ja: "統合", pt: "Integração", zh: "集成"),
             title: t!("Интеграция с Windows", "Windows integration", ja: "Windows との統合", pt: "Integração com o Windows", zh: "与 Windows 集成"),
-            sub: t!("Что WinRust:RE заменяет в системе", "What WinRust:RE replaces in the system", ja: "WinRust:RE が置き換えるもの", pt: "O que o WinRust:RE substitui", zh: "WinRust:RE 在系统中替换的内容"),
+            sub: t!("Что WinRust REfork заменяет в системе", "What WinRust REfork replaces in the system", ja: "WinRust REfork が置き換えるもの", pt: "O que o WinRust REfork substitui", zh: "WinRust REfork 在系统中替换的内容"),
             sum: t!("Оболочка и поиск", "Shell and search", ja: "シェルと検索", pt: "Shell e pesquisa", zh: "外壳和搜索").to_string(),
             groups: vec![
                 Grp {
                     title: t!("Оболочка", "Shell", ja: "シェル", pt: "Shell", zh: "外壳"),
                     rows: vec![
-                        sw(0, t!("WinRust:RE вместо Проводника как оболочка", "WinRust:RE replaces Explorer as the shell", ja: "エクスプローラーの代わりに WinRust:RE をシェルにする", pt: "WinRust:RE substitui o Explorer como shell", zh: "WinRust:RE 代替资源管理器作为外壳"), t!("Применится после повторного входа", "Applies after you sign in again", ja: "次回のサインイン後に適用", pt: "Vale após entrar novamente", zh: "重新登录后生效"), s.shell),
+                        sw(0, t!("WinRust REfork вместо Проводника как оболочка", "WinRust REfork replaces Explorer as the shell", ja: "エクスプローラーの代わりに WinRust REfork をシェルにする", pt: "WinRust REfork substitui o Explorer como shell", zh: "WinRust REfork 代替资源管理器作为外壳"), t!("Применится после повторного входа", "Applies after you sign in again", ja: "次回のサインイン後に適用", pt: "Vale após entrar novamente", zh: "重新登录后生效"), s.shell),
                         sw(0, t!("Диспетчер задач остаётся в трее при закрытии", "Task Manager stays in the tray when closed", ja: "タスク マネージャーを閉じてもトレイに残す", pt: "O Gerenciador de Tarefas fica na bandeja ao fechar", zh: "关闭任务管理器时保留在托盘"), "", s.tray.unwrap_or(false)),
                     ],
                 },
@@ -1057,7 +1078,7 @@ impl SettingsPanel {
                 label: t!("Значки программ", "App icons", ja: "アプリのアイコン", pt: "Ícones dos aplicativos", zh: "应用图标"),
                 opts: vec![t!("Авто", "Auto", ja: "自動", pt: "Auto", zh: "自动"), "16 px", "20 px", "24 px", "28 px", "32 px"],
                 cur: style::APP_ICON_SIZES.iter().position(|&s| s == style::app_icon()).unwrap_or(0),
-            }, R::Seg {
+            }, R::Link(START_ICON, Row::new("M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z", "Start button icon").chevron()), R::Seg {
                 base: START_LAYOUT,
                 label: t!("Меню Пуск", "Start menu layout", ja: "スタートメニューのレイアウト", pt: "Layout do menu Iniciar", zh: "开始菜单布局"),
                 opts: vec![t!("Полноэкранный", "Fullscreen", ja: "全画面", pt: "Tela inteira", zh: "全屏"), "Windows 11"],
@@ -1434,6 +1455,20 @@ impl Content for SettingsPanel {
     }
 
     fn key(&mut self, vk: u32, _cx: &mut Cx) -> bool {
+        if self.choosing_key {
+            let act = self.info.act;
+            match vk {
+                0x1b => self.choosing_key = false,
+                84 => _cx.run(move || act(Act::Say("Ctrl+Alt+T is reserved for Terminal."))),
+                65..=90 | 0x2e => {
+                    if crate::arrange::set_key(if vk == 0x2e { 0 } else { vk }) {
+                        self.choosing_key = false;
+                    } else { _cx.run(move || act(Act::Say("Could not save the shortcut."))); }
+                }
+                _ => {}
+            }
+            return true;
+        }
         let max = (self.content_height - self.size.1).max(0.0);
         if max <= 0.0 { return false; }
         self.scroll = match vk { 0x21 => self.scroll - self.size.1 * 0.8, 0x22 => self.scroll + self.size.1 * 0.8, 0x24 => 0.0, 0x23 => max, _ => return false }.clamp(0.0, max);
@@ -1445,7 +1480,22 @@ impl Content for SettingsPanel {
             return;
         }
         let act = self.info.act;
+        if id != TILE_KEY { self.choosing_key = false; }
         match id {
+            EDGE_SNAP | ASSIST => {
+                if !crate::arrange::toggle(if id == EDGE_SNAP { crate::arrange::NO_EDGES } else { crate::arrange::ASSIST }) {
+                    cx.run(move || act(Act::Say("Could not save snapping settings.")));
+                }
+            }
+            i if (TILE_MODE..TILE_MODE+4).contains(&i) => {
+                if !crate::arrange::set_layout((i-TILE_MODE) as u32) {
+                    cx.run(move || act(Act::Say("Could not save the layout.")));
+                }
+            }
+            TILE_KEY => {
+                if self.page != Page::Windows { self.go(Page::Windows,true); }
+                self.choosing_key = !self.choosing_key;
+            }
             BACK => self.go(if self.page == Page::Reset { Page::Help } else if self.page == Page::Buttons { Page::Layout } else { Page::Main }, false),
             CLEAR => self.query.clear(),
             i if (THEME..THEME + 3).contains(&i) => {
@@ -1470,6 +1520,8 @@ impl Content for SettingsPanel {
             GO_LANG => self.go(Page::Lang, true),
             GO_LAYOUT => self.go(Page::Layout, true),
             GO_BUTTONS => self.go(Page::Buttons, true),
+            START_ICON => cx.run(move || act(Act::StartIcon)),
+            EMOJI_GIF => cx.run(move || act(Act::EmojiGif)),
             GO_WIDGETS => self.go(Page::Widgets, true),
             GO_WINDOWS => self.go(Page::Windows, true),
             GO_KEYS => self.go(Page::Keys, true),
@@ -1623,6 +1675,8 @@ impl Content for SettingsPanel {
             CANCEL => self.go(Page::Help, false),
             YES => {
                 style::reset_all();
+                if !crate::arrange::reset() { cx.run(move || act(Act::Say("Could not reset window layout."))); }
+                if !crate::start_icon::save(None) { cx.run(move || act(Act::Say("Could not reset the Start icon."))); }
                 super::qs_order::reset(); // the quick settings tiles go back to the design's order too
                 crate::reset_shown(); // the tray icons kept on the bar: none
                 crate::set_stick(false); // windows do not stick to edges

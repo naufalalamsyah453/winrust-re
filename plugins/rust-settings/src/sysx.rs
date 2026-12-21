@@ -360,6 +360,7 @@ fn run_elevated_hidden(exe: &std::path::Path, args: &str) -> bool {
 
 pub fn flag(f: &Flag) -> Option<bool> {
     match f {
+        Flag::Input(id) => input::read(*id),
         Flag::Dnd => Some(["APPDATA", "ProgramData"].into_iter().find_map(|v| std::fs::read_to_string(dnd_file(v)?).ok()).is_some_and(|s| s.trim() == "1")),
         Flag::MouseAccel => {
             let mut m = [0i32; 3];
@@ -377,6 +378,7 @@ pub fn flag(f: &Flag) -> Option<bool> {
 
 pub fn flag_set(f: &Flag, on: bool) -> bool {
     match f {
+        Flag::Input(id) => input::change(*id,on),
         Flag::Dnd => dnd_file("APPDATA").is_some_and(|p| std::fs::create_dir_all(p.parent().unwrap_or(&p)).is_ok() && std::fs::write(p, if on { "1" } else { "0" }).is_ok()),
         Flag::MouseAccel => {
             let mut m = if on { [6i32, 10, 1] } else { [0, 0, 0] };
@@ -840,3 +842,5 @@ pub fn open_link(target: &str) {
     // SAFETY: a documented call with an address that was just checked.
     unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(target).as_ptr(), null(), null(), SW_SHOWNORMAL) };
 }
+
+pub mod input;

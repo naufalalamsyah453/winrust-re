@@ -63,28 +63,7 @@ const PLUS: &str = "M12 5v14M5 12h14";
 /// The Recycle Bin's glyph (the design's `I.bin`).
 const BIN_IC: &str = "M4 7h16M6.5 7l1 13h9l1-13M9 7V4.5h6V7";
 
-/// The sidebar's stroke icon of a place.
-fn place_glyph(k: IconKind) -> &'static str {
-    use look::Special::*;
-    match k {
-        IconKind::Home => "M4 11l8-7 8 7v9h-5v-6H9v6H4z",
-        IconKind::Folder(Some(Desktop)) => "M3 5h18v11H3zM8 20h8M12 16v4",
-        IconKind::Folder(Some(Downloads)) => "M12 4v11M7 10.5l5 5 5-5M5 20h14",
-        IconKind::Folder(Some(Documents)) => "M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5",
-        IconKind::Folder(Some(Pictures)) => "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9.5h.01",
-        IconKind::Folder(Some(Music)) => "M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z",
-        IconKind::Folder(Some(Videos)) => "M4 6h12v12H4zM16 10l5-3v10l-5-3",
-        _ => "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
-    }
-}
-
-fn drive_glyph(k: DriveKind) -> &'static str {
-    match k {
-        DriveKind::Ssd | DriveKind::Hdd => "M3 14h18v5H3zM3 14l2.5-8h13L21 14M17 16.5h.01",
-        DriveKind::Usb => "M9 3h6v5H9zM7 8h10v11a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2zM10.5 5.5h.01M13.5 5.5h.01",
-        DriveKind::Net => "M4 4h16v8H4zM12 12v4M5 20h14M12 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z",
-    }
-}
+use super::look::{place_glyph, drive_glyph};
 
 fn kind_text(k: DriveKind) -> String {
     match k {

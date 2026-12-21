@@ -100,14 +100,14 @@ fn every_setting_of_the_old_pages_is_on_a_page() {
     // and the page still fits a 900 px screen over its 54 px bar and the 12 px between them (16 more: the notes under the two
     // switches that a dock or a vertical bar greys out)
     assert!(h <= 900.0 - 54.0 - 12.0 + 16.0, "{h}");
-    assert_eq!(on(Page::Buttons), (BEHAVIOR + 12..BEHAVIOR + 18).chain([APP_ICON, START_LAYOUT, START_HOME]).collect::<Vec<_>>());
+    assert_eq!(on(Page::Buttons), (BEHAVIOR + 12..BEHAVIOR + 18).chain([APP_ICON, START_ICON, START_LAYOUT, START_HOME]).collect::<Vec<_>>());
     let mut buttons = panel(Page::Buttons, 0);
     assert!(buttons.size(&mut g).1 <= 840.0);
     assert_eq!(buttons.items.iter().filter(|it| (START_LAYOUT..START_LAYOUT + 2).contains(&it.id)).count(), 2);
     assert_eq!(on(Page::Widgets)[..5], [ISLAND, ISLAND_SHAPE, ISLAND_FOLD, BEHAVIOR + 8, BEHAVIOR + 9]); // the island; processor, memory; then the graph and the other monitors' tray
     assert_eq!((on(Page::Widgets).len(), on(Page::Widgets)[6]), (7, BEHAVIOR + 11));
-    assert_eq!(on(Page::Windows), [BEHAVIOR + 4, TILE, BEHAVIOR + 3, BEHAVIOR + 5, BEHAVIOR + 6, BEHAVIOR + 18, BEHAVIOR + 19, CAPTION_STYLE, ANIM, WINDOW_MOTION, TRANSFER_ENGINE]); // + 18: never combine, + 19: End process
-    assert_eq!(on(Page::Keys), [ALT_SPACE, 0, 0, BEHAVIOR + 7, SHOT_COPY, SHOT_NOTIFY, REC_RES, REC_BITRATE, REC_INTERNAL, REC_NOTIFY]); // Ctrl+Shift+Esc and Win+V are the installer's
+    assert_eq!(on(Page::Windows), [BEHAVIOR + 4, EDGE_SNAP, ASSIST, TILE_MODE, TILE_KEY, TILE, BEHAVIOR + 3, BEHAVIOR + 5, BEHAVIOR + 6, BEHAVIOR + 18, BEHAVIOR + 19, CAPTION_STYLE, ANIM, WINDOW_MOTION, TRANSFER_ENGINE]); // + 18: never combine, + 19: End process
+    assert_eq!(on(Page::Keys), [ALT_SPACE, 0, 0, BEHAVIOR + 7, EMOJI_GIF, SHOT_COPY, SHOT_NOTIFY, REC_RES, REC_BITRATE, REC_INTERNAL, REC_NOTIFY]); // Ctrl+Shift+Esc and Win+V are the installer's
     assert_eq!(on(Page::System), [0; 4]);
     assert_eq!(on(Page::Help), [OPEN_LOG, RESTART, GO_RESET]);
 }
@@ -218,4 +218,16 @@ fn new_transfer_and_motion_settings_are_selectable_and_searchable() {
     }
     assert!(ids(&p.found("Minimize / restore animation")).contains(&WINDOW_MOTION));
     assert!(ids(&p.found("Copy engine")).contains(&TRANSFER_ENGINE));
+}
+
+#[test]
+fn arrangement_rows_are_searchable_and_escape_cancels_shortcut_edit() {
+    let mut p = panel(Page::Windows,0);
+    let mut cx = Cx::default();
+    assert!(ids(&p.found("Snap Assist")).contains(&ASSIST));
+    assert!(ids(&p.found("Tiling layout")).contains(&TILE_MODE));
+    p.click(TILE_KEY,Button::Left,&mut cx);
+    assert!(p.choosing_key);
+    assert!(p.key(0x1b,&mut cx));
+    assert!(!p.choosing_key);
 }

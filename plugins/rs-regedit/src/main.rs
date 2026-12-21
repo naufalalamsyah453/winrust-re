@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! rs-regedit ["C:\Windows\regedit.exe"] [file.reg | /s file.reg | /e file.reg [key]]   The Registry Editor of WinRust:RE, a window of
+//! rs-regedit ["C:\Windows\regedit.exe"] [file.reg | /s file.reg | /e file.reg [key]]   The Registry Editor of WinRust REfork, a window of
 //! `winrust-ui` in the Obsidian design. Windows starts it in place of its own one (Image File Execution Options) and puts that one's
 //! path first: it is not an argument of ours. What the switches do is in `cmdline.rs`.
 //!

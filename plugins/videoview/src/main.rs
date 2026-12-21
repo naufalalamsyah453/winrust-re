@@ -2,7 +2,7 @@
 // What the later steps fill (the shell, the transport controls, the shelf, the timed text, the single instance) is empty or not yet called:
 // its stubs are not dead, they are waiting. Taken out as the last of those steps lands.
 #![allow(dead_code)]
-//! videoview [file | folder] ...   The video player of WinRust:RE, a window of `winrust-ui` in the Obsidian design.
+//! videoview [file | folder] ...   The video player of WinRust REfork, a window of `winrust-ui` in the Obsidian design.
 //!
 //! videoview --render <png> [state=]<name> [light] [scale=1.5] [lang=ru] [w= h=] [max]   a state of the design as a picture (no window)
 //! videoview --render-all <dir>                                every state, dark and light, scale 1 and 1.5

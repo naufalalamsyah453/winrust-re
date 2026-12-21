@@ -23,6 +23,8 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
       - name: Test workspace
         run: cargo test --workspace
+      - name: Test Firefox picker WebExtension
+        run: node integrations/firefox/background.test.cjs
       - name: Test rust-search
         run: cargo test
         working-directory: plugins/rust-search
@@ -50,7 +52,7 @@ jobs:
           path: target/release/plugin-launcher.exe
   publish:
     needs: build
-    if: github.repository == 'naufalalamsyah453/winrust-re' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.repository == 'naufalalamsyah453/winrust-refork' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write

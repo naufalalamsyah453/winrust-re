@@ -238,3 +238,23 @@ mod tests {
         assert_eq!(get_dword(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName"), None, "REG_SZ is not a DWORD");
     }
 }
+
+/// Read only a binary value of the expected size, with no allocation based on registry data.
+pub fn fixed_binary(path: &str, name: &str, len: u32) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Registry::*;
+    let (root, sub) = split(path)?;
+    let mut bytes = vec![0; len as usize];
+    let mut size = len;
+    // SAFETY: both strings and the fixed-size destination live through the call.
+    let rc = unsafe { RegGetValueW(root, sub.as_ptr(), w(name).as_ptr(), RRF_RT_REG_BINARY,
+        std::ptr::null_mut(), bytes.as_mut_ptr().cast(), &mut size) };
+    (rc == 0 && size == len).then_some(bytes)
+}
+
+pub fn set_binary(path: &str, name: &str, bytes: &[u8]) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = split(path) else { return false };
+    let Ok(size) = u32::try_from(bytes.len()) else { return false };
+    // SAFETY: RegSetKeyValue copies exactly the slice supplied here.
+    unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), REG_BINARY, bytes.as_ptr().cast(), size) == 0 }
+}

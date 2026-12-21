@@ -267,6 +267,7 @@ fn button(c: &mut Canvas<'_>, it: &Item, lay: &Layout, v: &View, live: &Live, m:
                 if t == 0.0 { 1.0 } else { t }
             };
             c.transformed(cx, cy, k, 0.0, 0.0, |c| {
+                if crate::start_icon::paint(c, cx, cy) { return; }
                 let u = 20.0 / 24.0;
                 for (x, y) in icons::START_SQUARES {
                     let (sx, sy) = (cx - 10.0 + x * u, cy - 10.0 + y * u);

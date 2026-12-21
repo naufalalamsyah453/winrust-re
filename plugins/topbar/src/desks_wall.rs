@@ -188,6 +188,15 @@ pub(crate) unsafe fn set(id: u32, src: Option<&Path>) -> bool {
 /// The file dialog for a desktop's picture, on a thread of its own (it is modal); what is chosen comes back as `WALL_PICKED`.
 pub(crate) fn choose(id: u32) {
     thread::spawn(move || {
+        use winrust_ui::widgets::{browse, picker::Choice};
+        match browse::open("Desktop background", "Pictures", &["jpg","jpeg","jfif","png","bmp","gif","tif","tiff"]) {
+            Choice::Open(mut paths) => {
+                if let Some(path) = paths.pop() { post_picture(id, path); }
+                return;
+            }
+            Choice::System => {}
+            _ => return,
+        }
         use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
         let filter: Vec<u16> = "Pictures\0*.jpg;*.jpeg;*.jfif;*.png;*.bmp;*.gif;*.tif;*.tiff\0All files\0*.*\0\0".encode_utf16().collect();
         let title = wide(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo da área de trabalho", zh: "桌面背景"));
@@ -205,10 +214,20 @@ pub(crate) fn choose(id: u32) {
                 return;
             }
             let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-            let picked = Box::new(PathBuf::from(String::from_utf16_lossy(&file[..n])));
-            PostMessageW(BAR.load(Relaxed) as HWND, WALL_PICKED, id as WPARAM, Box::into_raw(picked) as LPARAM);
+            post_picture(id, PathBuf::from(String::from_utf16_lossy(&file[..n])));
         }
     });
+}
+
+fn post_picture(id: u32, path: PathBuf) {
+    let ptr = Box::into_raw(Box::new(path));
+    // The receiving window takes ownership only when posting succeeds.
+    unsafe {
+        let bar = BAR.load(Relaxed) as HWND;
+        if bar.is_null() || PostMessageW(bar, WALL_PICKED, id as WPARAM, ptr as LPARAM) == 0 {
+            drop(Box::from_raw(ptr));
+        }
+    }
 }
 
 /// `WALL_PICKED`: the file dialog's choice.

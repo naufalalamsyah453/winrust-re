@@ -37,6 +37,8 @@ mod window_motion;
 mod lang;
 mod qs;
 mod settings;
+mod start_icon;
+mod emoji;
 mod menus;
 mod filemenu;
 mod filemenu_demo;
@@ -75,6 +77,7 @@ mod appid;
 mod fullscreen;
 mod drag_hover;
 mod snap;
+mod arrange;
 mod launch;
 mod jumplist;
 mod wndproc;
@@ -170,7 +173,7 @@ static SWITCHING: AtomicBool = AtomicBool::new(false); // Alt+Tab switcher open 
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static WIN_ALONE: AtomicBool = AtomicBool::new(false);
 static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook thread
-const TILE_WINDOWS: u32 = WM_APP + 23; // posted by the keyboard hook: Ctrl+Alt+W = the gear menu's "Tile the windows", Ctrl+Alt+T = the terminal (run::ctrl_alt)
+const TILE_WINDOWS: u32 = WM_APP + 23; // posted by the keyboard hook: configured shortcut = the gear menu's "Tile the windows", Ctrl+Alt+T = the terminal (run::ctrl_alt)
 const DESK_KEY: u32 = WM_APP + 24; // posted by the keyboard hook without Explorer: Win+Ctrl+Left/Right/D/F4, Win+Ctrl+Shift+Left/Right (desks_win::key)
 const SYNC_BARS: u32 = WM_APP + 22; // posted by a bar when its monitor's scale changed: the main bar makes the bars match the monitors
 const WIN_NUM: u32 = WM_APP + 15; // posted by the keyboard hook: Win+1..9 (wp 0..8) = the n-th button of the bar
@@ -1082,7 +1085,9 @@ fn run() {
         refresh();
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
+        arrange::init();
         BAR.store(hwnd as isize, Relaxed);
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(hwnd, 902, 0x4003, 0xbe); // Ctrl+Alt+period, no repeat
         // the photo viewer may offer a picture for the current desktop from a normal-rights process (UIPI would drop it)
         ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
         if find_other("Shell_TrayWnd").is_null() {

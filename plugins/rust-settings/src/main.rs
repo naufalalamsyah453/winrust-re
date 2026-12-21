@@ -55,6 +55,7 @@ mod sys;
 mod sysx;
 mod system_properties;
 mod system_configuration;
+mod directx_diagnostics;
 mod wall;
 mod wifi;
 mod wu;
@@ -505,8 +506,8 @@ const PAGE_KEYS: [&[&str]; 15] = [
     &["defaultapps"],
     &["notification"],
     &["personal", "color", "theme"],
-    &["privacy", "webcam", "microphone", "location", "windowsdefender"],
-    &["keyboard", "mouse", "typing"],
+    &["privacy", "webcam", "microphone", "location", "windowsdefender", "yourinfo", "accounts"],
+    &["keyboard", "mouse", "typing", "touchpad", "easeofaccess", "accessibility"],
     &["dateandtime", "time", "region"],
     &["update"],
     &["about"],
@@ -875,8 +876,8 @@ fn page_with(i: usize, apps: &str) -> Page {
         DEFAULTS_PAGE => more::defaults_rows(),
         NOTIFY_PAGE => more::notify_rows(),
         PERSONAL_PAGE => personal_rows(),
-        PRIVACY_PAGE => more::privacy_rows(),
-        KEYBOARD_PAGE => more::keyboard_rows(),
+        PRIVACY_PAGE => more::account_groups(),
+        KEYBOARD_PAGE => more::input_groups(),
         TIME_PAGE => more::time_rows(),
         WU_PAGE => wupage::wu_rows(),
         _ => about_rows(),
@@ -950,6 +951,9 @@ pub fn finish_confirm(keep: bool) {
 fn main() {
     winrust_common::crash::install("rust-settings"); // a panic leaves its message in %LOCALAPPDATA%\WinRust\crash.log before the abort
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--directx-diagnostics") {
+        return directx_diagnostics::run();
+    }
     if args.first().map(String::as_str) == Some("--system-configuration") {
         return system_configuration::run();
     }

@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! rs-diskmgmt   Disk Management of WinRust:RE, a window of `winrust-ui`. It opens in place of Windows' own: the installer sends
+//! rs-diskmgmt   Disk Management of WinRust REfork, a window of `winrust-ui`. It opens in place of Windows' own: the installer sends
 //! `mmc.exe diskmgmt.msc` here, and those two arguments are dropped (`cmdline`).
 //!
 //! rs-diskmgmt --render <png> <state> [light] [scale=1.5] [lang=ru] [max]   a state of the design as a picture, on made-up disks

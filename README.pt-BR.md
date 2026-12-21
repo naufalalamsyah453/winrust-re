@@ -1,14 +1,14 @@
 <h1 align="center">
-  <img src="assets/logo.svg" alt="Logo do WinRust RE" width="64" valign="middle"> WinRust RE
+  <img src="assets/logo.svg" alt="Logo do WinRust REfork" width="80" valign="middle"> WinRust REfork
 </h1>
 
 <p align="center">
-  <img alt="Windows 10 e 11, x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-14b8a6?style=flat-square&logo=windows&logoColor=white&labelColor=0f172a">
-  <img alt="Escrito em Rust, edição 2024" src="https://img.shields.io/badge/Rust-2024%20edition-14b8a6?style=flat-square&logo=rust&logoColor=white&labelColor=0f172a">
-  <img alt="Licença MIT ou Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-14b8a6?style=flat-square&labelColor=0f172a">
-  <a href="https://github.com/limeflash/winrust-re/releases/latest"><img alt="Última versão" src="https://img.shields.io/github/v/release/limeflash/winrust-re?style=flat-square&label=release&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/releases"><img alt="Downloads de todas as versões" src="https://img.shields.io/github/downloads/limeflash/winrust-re/total?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
-  <a href="https://github.com/limeflash/winrust-re/stargazers"><img alt="Estrelas no GitHub" src="https://img.shields.io/github/stars/limeflash/winrust-re?style=flat-square&color=14b8a6&labelColor=0f172a"></a>
+  <img alt="Windows 10 e 11, x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-087f88?style=flat-square&logo=windows&logoColor=white&labelColor=071558">
+  <img alt="Escrito em Rust, edição 2024" src="https://img.shields.io/badge/Rust-2024%20edition-087f88?style=flat-square&logo=rust&logoColor=white&labelColor=071558">
+  <img alt="Licença MIT ou Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-087f88?style=flat-square&labelColor=071558">
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><img alt="Última versão" src="https://img.shields.io/github/v/release/naufalalamsyah453/winrust-refork?style=flat-square&label=release&color=087f88&labelColor=071558"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases"><img alt="Downloads de todas as versões" src="https://img.shields.io/github/downloads/naufalalamsyah453/winrust-refork/total?style=flat-square&color=087f88&labelColor=071558"></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/stargazers"><img alt="Estrelas no GitHub" src="https://img.shields.io/github/stars/naufalalamsyah453/winrust-refork?style=flat-square&color=087f88&labelColor=071558"></a>
 </p>
 
 <p align="center">
@@ -21,21 +21,21 @@
   A barra de tarefas, o Iniciar, o Explorador de Arquivos, as Configurações, o Gerenciador de Tarefas e a Pesquisa do Windows, refeitos como pequenos programas nativos desenhados na GPU, e mais um terminal nosso. Sem .NET, sem WebView: toda janela abre em dezenas de milissegundos, todas seguem o mesmo design, claro ou escuro, e tudo o que o instalador muda volta com um botão.
 </p>
 
-<h3 align="center"><a href="https://github.com/limeflash/winrust-re/releases/latest"><ins>Baixar o WinRust RE</ins></a> &nbsp;·&nbsp; <a href="#instalação"><ins>Instalação</ins></a> &nbsp;·&nbsp; <a href="#recursos"><ins>Fazer o tour →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>Baixar o WinRust REfork</ins></a> &nbsp;·&nbsp; <a href="#instalação"><ins>Instalação</ins></a> &nbsp;·&nbsp; <a href="#recursos"><ins>Fazer o tour →</ins></a></h3>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp">
-    <img src="docs/screenshots/hero.webp" width="960" alt="O Iniciar do WinRust RE cobrindo a tela: três áreas de trabalho no topo, o campo de busca, abas de apps, uma grade de apps com pastas, os arquivos abertos por último e a barra embaixo">
+    <img src="docs/screenshots/hero.webp" width="960" alt="O Iniciar do WinRust REfork cobrindo a tela: três áreas de trabalho no topo, o campo de busca, abas de apps, uma grade de apps com pastas, os arquivos abertos por último e a barra embaixo">
   </picture>
 </p>
 
 <p align="center"><sub>Todas as imagens desta página são desenhadas pelos próprios programas, sem janela, a partir dos dados de demonstração (<a href="scripts/readme-shots.py">scripts/readme-shots.py</a>), e seguem o tema do seu GitHub.</sub></p>
 
 > [!WARNING]
-> O WinRust RE desliga a Pesquisa do Windows, esconde a barra de tarefas e pode substituir o Explorer como shell. O exe não tem assinatura de código, então o SmartScreen vai avisar. Um ponto de restauração é criado antes da instalação se a Proteção do Sistema estiver ativa, e toda mudança é desfeita na desinstalação, mas teste primeiro num PC reserva ou numa VM.
+> O WinRust REfork desliga a Pesquisa do Windows, esconde a barra de tarefas e pode substituir o Explorer como shell. O exe não tem assinatura de código, então o SmartScreen vai avisar. Um ponto de restauração é criado antes da instalação se a Proteção do Sistema estiver ativa, e toda mudança é desfeita na desinstalação, mas teste primeiro num PC reserva ou numa VM.
 >
-> **Baixe somente pelo [GitHub Releases](https://github.com/limeflash/winrust-re/releases).** O WinRust RE não tem site: `winrust.com` não é nosso.
+> **Baixe somente pelo [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases).** O WinRust REfork não tem site: `winrust.com` não é nosso.
 
 ## Recursos
 
@@ -240,7 +240,7 @@ Ligue os programas que quiser, com uma prévia ao vivo de cada um, em um de cinc
 
 ## Instalação
 
-1. Baixe o `WinRust.exe` da [última versão](https://github.com/limeflash/winrust-re/releases/latest) (Windows 10 ou 11, x64) ou [compile você mesmo](#compilar).
+1. Baixe o `WinRust.exe` da [última versão](https://github.com/naufalalamsyah453/winrust-refork/releases/latest) (Windows 10 ou 11, x64) ou [compile você mesmo](#compilar).
 2. Execute como administrador. O SmartScreen avisa sobre um exe sem assinatura: **Mais informações → Executar assim mesmo**.
 3. A janela abre com os programas recomendados ligados: a barra, a busca, o Gerenciador de Tarefas, as Configurações, o Terminal, o WinRust Disk, o visualizador de fotos e o player de vídeo, com o Explorer mantido. Ligue o rust-explorer para torná-lo o shell, desligue o que não quiser e aperte **Install**. Os componentes entram na ordem certa; um que falhe não para os outros, e a última página lista o resultado de cada um.
 
@@ -306,7 +306,7 @@ flowchart LR
 
 Uma máquina (Windows 11, notebook Ryzen, SSD NTFS); ordens de grandeza, não resultados de laboratório.
 
-| O quê | Windows | WinRust RE | |
+| O quê | Windows | WinRust REfork | |
 |---|---|---|---|
 | Achar um arquivo em todo o C: (rust-search vs `dir /s` em uma pasta) | 8.340 ms | 45 ms | **185× mais rápido** |
 | Copiar 5.000 arquivos pequenos, ~160 MB (copiador próprio vs IFileOperation) | 16,3 s | 2,3 s | **7× mais rápido** |
@@ -366,7 +366,7 @@ Para adicionar um plugin: um crate em `plugins/`, uma linha em `payload.txt`, um
 
 ## Créditos
 
-O WinRust RE é um fork do [WinRust, de Lemxy](https://github.com/Lemxy/WinRust). A base do instalador, o rust-search, o copiador de arquivos e boa parte do trabalho de sistema vêm desse projeto e dos seus [colaboradores](CONTRIBUTORS.md). Bugs e ideias para o WinRust RE vão para as [nossas issues](https://github.com/limeflash/winrust-re/issues).
+O WinRust REfork é um fork do [WinRust, de Lemxy](https://github.com/Lemxy/WinRust). A base do instalador, o rust-search, o copiador de arquivos e boa parte do trabalho de sistema vêm desse projeto e dos seus [colaboradores](CONTRIBUTORS.md). Bugs e ideias para o WinRust REfork vão para as [nossas issues](https://github.com/naufalalamsyah453/winrust-refork/issues).
 
 ## Licença
 

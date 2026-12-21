@@ -130,8 +130,13 @@ pub fn sort_paths(paths: &mut [String], q: &str) {
     paths.sort_by_cached_key(|p| rank_key(p, &full_q, first));
 }
 
-/// Result paths from every drive's service (the "... N more" line dropped), ranked across drives. Empty when no service runs.
+/// Ranked indexed and portable matches for explicit user queries.
 pub fn ask_all(q: &str) -> Vec<String> {
+    ask_files(q,||false)
+}
+
+/// Keep automatic program discovery restricted to the existing index.
+pub fn indexed(q:&str) -> Vec<String> {
     let mut out: Vec<String> = drive_letters()
         .into_iter()
         .filter_map(|d| ask(d, q)?.ok())
@@ -139,6 +144,20 @@ pub fn ask_all(q: &str) -> Vec<String> {
         .collect();
     sort_paths(&mut out, q);
     out
+}
+
+pub fn ask_files(q:&str,stop:impl Fn()->bool) -> Vec<String> {
+    let mut hits=indexed(q);
+    if q.trim().is_empty() { return hits; }
+    for d in drive_letters() {
+        if stop() { return Vec::new(); }
+        if let Some(m)=crate::portable_search::search(d,q,Duration::from_millis(650),&stop) {
+            hits.extend(m.paths);
+        }
+    }
+    sort_paths(&mut hits,q);
+    hits.dedup();
+    hits
 }
 
 #[cfg(test)]

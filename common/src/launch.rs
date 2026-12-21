@@ -32,7 +32,7 @@ pub fn is_program(target: &str) -> bool {
     if t.is_empty() || is_uri(t) {
         return false;
     }
-    system_configuration_target(t, "") || system_properties_tab(t, "").is_some() || PROGRAM_EXTS.contains(&ext_of(t).as_str())
+    directx_diagnostics_target(t, "") || system_configuration_target(t, "") || system_properties_tab(t, "").is_some() || PROGRAM_EXTS.contains(&ext_of(t).as_str())
 }
 
 /// A protocol URI or a shell address: the shell's, even when its host name ends in `.com` like an exe would.
@@ -99,14 +99,30 @@ pub fn system_configuration_target(file: &str, args: &str) -> bool {
     false
 }
 
+/// Only normal, argument-free diagnostics. Command-line export or custom
+/// binaries retain their original Windows/application route.
+pub fn directx_diagnostics_target(file:&str,args:&str)->bool{
+    if !args.trim().is_empty(){return false}
+    let file=file.trim().trim_matches('"');
+    let path=std::path::Path::new(file);
+    let Some(name)=path.file_name().and_then(|n|n.to_str())else{return false};
+    if !name.eq_ignore_ascii_case("dxdiag")&&!name.eq_ignore_ascii_case("dxdiag.exe"){return false}
+    if file.eq_ignore_ascii_case(name){return true}
+    if !path.is_absolute()||!name.eq_ignore_ascii_case("dxdiag.exe"){return false}
+    let Some(root)=std::env::var_os("SystemRoot").map(std::path::PathBuf::from)else{return false};
+    let Some(parent)=path.parent()else{return false};
+    [root.join("System32"),root.join("SysWOW64")].iter().any(|p|p.as_os_str().eq_ignore_ascii_case(parent.as_os_str()))
+}
+
 /// The installed native control-panel tools that WinRust can explicitly route.
 pub fn settings_tool_command(file: &str, args: &str) -> Option<(std::path::PathBuf, Vec<String>)> {
     if let Some((exe, tab)) = system_properties_command(file, args) {
         return Some((exe, vec!["--system-properties".into(), tab.into()]));
     }
-    if !system_configuration_target(file, args) { return None; }
+    let mode=if system_configuration_target(file,args){"--system-configuration"}
+        else if directx_diagnostics_target(file,args){"--directx-diagnostics"}else{return None};
     let exe = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"rust-settings\rust-settings.exe");
-    exe.is_file().then_some((exe, vec!["--system-configuration".into()]))
+    exe.is_file().then_some((exe,vec![mode.into()]))
 }
 
 pub fn control_panel_command(file: &str, args: &str) -> Option<(String, String)> {
@@ -292,6 +308,19 @@ mod system_properties_tests {
 #[cfg(test)]
 mod system_configuration_tests {
     use super::*;
+    #[test]
+    fn only_canonical_dxdiag_routes(){
+        assert!(directx_diagnostics_target("dxdiag",""));
+        assert!(directx_diagnostics_target("\"DXDIAG.EXE\"",""));
+        assert!(is_program("dxdiag"));
+        assert!(!directx_diagnostics_target("dxdiag","/t report.txt"));
+        assert!(!directx_diagnostics_target(r"D:\other\dxdiag.exe",""));
+        assert!(!directx_diagnostics_target(r".\dxdiag.exe",""));
+        if let Some(root)=std::env::var_os("SystemRoot"){
+            let p=std::path::PathBuf::from(root).join(r"System32\dxdiag.exe");
+            assert!(directx_diagnostics_target(&p.to_string_lossy(),""));
+        }
+    }
     #[test]
     fn only_canonical_msconfig_routes() {
         assert!(system_configuration_target("msconfig", ""));

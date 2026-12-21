@@ -36,6 +36,10 @@ pub(crate) unsafe extern "system" fn snap_proc(_: windows_sys::Win32::UI::Access
     if drag.resize || (!drag.moving && !same_size) {
         return;
     }
+    if arrange::enabled(arrange::NO_EDGES) {
+        if stick() && same_size { magnet_window(w,r); }
+        return;
+    }
     if stick() && !edge_snap(w) {
         if same_size {
             magnet_window(w, r);
@@ -113,7 +117,9 @@ unsafe extern "system" fn reconcile_snap(_: HWND, _: u32, timer: usize, _: u32) 
     }
     if let Some((_, w, work, right)) = PENDING_SNAP.take() {
         if IsWindow(w) != 0 && IsWindowVisible(w) != 0 && IsIconic(w) == 0 && IsZoomed(w) == 0 && GetAsyncKeyState(VK_LBUTTON as i32) >= 0 {
+            if arrange::enabled(arrange::NO_EDGES) { return; }
             position_snap(w, work, right);
+            arrange::assist(w,work,right);
         }
     }
 }
@@ -155,7 +161,7 @@ unsafe fn edge_snap(w: HWND) -> bool {
 
 /// WinRust paints its client area itself. DWM's extended frame is not necessarily the pixels it draws.
 /// Other applications use the standard DWM visible bounds instead.
-unsafe fn frame(w: HWND) -> RECT {
+pub(crate) unsafe fn frame(w: HWND) -> RECT {
     if !GetPropW(w, wide("WinRust.ClientFrame").as_ptr()).is_null() {
         let mut client: RECT = zeroed();
         let mut origin: POINT = zeroed();

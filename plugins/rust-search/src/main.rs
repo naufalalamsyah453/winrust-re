@@ -701,6 +701,7 @@ fn main() {
 
     // Ask every drive's service; a missing pipe only means that drive has none.
     let mut answered = false;
+    let mut portable = false;
     for d in explicit.map_or_else(drive_letters, |d| vec![d]) {
         match ask(d, &q) {
             Some(Ok(out)) => {
@@ -711,10 +712,16 @@ fn main() {
                 eprintln!("cannot reach the {d}: service: {e}");
                 std::process::exit(1);
             }
-            None => {}
+            None => {
+                if let Some(m)=winrust_common::portable_search::search(d,&q,Duration::from_secs(30),||false) {
+                    portable=true;
+                    for path in m.paths { println!("{path}"); }
+                    if m.partial { eprintln!("{d}: partial results (limits or inaccessible entries)"); }
+                }
+            }
         }
     }
-    if answered {
+    if answered || (portable && (explicit.is_some() || !winrust_common::proc::elevated())) {
         return;
     }
     // No service anywhere: scan the volume(s) ourselves (needs an admin shell).

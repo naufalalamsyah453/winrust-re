@@ -44,6 +44,7 @@ pub struct WuExtra {
 }
 
 pub trait Os {
+    fn accounts(&self)->Vec<(String,String)>{Vec::new()}
     // ---- display
     fn display_current(&self) -> Option<display::Mode>;
     fn display_modes(&self) -> Vec<display::Mode>;
@@ -267,6 +268,7 @@ fn hw(owner: isize) -> HWND {
 }
 
 impl Os for Live {
+    fn accounts(&self)->Vec<(String,String)>{sysx::input::account()}
     fn display_current(&self) -> Option<display::Mode> {
         display::current()
     }

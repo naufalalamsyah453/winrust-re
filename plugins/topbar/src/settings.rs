@@ -125,6 +125,8 @@ fn act(a: Act) {
                 follow_windows();
                 theme_changed();
             }
+            Act::StartIcon => crate::start_icon::edit(),
+            Act::EmojiGif => crate::emoji::show(),
             Act::Tile => tile_windows(),
             Act::OpenLog => open_log(),
             Act::Restart => restart_bar(),
@@ -134,7 +136,7 @@ fn act(a: Act) {
             Act::AltSpace(on) => {
                 set_alt_space(on);
                 say(if on {
-                    t!("Alt+Space открывает поиск WinRust:RE", "Alt+Space opens WinRust:RE search", ja: "Alt+Space で WinRust:RE 検索を開きます", pt: "Alt+Space abre a busca do WinRust:RE", zh: "Alt+Space 打开 WinRust:RE 搜索")
+                    t!("Alt+Space открывает поиск WinRust REfork", "Alt+Space opens WinRust REfork search", ja: "Alt+Space で WinRust REfork 検索を開きます", pt: "Alt+Space abre a busca do WinRust REfork", zh: "Alt+Space 打开 WinRust REfork 搜索")
                 } else {
                     t!("Alt+Space оставлен программам", "Alt+Space is left to other programs", ja: "Alt+Space は他のプログラムに任せます", pt: "Alt+Space fica para outros programas", zh: "Alt+Space 交给其他程序")
                 });

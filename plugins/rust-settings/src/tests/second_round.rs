@@ -437,3 +437,18 @@ fn association_rows_describe_scope_and_sign_in_policy_without_opening_windows_se
     assert!(group.foot.contains("device-wide policy approval and sign-in"));
     assert!(group.foot.contains("No Windows Settings app opens"));
 }
+
+#[test]
+fn precision_gestures_and_accessibility_are_independent(){
+    assert_eq!(page_for("ms-settings:devices-touchpad"),KEYBOARD_PAGE);
+    assert_eq!(page_for("ms-settings:yourinfo"),PRIVACY_PAGE);
+    let (mut s,_d)=win("keyboard");
+    press(&mut s, |l| l.key=="preference:7",P_CTL);
+    assert_eq!(os().flag(&Flag::Input(7)),Some(false));
+    assert_eq!(os().flag(&Flag::Input(8)),Some(true));
+    assert_eq!(os().flag(&Flag::Input(16)),Some(true));
+    for scheme in ["tel","webcal","sms","ftp","magnet"]{
+        assert!(more::clean_assoc(&format!("{scheme}:")).unwrap().protocol);
+    }
+    assert!(more::clean_assoc("tel::").is_none());
+}

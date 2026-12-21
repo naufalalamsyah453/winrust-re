@@ -23,18 +23,9 @@ unsafe fn win_num(n: usize) {
     }
 }
 
-/// Puts the open, not minimized windows side by side in the work area.
+/// Tile only eligible windows on their own monitor.
 pub(crate) unsafe fn tile_windows() {
-    let wins: Vec<HWND> = BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).filter(|&w| IsIconic(w) == 0).collect());
-    if wins.is_empty() {
-        return;
-    }
-    let mut wa: RECT = zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
-    for &w in &wins {
-        ShowWindow(w, SW_RESTORE); // a maximized window ignores tiling
-    }
-    TileWindows(null_mut(), MDITILE_VERTICAL, &wa, wins.len() as u32, wins.as_ptr());
+    arrange::tile();
 }
 
 unsafe fn click(h: i32, left: bool, mid: bool) {
@@ -556,8 +547,10 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             bars::sync();
         }
         TILE_WINDOWS => run::ctrl_alt(wp),
+        WM_HOTKEY if wp == 902 => emoji::show(),
         DESK_KEY => desks_win::key(wp),
         desks_wall::WALL_READY => desks_wall::ready(),
+        crate::start_icon::CHANGED => bars::invalidate_all(),
         desks_wall::WALL_PICKED => desks_wall::picked(wp, lp),
         // the photo viewer offers a picture for the current desktop (`winrust_common::deskwall::offer_to_bar`): 1 = taken
         WM_COPYDATA if lp != 0 && (*(lp as *const Cds)).dw == winrust_common::deskwall::OFFER => {
@@ -582,6 +575,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         m if m == winrust_common::fg::WM_FORCE => winrust_common::fg::take_foreground(hwnd), // `fg::force` asks a window of ours this way
         WM_DESTROY if hwnd != BAR.load(Relaxed) as HWND => bars::destroyed(hwnd), // another bar's window went
         WM_DESTROY => {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd,902);
             window_motion::stop();
             cancel_present_refresh();
             cancel_pending_restore();

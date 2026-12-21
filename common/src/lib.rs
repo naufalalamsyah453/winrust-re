@@ -28,6 +28,7 @@ pub mod power;
 pub mod proc;
 pub mod reg;
 pub mod search;
+pub mod portable_search;
 pub mod settings;
 pub mod steam;
 pub mod style;

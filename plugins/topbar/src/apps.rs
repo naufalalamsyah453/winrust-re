@@ -620,7 +620,7 @@ pub fn find_loose_exes(q: &str) {
             return; // typed on: a newer search is coming
         }
         // straight to the service's pipe: no rs.exe process per query (and no full disk scan when the service is down)
-        let found = winrust_common::search::ask_all(&q);
+        let found = winrust_common::search::indexed(&q);
         if EXE_GEN.load(Rlx) != gen_ {
             return; // the answer took long enough for the query to move on: its exes are not what is typed now
         }
