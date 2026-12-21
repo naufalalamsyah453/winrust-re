@@ -582,7 +582,7 @@ impl Settings {
         if !first {
             c.fill(Rect::new(card.x, y - 1.0, card.w, 1.0), 0.0, ink(0.06));
         }
-        let clickable = matches!(l.row, Row::Wifi(..) | Row::Adapter(..) | Row::Ext(..)) || matches!(l.row, Row::Cycle(_, _, Op::Hidden)) || matches!(l.row, Row::Item(_, _, Cmd::BtUnpair(_) | Cmd::NotifyApp(_) | Cmd::PrivGo(_) | Cmd::OpenSecurity | Cmd::WuUninstall | Cmd::WuAdvanced));
+        let clickable = matches!(l.row, Row::Wifi(..) | Row::Adapter(..) | Row::Ext(..)) || matches!(l.row, Row::Cycle(_, _, Op::Hidden)) || matches!(l.row, Row::Item(_, _, Cmd::BtUnpair(_) | Cmd::NotifyApp(_) | Cmd::PrivGo(_) | Cmd::Administration | Cmd::OpenSecurity | Cmd::WuUninstall | Cmd::WuAdvanced));
         let mut hover = 0.0;
         if clickable {
             let hot = f.item(row_id(flat, P_BODY), r);
@@ -735,7 +735,7 @@ impl Settings {
             }
             Row::Item(_, _, cmd) => match cmd {
                 Cmd::BtUnpair(_) | Cmd::NotifyApp(_) => v.push(RItem::Chev(self.open.as_deref() == Some(l.key.as_str()))),
-                Cmd::PrivGo(_) | Cmd::OpenSecurity => v.push(RItem::Chev(false)),
+                Cmd::PrivGo(_) | Cmd::Administration | Cmd::OpenSecurity => v.push(RItem::Chev(false)),
                 Cmd::Rename => v.push(RItem::Btns(vec![RBtn { label: l.val.clone(), kind: BKind::Quiet, busy: false, dis: false }])),
                 Cmd::QuickScan => v.push(RItem::Btns(vec![RBtn { label: l.val.clone(), kind: BKind::Quiet, busy: l.busy, dis: l.busy }])),
                 Cmd::SyncTime => v.push(RItem::Btns(vec![RBtn { label: if self.syncing { t!("Синхронизация", "Syncing").into() } else { l.val.clone() }, kind: BKind::Quiet, busy: self.syncing, dis: self.syncing }])),

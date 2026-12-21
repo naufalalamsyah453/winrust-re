@@ -136,7 +136,7 @@ fn find(name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.contains(['\\', '/', ':']) {
         return None;
     }
-    let names: Vec<String> = if launch::is_program(name) { vec![name.to_string()] } else { ["exe", "com", "bat", "cmd"].iter().map(|e| format!("{name}.{e}")).collect() };
+    let names: Vec<String> = if Path::new(name).extension().is_some() && launch::is_program(name) { vec![name.to_string()] } else { ["exe", "com", "bat", "cmd"].iter().map(|e| format!("{name}.{e}")).collect() };
     let win = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = [win.join("System32"), win].into_iter().chain(std::env::split_paths(&path).filter(|d| d.is_absolute()));
@@ -231,7 +231,11 @@ fn shell_open(line: &str, hwnd: isize, admin: bool) -> u32 {
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     };
-    let (mut file, args) = split(&expand(line), probe);
+    let (mut file, mut args) = split(&expand(line), probe);
+    if let Some((exe, opts)) = launch::settings_tool_command(&file, &args) {
+        file = exe.to_string_lossy().into_owned();
+        args = opts.join(" ");
+    }
     if file.is_empty() {
         return NOT_FOUND;
     }

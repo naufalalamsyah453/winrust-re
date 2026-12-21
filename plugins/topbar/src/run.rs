@@ -15,12 +15,29 @@ pub(crate) fn run_dialog() {
 }
 
 /// Win+R and the Start menu's "Run": rs-launcher's own Run mode when it runs (history, folder completion, the WinRust
-/// look), else the Windows box.
+/// look), else the bundled Run helper, then Windows if the helper is unavailable.
 pub(crate) unsafe fn run_box() {
     let mut h: HWND = null_mut();
     EnumWindows(Some(find_launcher), &mut h as *mut _ as LPARAM);
     if h.is_null() {
-        return run_dialog();
+        // Do not block the keyboard hook while starting the helper.
+        static STARTING: AtomicBool = AtomicBool::new(false);
+        if !STARTING.swap(true, Relaxed) {
+            std::thread::spawn(|| {
+                let helper = std::env::current_exe().ok().and_then(|p|
+                    p.parent().map(|dir| dir.join("winrust-run.exe")));
+                let child = helper.and_then(|exe|
+                    winrust_common::proc::spawn_as_user(&exe, &["--run-once".into()]).ok());
+                if let Some(child) = child {
+                    unsafe { AllowSetForegroundWindow(child.pid()); }
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                } else {
+                    run_dialog();
+                }
+                STARTING.store(false, Relaxed);
+            });
+        }
+        return;
     }
     let mut pid = 0;
     GetWindowThreadProcessId(h, &mut pid);

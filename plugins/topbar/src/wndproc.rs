@@ -370,6 +370,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             repaint_if_changed(hwnd, false);
         }
         WM_TIMER => {
+            if wp==1 && hwnd==BAR.load(Relaxed) as HWND { file_assist::tick(); }
             hide_taskbar_if_shown();
             taskman_sync(BAR.load(Relaxed) as HWND);
             refresh_status();

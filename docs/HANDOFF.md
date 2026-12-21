@@ -1,0 +1,129 @@
+# Melanjutkan WinRust REfork
+
+Catatan serah terima 22 Desember 2026. Periksa kondisi GitHub terbaru sebelum mengubah kode. Jika ada perbedaan dengan catatan ini, gunakan riwayat commit, hasil CI, dan arahan terbaru pemilik sebagai acuan.
+
+## Prompt siap salin ke akun lain
+
+```text
+Lanjutkan pengembangan https://github.com/naufalalamsyah453/winrust-refork dalam bahasa Indonesia.
+
+MULAI
+- Branch kerja: fix/winrust-dialog-routing (PR #4, draft). Jika PR #4 sudah digabung, pakai main terbaru. Jangan mulai dari tag rilis.
+- Baca README.md, docs/HANDOFF.md dan docs/full-replacement-roadmap.md dari branch itu. Jika berbeda, bagian teratas HANDOFF.md, riwayat commit dan CI yang berlaku.
+- Periksa HEAD remote, status PR, dan CI sebelum mengubah apa pun.
+
+SUDAH ADA DI PR #4
+- Perbaikan rute DxDiag, bantuan file dialog standar, Administration (monitor real-time dan aksi yang ditinjau).
+- Multiselect di picker pendamping bila dialog asal mengizinkan.
+- Rubber band di Rust Explorer (List dan Icons) dan di picker multiselect.
+- Administration → Services → Startup type memakai pemeriksaan System Configuration dan memerlukan administrator. Hanya Manual ↔ Automatic dan Disabled → Manual untuk layanan yang memenuhi syarat. Status berjalan tidak diubah.
+- Administration → Performance → Save CSV menyimpan hingga 1.800 sampel agregat terbaru dari Resources dan Performance selama jendela terbuka. Gunakan nama file baru. Periksa CI pada HEAD terbaru.
+- Administration → Firewall menampilkan profil Domain, Private dan Public. Perubahan memerlukan administrator dan konfirmasi. Jika status lokal dan efektif berbeda, gunakan konsol Windows. Tes CI menyimulasikan penyedia firewall.
+- Firewall → New port rule / Edit port rule untuk aturan lokal nonaktif dengan hingga 16 port atau rentang TCP/UDP, pilihan beberapa profil dan satu program .exe melalui picker WinRust atau semua program. Alamat lokal dan remote mendukung hingga delapan IPv4/IPv6 atau subnet per sisi, LocalSubnet, atau Any. Isi layanan dengan nama pendek terpasang atau Any. Tinjau sebelum menyimpan. Aktivasi terpisah. Aturan kompleks tetap lewat konsol Windows.
+
+- v0.8.38 melengkapi P2 dengan editor tugas harian WinRust nonaktif, editor kredensial generik pengguna saat ini, serta laju disk dan jaringan per proses di Resources dengan hak administrator. Lihat README untuk batas fitur. Cek rilis dan CI main sebelum menyebutnya terbit.
+
+Tes dialog CI memakai proses terpisah untuk Open, Save dan pemilihan tunggal/jamak. Batas per skenario 60 detik. Perbaikan tes multiselect lolos pada 18b0521. Periksa hasil CI HEAD sebelum menghitung progres.
+
+KERJAKAN BERIKUTNYA (urut)
+1. Setelah v0.8.38 terbit, mulai P3 dari main. Periksa CI dan tag sebelum memilih versi berikutnya.
+2. Sisa P1: aplikasi elevated, dialog non-Windows, lokasi jaringan dan virtual.
+3. Rincian P3: plugin API dan theme engine; media dan arsip; font viewer dan editor gambar ringan.
+Untuk aksi yang mengubah sistem: tampilkan target dan dampak, minta konfirmasi, baca ulang hasilnya, jangan simpan atau catat rahasia, dan pertahankan jalan ke konsol Windows.
+
+ATURAN
+- Tes langsung di Windows diabaikan. Syarat selesai: build dan unit test CI Windows lolos. Tulis unit test untuk fitur baru. Jangan mencentang tes desktop yang tidak dijalankan.
+- Selesaikan satu paket perubahan lengkap, perbarui dokumen, lalu commit dan push sekali ke branch kerja. Hemat GitHub Actions. Validasi lokal dahulu, beri jeda panjang saat memantau CI, jangan rerun berulang. Periksa log kegagalan sebelum memperbaiki. Commit khusus dokumen boleh [skip ci].
+- Commit atas nama pemilik repo, tanpa asisten AI sebagai author, contributor atau co-author di commit dan PR.
+- Jangan merge ke main, mengubah versi, menerbitkan rilis, atau force push tanpa instruksi baru.
+- Setiap informasi yang kamu sampaikan harus punya link sumber yang valid dan bisa dibuka. Jika tidak ada link valid, lewati informasinya.
+- Laporkan bukti CI, keterbatasan, dan pekerjaan tersisa. Tunda notifikasi pihak ketiga.
+
+CEK KOMPILASI DI LINUX (opsional, bukan pengganti CI)
+- Cargo.toml meminta Rust 1.100. Jika static.rust-lang.org diblokir, pasang paket apt rust-src yang cocok dengan rustc lokal (mis. rust-1.97-src) dan salin folder library ke /tmp/rustlib.
+- Paket Debian membuang dependensi windows-link. Tambahkan di /tmp/rustlib/std/Cargo.toml:
+  [target.'cfg(windows)'.dependencies.windows-link]
+  path = "../windows_link"
+- Jalankan:
+  __CARGO_TESTS_ONLY_SRC_ROOT=/tmp/rustlib RUSTC_BOOTSTRAP=1 cargo check --workspace --exclude plugin-launcher --all-targets --target x86_64-pc-windows-msvc -Zbuild-std -Zbuild-std-features=panic-unwind --ignore-rust-version
+```
+
+## Arsip perkembangan PR #4 (21 Desember 2026, setelah 7638c0d)
+
+Bagian ini menggantikan catatan di bawah bila berbeda.
+
+- Arahan pemilik (21 Desember 2026): tes langsung di Windows diabaikan; syarat selesai adalah build dan unit test di CI Windows lolos. Item tes desktop tetap tidak dicentang karena belum dijalankan, tetapi tidak menghambat.
+
+- Rubber band (seret kotak untuk memilih) di Rust Explorer mode List dan Icons, serta di picker bersama saat multiselect diizinkan. Ctrl membalik pilihan, Shift menambah, Esc membatalkan. Di mode List, seret dari sebelah kanan kolom nama pada file yang belum dipilih menggambar kotak; seret dari nama tetap memindahkan file. Picker hanya memilih file pada halaman yang tampil. Belum diuji di desktop.
+
+- Multiselect: bila dialog Open asal mengizinkan beberapa file (dibaca lewat UI Automation pada tampilan file), picker pendamping juga mengizinkan Ctrl-click sampai 64 file dan mengisi path berkutip ke kotak nama file. Jika tidak terbaca, tetap satu file. Tes CI memakai dialog Windows asli; aplikasi nyata (Firefox, Chrome, Edge, Office) belum diuji di desktop.
+
+- File picker: dialog dikenali dari strukturnya (judul apa pun atau bahasa apa pun), nama awal dan filter mengikuti dialog asal, picker muncul di atas dialog asal, ada Back, kolom ukuran dan tanggal, serta urutan. Konfirmasi akhir tetap di aplikasi asal. Belum: aplikasi elevated, dialog non-Windows.
+- Administration: monitor real-time, detail dan aksi Services, Task Scheduler, Firewall, Credential Manager (tanpa membaca kata sandi) dan hub Computer Management. Rinciannya di roadmap bagian P2.
+- P3 belum dikerjakan.
+- Cek cepat di Linux tanpa Actions: `cargo check --workspace --exclude plugin-launcher --all-targets` untuk `x86_64-pc-windows-msvc` dengan `-Zbuild-std`. Test tetap harus di CI Windows.
+- Arahan pemilik: jangan memasukkan asisten AI sebagai contributor atau co-author di commit dan PR.
+
+## Titik awal yang sudah diverifikasi
+
+- [Rilis v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) dan tag latest saat serah terima menunjuk [1a326f3](https://github.com/naufalalamsyah453/winrust-refork/commit/1a326f363901141509a57f6d2241bfedf3a9eeba). [Workflow publikasi](https://github.com/naufalalamsyah453/winrust-refork/actions/runs/50737209669) memverifikasi tanda tangan manifest pembaruan. EXE tidak memiliki tanda tangan Authenticode.
+- [PR #4](https://github.com/naufalalamsyah453/winrust-refork/pull/4) masih draft saat ditulis. Commit kode [7638c0d](https://github.com/naufalalamsyah453/winrust-refork/commit/7638c0d6d602dc767ad9e7abbd331c3ecc081f62) sudah di-push. [CI Windows](https://github.com/naufalalamsyah453/winrust-refork/actions/runs/50748812025) lulus untuk build, workspace, Firefox, rust-search, pemulihan taskbar dan renderer. Publikasi dilewati. Perubahan di PR ini belum ada di v0.8.37.
+- Estimasi sebelumnya dari asisten adalah P0 100%, P1 95%, P2 40%, P3 0%. Ini perkiraan cakupan implementasi tanpa tes visual dan notifikasi pihak ketiga. Jangan gunakan angka ini sebagai bukti kompatibilitas atau hasil pengujian. Catat progres baru berdasarkan fungsi yang berhasil diverifikasi.
+- [Roadmap lengkap dan matriks regresi](full-replacement-roadmap.md) juga memuat catatan historis. Untuk prioritas saat ini lihat bagian Post-0.8.37, P2 dan P3.
+
+## Urutan kerja
+
+### 1. P1 · Periksa dua laporan pengguna pada v0.8.37
+
+**DxDiag masih memakai Windows.** PR #4 memperbaiki jalur peluncuran dan memasang helper Run sekali pakai untuk taskbar tanpa Search. Pastikan Settings terpasang. Bandingkan `dxdiag`, `dxdiag.exe`, path System32 dan pintasan WinRust DirectX Diagnostics. Uji instalasi baru serta upgrade dengan Search aktif dan nonaktif. Pertahankan ekspor Windows dengan argumen `/t` dan `/x`, executable lain bernama sama, serta UAC milik Windows. Perintah langsung dari terminal pihak ketiga belum dialihkan secara global.
+
+- [Rute bersama](../common/src/launch.rs), [Run](../plugins/topbar/src/run.rs), [Start dan pencarian](../plugins/topbar/src/ui/search_panel.rs), [launcher](../plugins/rust-search/src/bin/rs-launcher.rs), [Task Manager](../plugins/rtaskmgr-win32/src/run.rs), [Explorer](../plugins/rust-explorer/src/files.rs), [DxDiag](../plugins/rust-settings/src/directx_diagnostics.rs).
+- [Instalasi taskbar](../src/install/topbar.rs) dan [migrasi helper](../src/update/mod.rs). Cek juga rollback dan uninstall.
+
+**File picker masih native di Firefox.** Targetnya seluas mungkin lintas aplikasi. Ikuti warna, sidebar, posisi drive, lokasi pin, filter, ikon, dan ukuran ringkas Rust Explorer. Ada tiga jalur berbeda.
+
+| Jalur | Kondisi |
+| --- | --- |
+| [Picker internal](../ui/src/widgets/picker.rs) | Aplikasi WinRust menggunakan komponen bersama. Beberapa jalur tetap menyediakan pilihan System dialog. Periksa tiap pemanggil. |
+| [Broker dan adapter](../integrations/file-dialog/README.md) | Aplikasi yang mengintegrasikan Tkinter atau WinForms bisa meminta dialog WinRust secara langsung. [Ekstensi Firefox](../integrations/firefox/README.md) hanya menambah perintah ekspor gambar terpisah. |
+| [Bantuan lintas aplikasi PR #4](../plugins/topbar/src/file_assist.rs) | Aktifkan Bar Settings → Integration → WinRust file dialogs. Default mati. Dialog standar tertentu dengan judul Inggris atau Indonesia dikenali melalui jendela dan kolom nama file. [Picker pendamping](../ui/src/widgets/browse.rs) mengisi satu path lokal. Konfirmasi akhir tetap di aplikasi asal. |
+
+Uji unggah, Ctrl+O, Ctrl+S, Save Image As, folder unduhan, impor/ekspor bookmark, nama Unicode, filter, multiselect, pembatalan, dan dialog asal yang ditutup saat picker aktif. Catat aplikasi, versi, aksi, bahasa, apakah dialog dikenali, hasil pilihan, dan siapa yang mengonfirmasi. Prioritaskan kesenjangan pada filter dan nama awal, dialog khusus, serta dukungan bahasa. Jangan kirim pilihan otomatis, menimpa file tanpa persetujuan, menonaktifkan proteksi browser, atau mengganti kelas COM global. Tes judul dialog yang sudah lulus belum membuktikan kompatibilitas aplikasi nyata.
+
+### 2. P2 · Administrasi
+
+[Administration](../plugins/rust-settings/src/administration.rs) dibuka dari Settings → About → Administration atau `rust-settings.exe --administration`. Enam tab menjalankan kueri PowerShell lokal tetap pada worker. Data berupa snapshot dengan Refresh/F5, filter, halaman dan salin. Tab Credentials meneruskan pengguna ke Windows tanpa membaca kredensial. Tombol Open in Windows membuka konsol terkait.
+
+1. Tambahkan pembaruan berkala Resources dan Performance dengan jeda, pembatalan saat pindah tab atau tutup, serta batas penggunaan CPU. Pertahankan filter dan posisi halaman. Tes proses keluar dan data yang terlambat.
+2. Detail layanan, status, startup dan dependensi. Untuk aksi perubahan gunakan izin Windows, tinjauan target dan dampak, konfirmasi, serta verifikasi ulang. Uji penolakan akses dan layanan uji nonkritis di VM. Hindari perubahan otomatis saat halaman dibuka.
+3. Lanjutkan Task Scheduler, Computer Management dan Firewall secara bertahap. Pertahankan konsol Windows untuk operasi yang belum didukung. Jangan menyimpan atau mencatat rahasia. Uji hak pengguna biasa, kegagalan provider, pemasangan, pembaruan dan uninstall.
+4. Pertahankan pemisahan UI dan backend [Os](../plugins/rust-settings/src/os.rs) serta data demo selama tes. P3 mencakup API plugin, tema, media, arsip, font dan editor gambar ringan.
+
+## Verifikasi dan pengiriman
+
+Untuk checkout yang sudah tersedia, periksa dahulu tanpa menghapus pekerjaan lokal.
+
+```powershell
+git status --short --branch
+git fetch origin
+git log -5 --oneline --decorate
+git ls-remote origin refs/heads/main refs/heads/fix/winrust-dialog-routing refs/tags/latest
+```
+
+Gunakan Windows x64 dengan toolchain Rust sesuai [Cargo.toml](../Cargo.toml), MSVC, Windows SDK, Node.js, Python dengan Tk dan IDLE, serta .NET SDK untuk adapter. Ikuti [workflow build](../.github/workflows/build.yml). Dari root repo, hentikan proses jika salah satu perintah gagal.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+cargo test --workspace
+cargo test --manifest-path plugins/rust-search/Cargo.toml
+node integrations/firefox/background.test.cjs
+python -B -m unittest discover -s integrations/file-dialog
+dotnet build integrations/file-dialog/WinRustDialogs.csproj -c Release
+git diff --check
+```
+
+Tes Python untuk broker Windows membutuhkan binary release dari langkah build. Pada Linux tes tersebut dilewati. Gunakan CI Windows untuk validasi akhir. Hindari push terpisah per fitur atau menjalankan banyak workflow bersamaan. Periksa HEAD remote sebelum push, pertahankan perubahan pemilik dan hindari force push. Push ke main dapat langsung memublikasikan rilis. Jangan menyalin token, kunci, atau data akun lama.
+
+## Screenshot README
+
+Pemilik akan mengirim ZIP hasil `WinRust-README.cmd`. Saat tersedia, periksa `summary.txt`, `manifest.csv`, frame gagal dan versi instalasi. Ada 28 target lama dalam 14 pasangan gelap/terang, ditambah hingga 20 frame tambahan. [Skrip komposisi](../scripts/readme-shots.py) memberi acuan pemotongan, bayangan, dan WebP. Jangan mengganti gambar dengan frame kosong atau menyatakan fitur PR #4 sudah terlihat di gambar v0.8.37. Preview installer membutuhkan build khusus `cargo build --release -p plugin-launcher --example installer-ui`.

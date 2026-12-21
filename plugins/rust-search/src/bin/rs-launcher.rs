@@ -298,6 +298,7 @@ unsafe fn step(h: HWND) {
     InvalidateRect(h, null(), 0);
     if gone {
         ShowWindow(h, SW_HIDE);
+        if standalone_run() { PostQuitMessage(0); }
         KillTimer(h, T_ANIM);
         KillTimer(h, T_CARET);
     } else if !moving {
@@ -361,6 +362,12 @@ fn open_path(p: String) {
         UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
     };
     std::thread::spawn(move || unsafe {
+        if let Some((exe, args)) = winrust_common::launch::settings_tool_command(&p, "") {
+            if let Err(e) = winrust_common::proc::spawn_as_user(&exe, &args) {
+                note(&format!("Could not open WinRust tool: {e}"), MB_ICONERROR);
+            }
+            return;
+        }
         if std::path::Path::new(&p).is_dir()
             && let Some(fm) = winrust_common::rust_file_manager()
             && winrust_common::files::Target::Directory(p.clone()).launch(&fm)
@@ -805,6 +812,12 @@ fn search_host_guard() {
     }
 }
 
+// A taskbar-only installation has no resident search launcher. Its Run
+// helper must not register the search shortcut or start background services.
+fn standalone_run() -> bool {
+    std::env::args_os().nth(1).is_some_and(|s| s == "--run-once")
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--autostart") {
         let exe = std::env::current_exe().unwrap();
@@ -848,6 +861,15 @@ fn main() {
 
         st(|s| s.scale = scale);
         apply_style(main);
+        if standalone_run() {
+            show(main, true);
+            let mut msg: MSG = zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return;
+        }
 
         if RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
             MessageBoxW(null_mut(), wide(winrust_common::t!("Alt+Space занят (запускатель уже работает?)", "Alt+Space is taken (is the launcher already running?)", ja: "Alt+Space は使用中です（ランチャーが既に実行中では？）", pt: "Alt+Space está em uso (o iniciador já está em execução?)", zh: "Alt+Space 已被占用（启动器是否已在运行？）")).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);

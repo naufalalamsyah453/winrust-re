@@ -39,6 +39,7 @@ mod qs;
 mod settings;
 mod start_icon;
 mod emoji;
+mod file_assist;
 mod menus;
 mod filemenu;
 mod filemenu_demo;
@@ -914,6 +915,7 @@ fn live_bar_uses_dcomp(build: Option<u32>, ulw: Option<&std::ffi::OsStr>) -> boo
 }
 
 fn run() {
+    if std::env::args_os().nth(1).is_some_and(|s|s=="--assist-file"){return file_assist::assist()}
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
             // the windows a killed bar had hidden for its desktops: shown when the bar ends for good (uninstall, the give-back to
@@ -1087,6 +1089,7 @@ fn run() {
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         arrange::init();
         BAR.store(hwnd as isize, Relaxed);
+        file_assist::init();
         windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(hwnd, 902, 0x4003, 0xbe); // Ctrl+Alt+period, no repeat
         // the photo viewer may offer a picture for the current desktop from a normal-rights process (UIPI would drop it)
         ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());

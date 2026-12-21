@@ -544,7 +544,7 @@ impl Fm {
     /// Something is going on that a new listing would break: a rename, a drag, a press on a row, an open menu.
     #[must_use]
     pub fn busy_for_listing(&self) -> bool {
-        self.ren.is_some() || self.dragging || self.press.is_some() || self.menu_open
+        self.ren.is_some() || self.dragging || self.press.is_some() || self.band.is_some() || self.menu_open
     }
 
     /// The watcher's word: the folder changed (`gone`: it is not there any more). A listing that comes out the same is no reload at all

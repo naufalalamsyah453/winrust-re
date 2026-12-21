@@ -1358,11 +1358,35 @@ Run one CI at a time; preserve the acceptance matrix below.
   regression check, not a migration feature.
 - [x] Search local fixed/removable non-NTFS volumes under the caller identity, skip reparse points, bound traversal and discard results when media changes. The CLI allows longer scans than interactive clients.
 
-## P2 — administration (after v0.8.36)
-- [ ] Services, Task Scheduler, Resource/Performance Monitor.
-- [ ] Computer Management, Firewall management, Credential Manager.
-- [ ] Integrate tools into Settings and safe installer/uninstaller, keep
-  system services, security and OS policies intact.
+## Post-0.8.37 P1 corrections
+
+- [x] Route interactive DxDiag through the WinRust Settings component in Start, Run, launcher results, Rust Explorer and Task Manager. A bar-only install gets a one-shot Run window without registering Alt+Space. Explicit diagnostic export arguments remain with Windows. No machine-wide redirect for unrelated launchers.
+- [x] Bar settings → Integration → WinRust file dialogs. Opt in to a companion picker for recognized standard Windows dialogs across applications. The original application validates and confirms the selected path. When the original Open dialog takes several files, the companion does too (up to 64, filled as quoted paths); otherwise, or when that cannot be read, it stays single-file. Turning it off stops new assistance. The existing broker supports applications that integrate directly.
+- [x] Dialogs with unknown or localized titles are recognized from their folder view and file name box. Save keeps the proposed name, the selected file type filters the list, and the picker opens over the original dialog. The picker has Back, size and modified columns and sortable headings.
+- [ ] Still not covered: elevated applications, custom non-Windows dialogs, network and virtual locations. The original dialog keeps the final confirmation.
+- [ ] Desktop checks after release. Try Win+R with and without Search installed, run dxdiag from Start, request an export with /t, and compare with a same-named executable outside Windows. Confirm that DxDiag needs Settings. Try Firefox file upload, Save Image As, Chrome, Edge and a classic Win32 Open dialog. In Rust Explorer (List and Icons) and in a multiselect picker, drag a box over files, past the top and bottom edges, with Ctrl and Shift, and cancel with Escape; dragging a file by its name must still move it. Select several files in a multiple upload and confirm that all arrive; check that a single-file upload still allows only one. Test cancellation, switching tabs, closing the original window and turning assistance off. Custom dialogs, elevated targets, virtual locations and unsupported languages may keep the native workflow. No universal replacement claim.
+
+## P2 — administration (v0.8.38)
+
+Settings → About → Administration, or `rust-settings.exe --administration [tab 0–6]`. Lists are local queries on a worker with filter, paging, copy and F5. Click a row for its properties. A change needs an action button and then a second confirm button; the object is read again afterwards. Selected names reach PowerShell only through an environment variable and must match exactly one object. When not elevated, Services, Tasks and Firewall offer a relaunch through Windows UAC.
+
+- [x] Services: properties and dependencies; start, stop, restart. No forced stop of a service others depend on. Stop/restart refused for a fixed list of critical services.
+- [x] Task Scheduler: properties, actions, triggers, last and next run; run now, enable, disable.
+- [x] Resource and Performance monitor: native two second sampling with pause; CPU, memory, per process I/O, physical network, counts and a two minute CPU/memory graph.
+- [x] Computer Management: hub for Event Viewer, Device Manager, Disk Management, users and groups (installed WinRust tools open in place of the snap-ins) and drive summary.
+- [x] Firewall: profiles and rule details; enable or disable one local rule.
+- [x] Credential Manager: target, type and user of the current user's credentials; reviewed delete. Secrets are wiped from the returned buffer and never shown.
+- [x] Services offers the bounded System Configuration startup change with elevation, explicit review, stale configuration checks and readback. Advanced settings remain in Windows.
+- [x] Performance exports up to 1,800 recent aggregate samples from both live tabs to a new local CSV via the WinRust picker. No process names or persistent background recording. Unavailable network rates are blank.
+- [x] Firewall profile switches for Domain, Private and Public. Review one local change as administrator, reject mismatched or stale state and verify local and effective settings. CI uses a simulated provider.
+- [x] Create and edit disabled local TCP/UDP rules with up to 16 non-overlapping ports or ranges and one or more profiles. Select one executable with the WinRust picker or apply to any program. Limit traffic to an installed service by short name. Each side accepts Any, LocalSubnet or up to eight IPv4/IPv6 addresses or networks. Other Windows address keywords and address ranges stay in the Windows console. Review before saving, verify the local result and enable separately. The CI provider is simulated.
+- [x] Create and edit disabled WinRust daily tasks for the signed-in account. One local .exe, local HH:mm, limited interactive token, no arguments. Check owner, action, trigger and previous values before editing. Use Windows for other schedules.
+- [x] Create or edit current-user generic credentials. A replacement password is required for an edit. Target collisions and changed revisions are rejected. The secret stays out of command lines, display strings, logs and list copies. Domain and certificate changes stay in Windows.
+- [x] Resources uses a real-time system trace in elevated sessions for disk read/write and TCP/UDP send/receive rates per process. Disk attribution uses issuing thread IDs stable across two samples. Missing threads, lost events and delayed delivery can affect estimates. Pausing or leaving Resources stops tracing.
+
+Desktop acceptance is tracked separately from the CI completion criteria.
+
+- [ ] Desktop checks: standard user and administrator, refused UAC, localized Windows, denied access, mixed DPI, keyboard, install and uninstall with Settings.
 
 ## P3 — ecosystem (after v0.8.36)
 - [ ] Script/plugin API with capability isolation; shared theme engine.
@@ -1425,7 +1449,7 @@ unverified gate unchecked and the draft PR/production release separate.
 
 - [x] Implement SDK `IFileSaveDialog` / `IFileOpenDialog` objects for an isolated client; shared owned filter group model, options, local folder/name, shell-item and array results, overwrite review, explicit fallback on unsupported configuration.
 - [x] Package the normal-user harness and map both helper executables to the Settings update target (previous CI exposed the missing Firefox host mapping).
-- [ ] Verify combined Windows CI for this commit, including previous P1 tests.
+- [x] Verify combined Windows CI, including previous P1 tests (passed at 02cbf8c, run 50782687270).
 - [ ] Verify the standalone harness manually: Save/Open/Folder, cancel, no destination file created, overwrite review, filter and default-extension, Unicode, multiselect, local fallback comparison.
 - [x] Opt-in broker with versioned stdin/stdout, Tk and Windows Forms owner modality, selection veto, filter groups, initial paths, cancellation, local filesystem results, adapter rollback and IDLE integration.
 - [ ] After release, verify the IDLE Open and Save As paths, owner repaint and reactivation, cancellation, veto, extension switching, Unicode filenames and normal IDLE launch without the adapter.

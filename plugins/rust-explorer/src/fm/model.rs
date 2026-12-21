@@ -2,7 +2,7 @@
 //! the preview, and what a click or a key does to them. [`super::draw`] paints it, [`super::app`] feeds it the window's events, and a
 //! [`Backend`] does what touches the machine.
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -12,6 +12,7 @@ use winrust_ui::{
     frame::{Cx, Id},
     gfx::{Picture, Rect},
     widgets::{
+        band::Band,
         field_model::TextField,
         list::Heading,
         list_model::{Col, Columns, ListState},
@@ -256,6 +257,11 @@ pub struct Fm {
     /// The pointer went down on this row and has not moved far enough to drag yet: (row, x, y).
     pub press: Option<(usize, f32, f32)>,
     pub dragging: bool,
+    /// A press that a drag turns into a rubber band: where, with Ctrl, with Shift, and the selection then.
+    pub band_from: Option<(f32, f32, bool, bool, BTreeSet<usize>)>,
+    pub band: Option<Band>,
+    /// The press became a rubber band: its release is no click.
+    pub banded: bool,
     pub drop_hl: Option<DropAt>,
     pub fx_ctrl: std::cell::Cell<bool>,
     pub fx_move: std::cell::Cell<bool>,
@@ -345,6 +351,9 @@ impl Fm {
             title_sent: String::new(),
             press: None,
             dragging: false,
+            band_from: None,
+            band: None,
+            banded: false,
             drop_hl: None,
             fx_ctrl: std::cell::Cell::new(false),
             fx_move: std::cell::Cell::new(false),
@@ -673,6 +682,8 @@ impl Fm {
         self.facts = None;
         self.ren = None;
         self.press = None;
+        self.band_from = None;
+        self.band = None;
         self.drop_hl = None;
         self.list = ListState::default();
         if let Some(t) = self.tabs.get_mut(self.active) {

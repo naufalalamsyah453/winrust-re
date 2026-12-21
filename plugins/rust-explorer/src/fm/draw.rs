@@ -53,6 +53,7 @@ pub const PV_INNER: f32 = 264.0;
 pub const HEAD_H: f32 = 35.0;
 pub const STATUS_H: f32 = 31.0;
 pub const ROW_H: f32 = 36.0;
+pub const TILE_H: f32 = 124.0;
 pub const GROUP_H: f32 = 32.0;
 pub const INFO_H: f32 = 37.0;
 
@@ -584,6 +585,9 @@ impl Fm {
                 }
             });
         });
+        if let Some(band) = &self.band {
+            band.draw(c, self.geo.list, self.list.scroll.offset(f.now));
+        }
         if self.rows.is_empty() {
             // the box the mockup centres it in: under the header (34) and the search line (36), 30 above the window's bottom
             let top = r.y + if self.view == View::List { 34.0 } else { 0.0 } + if self.searching() { 36.0 } else { 0.0 };
@@ -774,7 +778,7 @@ impl Fm {
         let cols = {
             let Fm { rows, drives, bin, places, thumbs, ren, launch, .. } = self;
             let starting = launch.starting(f.now);
-            grid(c, f, ID_LIST, r, &mut list, n, 112.0, 124.0, |c, f, i, rect, st| {
+            grid(c, f, ID_LIST, r, &mut list, n, 112.0, TILE_H, |c, f, i, rect, st| {
                 let row = &rows[i];
                 vis.push((rect, i));
                 if starting {

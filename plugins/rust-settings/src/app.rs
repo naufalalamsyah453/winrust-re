@@ -599,6 +599,7 @@ impl Settings {
                     }
                     Cmd::QuickScan => o.quick_scan(ping()),
                     Cmd::OpenSecurity => o.open_security(),
+                    Cmd::Administration => if !o.administration(){self.say("Could not open Administration.",cx);},
                     Cmd::SyncTime => {
                         self.syncing = true;
                         o.time_sync(note());
@@ -946,7 +947,7 @@ impl Settings {
             (Row::Slider(..), P_MUTE) => line.mute.map_or(Do::Nothing, |(op, _)| Do::Op(op)),
             (Row::Item(_, _, Cmd::BtUnpair(_) | Cmd::NotifyApp(_)), P_BODY) => Do::Toggle,
             (Row::Item(_, _, Cmd::NotifyApp(id)), p) if p >= P_ACT => Do::Cmd(Cmd::NotifyMode(id.clone(), (p - P_ACT) as usize)),
-            (Row::Item(_, _, cmd @ (Cmd::PrivGo(_) | Cmd::OpenSecurity)), P_BODY) => Do::Cmd(cmd.clone()),
+            (Row::Item(_, _, cmd @ (Cmd::PrivGo(_) | Cmd::Administration | Cmd::OpenSecurity)), P_BODY) => Do::Cmd(cmd.clone()),
             (Row::Item(_, _, cmd @ Cmd::BtUnpair(_)), P_ACT) => Do::Cmd(cmd.clone()),
             (Row::Upd(u), P_BODY) if matches!(u.mode, crate::wupage::UMode::Pick(_)) => Do::WuToggle(u.upd.id.clone(), !crate::wupage::selected(&u.upd)),
             (Row::Upd(u), P_CTL) if !u.upd.kb.is_empty() => Do::WuKb(u.upd.kb.clone()),

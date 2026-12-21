@@ -1,18 +1,54 @@
-//! Single-file browser for callers that already dispatch Browse to a dedicated thread.
+//! Compact browser for callers that already dispatch Browse to a dedicated thread.
 use crate::{
     core::App, frame::{Button, Cx, Frame, Id, Mods}, gfx::{Align, Canvas, Rect},
     window::{Options, post, run},
 };
-use super::{caption, explorer, picker::{Choice, Picker}};
-use std::{sync::mpsc::{self, Sender}};
+use super::{caption, explorer, picker::{Choice, CompatFilter, Picker, Mode}};
+use std::{path::PathBuf, sync::mpsc::{self, Sender}};
+
+/// Put the picker where the dialog it stands in for is.
+fn center_over(hwnd: isize, [left, top, right, bottom]: [i32; 4]) {
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER}};
+    unsafe {
+        let mut own: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd as _, &mut own) == 0 { return }
+        let x = left + (right - left - (own.right - own.left)) / 2;
+        let y = top + (bottom - top - (own.bottom - own.top)) / 2;
+        SetWindowPos(hwnd as _, std::ptr::null_mut(), x, y.max(top.min(0)), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
 
 const READY: u32 = 0x8001;
 
 /// Call only on a fresh worker with its own message queue.
 /// Cancellation and host failure never launch a second dialog.
 pub fn open(title: &'static str, label: &'static str, extensions: &'static [&'static str]) -> Choice {
+    display(title, label, extensions, None)
+}
+
+/// What an assisted picker copies from the dialog it stands in for.
+pub struct Assist {
+    pub mode: Mode,
+    /// The application's name, shown in the heading.
+    pub app: String,
+    /// The file name the application proposed (Save only).
+    pub suggested: Option<PathBuf>,
+    /// The application's selected file type; "All files" is always added.
+    pub filter: Option<CompatFilter>,
+    /// The original dialog's left, top, right and bottom, in screen pixels.
+    pub over: Option<[i32; 4]>,
+    /// The original Open dialog takes several files.
+    pub multiple: bool,
+}
+
+/// Assisted selection leaves the caller responsible for validation and confirmation.
+pub fn assist(request: Assist) -> Choice {
+    display("WinRust Explorer", "All files", &[], Some(request))
+}
+
+fn display(title: &'static str, label: &'static str, extensions: &'static [&'static str], assist: Option<Assist>) -> Choice {
     let (send, recv) = mpsc::channel();
-    let dialog = Browser { title, label, extensions, picker: None, send };
+    let dialog = Browser { title, label, extensions, assist, picker: None, send };
     let code = run(Box::new(dialog), Options {
         class: "WinRustCompactBrowse", size: (744.0, 540.0), icon: 0, place_file: None,
     });
@@ -24,6 +60,7 @@ struct Browser {
     title: &'static str,
     label: &'static str,
     extensions: &'static [&'static str],
+    assist: Option<Assist>,
     picker: Option<Picker>,
     send: Sender<Choice>,
 }
@@ -31,7 +68,8 @@ struct Browser {
 impl Browser {
     fn finish(&mut self, choice: Choice, cx: &mut Cx) {
         if let Choice::Open(paths) = &choice {
-            if paths.len() != 1 || !paths[0].is_file() {
+            let multiple = self.assist.as_ref().is_some_and(|a| a.multiple);
+            if !acceptable(paths, multiple) {
                 cx.toast("Choose an existing file.", None);
                 return;
             }
@@ -41,14 +79,28 @@ impl Browser {
     }
 }
 
+/// Existing files only, and one unless the caller takes several.
+fn acceptable(paths: &[PathBuf], multiple: bool) -> bool {
+    !paths.is_empty() && (multiple || paths.len() == 1) && paths.iter().all(|p| p.is_file())
+}
+
 impl App for Browser {
     fn title(&self) -> String { self.title.into() }
     fn min_size(&self) -> (f32, f32) { (440.0, 362.0) }
     fn caption_height(&self) -> f32 { 36.0 }
-    fn start(&mut self, hwnd: isize) { post(hwnd, READY, 0, 0); }
+    fn start(&mut self, hwnd: isize) {
+        if let Some(over) = self.assist.as_ref().and_then(|a| a.over) { center_over(hwnd, over); }
+        post(hwnd, READY, 0, 0);
+    }
     fn message(&mut self, msg: u32, _: usize, _: isize, cx: &mut Cx) {
         if msg == READY && self.picker.is_none() {
-            self.picker = Some(Picker::open_filtered(None, self.title, self.label, self.extensions, cx));
+            self.picker = Some(if let Some(a) = &self.assist {
+                let action = match a.mode { Mode::Open => "Open", Mode::Save => "Save as", Mode::Folder => "Select folder" };
+                let dir = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+                let mut groups: Vec<CompatFilter> = a.filter.clone().into_iter().collect();
+                groups.push(CompatFilter { label: "All files".into(), extensions: vec![] });
+                Picker::compatibility(a.mode, &dir, a.suggested.as_deref(), &format!("{action} for {}", a.app), groups, 0, "", a.multiple, cx)
+            } else { Picker::open_filtered(None, self.title, self.label, self.extensions, cx) });
             cx.invalidate();
         }
     }
@@ -58,7 +110,7 @@ impl App for Browser {
         let cap = Rect::new(0.0,0.0,w,36.0);
         c.fill(cap,0.0,explorer::BAR);
         let right = caption::window_buttons(c,f,cap);
-        c.text_fit("WinRust Explorer",Rect::new(14.0,0.0,right-24.0,36.0),
+        c.text_fit(if self.assist.is_some() { "WinRust Explorer  ·  Confirm in the original app" } else { "WinRust Explorer" },Rect::new(14.0,0.0,right-24.0,36.0),
                    explorer::BODY_M,explorer::T1,Align::Start);
         if let Some(p) = &mut self.picker { p.draw(c,f,Rect::new(0.0,36.0,w,h-36.0)); }
     }
@@ -70,4 +122,16 @@ impl App for Browser {
     fn text(&mut self,v:&str,cx:&mut Cx){if let Some(p)=&mut self.picker{p.text(v,cx);}}
     fn wheel(&mut self,_:Option<Id>,_:f32,dy:f32,_:Mods,cx:&mut Cx){if let Some(p)=&mut self.picker{p.wheel(dy,cx);}}
     fn wake(&mut self,cx:&mut Cx){if let Some(p)=&mut self.picker{p.poll(cx);}}
+}
+
+#[cfg(test)]
+#[test]
+fn several_files_only_when_the_caller_takes_them() {
+    let file = std::env::current_exe().unwrap();
+    let two = [file.clone(), file.clone()];
+    assert!(acceptable(&two[..1], false));
+    assert!(!acceptable(&two, false));
+    assert!(acceptable(&two, true));
+    assert!(!acceptable(&[], true));
+    assert!(!acceptable(&[file, PathBuf::from(r"C:\wr-missing-file")], true));
 }

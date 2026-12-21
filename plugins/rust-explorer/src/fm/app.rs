@@ -9,9 +9,10 @@ use winrust_ui::{
     frame::{Button, Cx, Id, Mods},
     gfx::{Canvas, Rect},
     widgets::{
+        band::{Band, TICK_MS},
         field,
         field_model::Ev,
-        list::{ColItem, col_of, grid_key, list_key, row_of},
+        list::{ColItem, Heading, ListLook, col_of, grid_key, list_key, row_box, row_of, tile_box},
         overlay::TOAST_UNDO,
         scroll::{bar_down, bar_drag, bar_id, bar_up, wheel},
     },
@@ -20,6 +21,7 @@ use winrust_ui::{
 use super::{
     backend::{BinDone, Do},
     live::{MSG_BIN_DONE, MSG_DONE, MSG_DRAG_DONE, MSG_MENU_OWN, MSG_BACK, MSG_FORWARD, MSG_NET, MSG_NEWTAB, MSG_TAB_HOP,MSG_OPEN,MSG_OPENED, MSG_REGISTER, MSG_PLACES, MSG_SAY, MSG_RELOAD, MSG_RENAME, MSG_THUMB, MSG_TICK, MSG_WATCH, ThumbMsg},
+    draw::{GROUP_H, ROW_H, TILE_H},
     model::*,
 };
 
@@ -279,6 +281,57 @@ impl Fm {
         self.press = None;
     }
 
+    /// A press on a row of the list, past the name, on a file that is not selected: as in Windows Explorer a drag
+    /// from there draws a box instead of dragging the file.
+    fn band_row(&self, id: Id, x: f32) -> bool {
+        self.view == View::List
+            && self.row_at_id(id).is_some_and(|i| !self.list.sel.contains(&i))
+            && x > self.geo.list.x + 14.0 + self.cols.layout(self.geo.list.w - 28.0)[0].1
+    }
+
+    /// The rubber band follows the pointer.
+    pub(crate) fn band_to(&mut self, x: f32, y: f32, cx: &mut Cx) {
+        if let Some(band) = self.band.as_mut() {
+            band.moved(x, y);
+        } else if let Some((px, py, ctrl, shift, before)) = &self.band_from {
+            let offset = self.list.scroll.offset(now_ms());
+            self.band = Some(Band::new(self.geo.list, offset, (*px, *py), (x, y), before, *ctrl, *shift));
+            self.banded = true;
+            self.press = None;
+            self.list.drop_held();
+            cx.wake_in(TICK_MS);
+        }
+        self.band_select();
+    }
+
+    /// Scrolls under a pointer held past an edge, and selects what the box covers now.
+    fn band_tick(&mut self, cx: &mut Cx) {
+        let Some(step) = self.band.as_ref().map(|b| b.scroll_step(self.geo.list)) else { return };
+        if step != 0.0 {
+            let now = now_ms();
+            let at = self.list.scroll.offset(now);
+            self.list.scroll.scroll_to(at + step, now);
+            self.list.scroll.settle();
+        }
+        self.band_select();
+        cx.wake_in(TICK_MS);
+        cx.invalidate();
+    }
+
+    fn band_select(&mut self) {
+        let Some(band) = &self.band else { return };
+        let area = self.geo.list;
+        let offset = self.list.scroll.offset(now_ms());
+        let n = self.rows.len();
+        self.list.sel = if self.view == View::List {
+            let heads: Vec<Heading> = self.heads.iter().map(|h| Heading { before: h.before }).collect();
+            band.select(area, offset, n, |i| row_box(i, area.w, &heads, ROW_H, GROUP_H, &ListLook::ROWS))
+        } else {
+            let cols = self.list.cols;
+            band.select(area, offset, n, |i| tile_box(i, cols, area.w, TILE_H, &ListLook::TILES))
+        };
+    }
+
     fn open_folder_menu_at_pointer(&mut self, x: f32, y: f32, cx: &mut Cx) {
         self.folder_menu(Rect::new(x, y, 0.0, 0.0), cx);
     }
@@ -322,6 +375,14 @@ impl App for Fm {
     fn down(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
         let now = now_ms();
         self.pointer_down_on(id, cx);
+        self.band_from = None;
+        self.band = None;
+        self.banded = false;
+        let in_list = self.geo.list.contains(x, y);
+        if b == Button::Left && in_list && (id == ID_LIST || id == ID_CONTENT || self.band_row(id, x)) {
+            let before = self.list.sel.clone();
+            self.band_from = Some((x, y, cx.mods.ctrl, cx.mods.shift, before));
+        }
         if let Some(i) = self.row_at_id(id) {
             match b {
                 Button::Left => {
@@ -379,6 +440,8 @@ impl App for Fm {
             }
         } else if self.tab_drag.is_some() {
             self.drag_tab(x);
+        } else if self.band.is_some() || self.band_from.as_ref().is_some_and(|b| winrust_ui::widgets::list_model::drag_threshold(x - b.0, y - b.1)) {
+            self.band_to(x, y, cx);
         } else if let (Some((i, px, py)), false) = (self.press, self.dragging)
             && row_of(ID_LIST, id) == Some(i)
             && winrust_ui::widgets::list_model::drag_threshold(x - px, y - py)
@@ -415,6 +478,14 @@ impl App for Fm {
             r.field.mouse_up();
         }
         self.tab_drag = None;
+        self.band_from = None;
+        if self.band.take().is_some() {
+            // the keys go on from what the box left selected
+            self.list.cursor = self.list.sel.iter().next_back().copied();
+            self.list.shown = self.list.cursor;
+            self.list.anchor = self.list.sel.iter().next().copied();
+            self.settle(cx);
+        }
         if !self.dragging {
             self.press = None;
         }
@@ -422,6 +493,9 @@ impl App for Fm {
     }
 
     fn click(&mut self, id: Id, b: Button, x: f32, y: f32, cx: &mut Cx) {
+        if self.banded && b == Button::Left {
+            return;
+        }
         if let Some(i) = self.row_at_id(id) {
             match b {
                 Button::Left => {
@@ -575,7 +649,7 @@ impl App for Fm {
 
     fn double(&mut self, id: Id, cx: &mut Cx) {
         // in single-click mode the first click of a double click has done it all; the second must not open what is now under it
-        if self.be.single_click() {
+        if self.be.single_click() || self.banded {
             return;
         }
         if let Some(i) = self.row_at_id(id) {
@@ -600,6 +674,13 @@ impl App for Fm {
     }
 
     fn key(&mut self, vk: u32, m: Mods, cx: &mut Cx) -> bool {
+        if vk == VK_ESCAPE && let Some(band) = self.band.take() {
+            self.list.sel = band.original().clone();
+            self.band_from = None;
+            cx.invalidate();
+            return true;
+        }
+        self.banded = false;
         let now = now_ms();
         // Alt and a key is the history whatever has the focus (the old window took them before any box could)
         if cx.alt && matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_RETURN) {
@@ -807,6 +888,9 @@ impl App for Fm {
     }
 
     fn wake(&mut self, cx: &mut Cx) {
+        if self.band.is_some() {
+            self.band_tick(cx);
+        }
         if self.watch_pending {
             self.watch_event(false, cx);
             self.settle(cx);
