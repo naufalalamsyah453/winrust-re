@@ -83,7 +83,7 @@ pub fn paint(c: &mut Canvas<'_>, x: f32, y: f32) -> bool {
 fn fit(w: u32, h: u32) -> Option<(u32,u32)> {
     if w == 0 || h == 0 || w > 8192 || h > 8192 || w*h > 32 << 20 { return None; }
     let side = w.max(h);
-    let scale = |n| ((n*SIDE + side/2)/side).max(1);
+    let scale = |n: u32| ((n*SIDE + side/2)/side).max(1);
     Some((scale(w),scale(h)))
 }
 
