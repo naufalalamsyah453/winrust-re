@@ -259,11 +259,20 @@ impl Admin {
             Reply::Detail(change, result) => {
                 let Some(d) = &mut self.detail else { return };
                 d.page = 0;
-                let read_error = match result { Ok(rows) => { d.rows = rows; None } Err(e) => Some(e) };
+                let read_error = match result {
+                    Ok(rows) => { d.rows = rows; None }
+                    Err(e) => { d.rows.clear(); Some(e) }
+                };
                 self.status = match change {
                     Some(failed) if !failed.is_empty() => format!("Not changed or uncertain: {failed}"),
                     Some(_) => read_error.map_or_else(|| "Done. The current state is shown.".into(),
                         |e| format!("Done, but the state could not be read: {e}")),
+                    None if read_error.is_none() && self.tab == Tab::Firewall && ops::profile(&d.key).is_some() => {
+                        if !self.elevated { "Run as administrator to change this profile.".into() }
+                        else if ops::available(self.tab, &d.key, &d.rows, true).is_empty() {
+                            "Local and effective settings differ or are unavailable. Check Windows policy.".into()
+                        } else { "Changes affect all connections using this profile.".into() }
+                    }
                     None => read_error.unwrap_or_default(),
                 };
             }
@@ -386,7 +395,14 @@ impl App for Admin {
                     ("Apply startup", edit.summary())
                 } else {
                     let action = d.confirm.unwrap();
-                    (action.label(), format!("{} “{}”?", action.label(), d.name))
+                    if self.tab == Tab::Firewall && ops::profile(&d.key).is_some() {
+                        let impact = if action == Action::Disable {
+                            "Firewall protection will be off on these networks."
+                        } else { "Traffic that violates the rules may be blocked." };
+                        (action.label(), format!("{} firewall for {}? {impact}", action.label(), d.name))
+                    } else {
+                        (action.label(), format!("{} “{}”?", action.label(), d.name))
+                    }
                 };
                 f.item(12, status);
                 f.tip(summary.clone());
@@ -396,7 +412,7 @@ impl App for Admin {
                 button(c, f, CONFIRM, Rect::new(w - 180.0, foot, 160.0, 32.0), label, Kind::Accent);
             } else if self.rx.is_none() && !d.rows.is_empty() {
                 let mut x = 20.0;
-                for (i, a) in self.tab.actions().iter().enumerate() {
+                for (i, a) in ops::available(self.tab, &d.key, &d.rows, self.elevated).iter().enumerate() {
                     button(c, f, ACTION_FIRST + i as Id, Rect::new(x, foot, 110.0, 32.0), a.label(), Kind::Quiet);
                     x += 118.0;
                 }
@@ -460,7 +476,7 @@ impl App for Admin {
             i if i >= ACTION_FIRST && i < ROW_FIRST => {
                 let tab = self.tab;
                 if let Some(d) = &mut self.detail {
-                    if let Some(&action) = tab.actions().get((i - ACTION_FIRST) as usize) {
+                    if let Some(&action) = ops::available(tab, &d.key, &d.rows, self.elevated).get((i - ACTION_FIRST) as usize) {
                         match ops::refusal(tab, action, &d.key) {
                             Some(why) => self.status = why.into(),
                             None if self.rx.is_none() => { d.confirm = Some(action); cx.focus(CANCEL); }
@@ -569,6 +585,22 @@ mod tests {
         a.detail.as_mut().unwrap().key = "RpcSs".into();
         a.preview_startup();
         assert!(a.rx.is_none());
+    }
+
+    #[test]
+    fn firewall_review_cancels_without_a_worker() {
+        let mut a = Admin::new(Tab::Firewall);
+        a.elevated = true;
+        a.detail = Some(Detail {
+            key: "profile:Public".into(), name: "Public profile".into(),
+            rows: ops::parse(b"Profile\tPublic\t\t\nEffective\tTrue\t\t\nLocal\tTrue\t\t").unwrap(),
+            ..Detail::default()
+        });
+        let mut cx = Cx::default();
+        a.click(ACTION_FIRST, Button::Left, 0.0, 0.0, &mut cx);
+        assert_eq!(a.detail.as_ref().unwrap().confirm, Some(Action::Disable));
+        a.click(CANCEL, Button::Left, 0.0, 0.0, &mut cx);
+        assert!(a.detail.unwrap().confirm.is_none() && a.rx.is_none());
     }
 
     #[test]

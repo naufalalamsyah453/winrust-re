@@ -74,7 +74,7 @@ impl Tab {
             Self::Services => r#"Get-CimInstance Win32_Service | Sort-Object DisplayName | ForEach-Object { row $_.DisplayName $_.State $_.StartMode $_.Name }"#,
             Self::Tasks => r#"Get-ScheduledTask | Sort-Object TaskName | ForEach-Object { row $_.TaskName $_.State $_.TaskPath ($_.TaskPath+$_.TaskName) }"#,
             Self::Computer => r#"Get-CimInstance Win32_ComputerSystem | ForEach-Object { row $_.Model 'Computer' $_.Manufacturer '' }; Get-CimInstance Win32_OperatingSystem | ForEach-Object { row $_.Caption 'OS build' $_.BuildNumber '' }; Get-CimInstance Win32_LogicalDisk | Where-Object DriveType -eq 3 | ForEach-Object { row $_.DeviceID $_.FileSystem (([math]::Round($_.FreeSpace / 1GB,1)).ToString()+' GiB free') '' }"#,
-            Self::Firewall => r#"Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { row $_.Name $_.Enabled ('In: '+$_.DefaultInboundAction+' / Out: '+$_.DefaultOutboundAction) '' }; Get-NetFirewallRule -PolicyStore ActiveStore | Sort-Object DisplayName | ForEach-Object { row $_.DisplayName $_.Enabled ($_.Direction.ToString()+' / '+$_.Action) $_.Name }"#,
+            Self::Firewall => r#"Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { row ($_.Name.ToString()+' profile') $_.Enabled ('In: '+$_.DefaultInboundAction+' / Out: '+$_.DefaultOutboundAction) ('profile:'+$_.Name) }; Get-NetFirewallRule -PolicyStore ActiveStore | Sort-Object DisplayName | ForEach-Object { row $_.DisplayName $_.Enabled ($_.Direction.ToString()+' / '+$_.Action) ('rule:'+$_.Name) }"#,
             _ => "",
         }
     }
@@ -240,6 +240,73 @@ pub fn list(tab: Tab) -> Snapshot {
     }
 }
 
+// Rule names are arbitrary. Tag both kinds before the list crosses the process boundary.
+pub fn profile(key: &str) -> Option<&str> {
+    key.strip_prefix("profile:").filter(|p| matches!(*p, "Domain" | "Private" | "Public"))
+}
+
+fn rule(key: &str) -> Result<&str, String> {
+    key.strip_prefix("rule:").filter(|v| !v.is_empty()).ok_or_else(|| "Invalid firewall rule.".into())
+}
+
+const PROFILE_READ: &str = r#"
+$localProfile = one @(Get-NetFirewallProfile -Name $env:WR_KEY -PolicyStore PersistentStore)
+$effective = one @(Get-NetFirewallProfile -Name $env:WR_KEY -PolicyStore ActiveStore)
+if ($localProfile.Name -ne $env:WR_KEY -or $effective.Name -ne $env:WR_KEY) { throw 'Unexpected profile' }
+"#;
+
+const PROFILE_ROWS: &str = r#"
+row 'Profile' $effective.Name '' ''
+row 'Effective' $effective.Enabled '' ''
+row 'Local' $localProfile.Enabled '' ''
+row 'Inbound' $effective.DefaultInboundAction '' ''
+row 'Outbound' $effective.DefaultOutboundAction '' ''
+row 'Local rules' $effective.AllowLocalFirewallRules '' ''
+row 'Log blocked' $effective.LogBlocked '' ''
+row 'Log allowed' $effective.LogAllowed '' ''
+"#;
+
+pub fn available(tab: Tab, key: &str, rows: &[Entry], elevated: bool) -> &'static [Action] {
+    if tab != Tab::Firewall { return tab.actions() }
+    let Some(name) = profile(key) else {
+        return if rule(key).is_ok() { tab.actions() } else { &[] }
+    };
+    if !elevated { return &[] }
+    let value = |label: &str| rows.iter().find(|r| r[0] == label).map(|r| r[1].as_str());
+    if value("Profile") != Some(name) { return &[] }
+    match (value("Effective"), value("Local")) {
+        (Some("True"), Some("True")) => &[Action::Disable],
+        (Some("False"), Some("False")) => &[Action::Enable],
+        _ => &[],
+    }
+}
+
+fn profile_change(action: Action) -> Result<String, String> {
+    let (before, after) = match action {
+        Action::Enable => ("False", "True"),
+        Action::Disable => ("True", "False"),
+        _ => return Err("Only Enable or Disable is available.".into()),
+    };
+    Ok(format!(r#"{PROFILE_READ}
+if ([string]$localProfile.Enabled -ne '{before}' -or [string]$effective.Enabled -ne '{before}') {{
+    throw 'State changed or policy differs'
+}}
+Set-NetFirewallProfile -Name $env:WR_KEY -PolicyStore PersistentStore -Enabled {after} -Confirm:$false
+{PROFILE_READ}
+{PROFILE_ROWS}"#))
+}
+
+fn apply_profile(name: &str, action: Action) -> Result<(), String> {
+    if !winrust_common::proc::elevated() { return Err("Administrator rights are required.".into()) }
+    let rows = parse(&powershell(&profile_change(action)?, name)?)
+        .map_err(|_| "Could not verify the change. Check the current profile and Windows policy.")?;
+    let expected = if action == Action::Enable { Action::Disable } else { Action::Enable };
+    if available(Tab::Firewall, &format!("profile:{name}"), &rows, true) != [expected] {
+        return Err("Local or effective state differs from the request. Check Windows policy.".into())
+    }
+    Ok(())
+}
+
 /// Properties of one object, as (name, value) rows.
 pub fn detail(tab: Tab, key: &str) -> Snapshot {
     if tab == Tab::Credentials {
@@ -247,6 +314,12 @@ pub fn detail(tab: Tab, key: &str) -> Snapshot {
             [("Target", target), ("Type", kind), ("User", user), ("Password", "Not read by WinRust".into())]
                 .map(|(a, b)| [a.into(), b, String::new(), String::new()]).to_vec()
         }).ok_or_else(|| "This credential no longer exists.".into());
+    }
+    if tab == Tab::Firewall {
+        if let Some(name) = profile(key) {
+            return parse(&powershell(&format!("{PROFILE_READ}{PROFILE_ROWS}"), name)?)
+        }
+        return parse(&powershell(tab.detail_script(), rule(key)?)?)
     }
     parse(&powershell(tab.detail_script(), key)?)
 }
@@ -256,6 +329,10 @@ pub fn apply(tab: Tab, action: Action, key: &str) -> Result<(), String> {
     if key.is_empty() { return Err("Nothing is selected.".into()) }
     if let Some(why) = refusal(tab, action, key) { return Err(why.into()) }
     if tab == Tab::Credentials && action == Action::Delete { return delete_credential(key) }
+    let key = if tab == Tab::Firewall {
+        if let Some(name) = profile(key) { return apply_profile(name, action) }
+        rule(key)?
+    } else { key };
     let script = tab.action_script(action).ok_or("This change is not available.")?;
     powershell(script, key).map(|_| ())
 }
@@ -275,6 +352,47 @@ mod tests {
         }
         assert!(Tab::Resources.actions().is_empty() && Tab::Performance.actions().is_empty());
     }
+    #[test]
+    fn firewall_targets_are_disjoint_and_exact() {
+        assert_eq!(rule("rule:profile:Public").unwrap(), "profile:Public");
+        for bad in ["rule:profile:Public", "profile:*", "profile:All", "profile:Public,Private", "Public"] {
+            assert!(profile(bad).is_none());
+        }
+        assert!(rule("profile:Public").is_err());
+        assert!(profile_change(Action::Delete).is_err());
+        for name in ["Public", "Private", "Domain"] {
+            let key = format!("profile:{name}");
+            let mut rows = parse(format!("Profile\t{name}\t\t\nEffective\tTrue\t\t\nLocal\tTrue\t\t").as_bytes()).unwrap();
+            assert!(available(Tab::Firewall, &key, &rows, false).is_empty());
+            assert_eq!(available(Tab::Firewall, &key, &rows, true), &[Action::Disable]);
+            rows[1][1] = "False".into();
+            assert!(available(Tab::Firewall, &key, &rows, true).is_empty());
+            rows[2][1] = "False".into();
+            assert_eq!(available(Tab::Firewall, &key, &rows, true), &[Action::Enable]);
+        }
+    }
+
+    #[test]
+    fn profile_provider_is_simulated_and_stale_changes_are_rejected() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() { return }
+        // Shadow both cmdlets. Never touch the runner's real network settings.
+        let mock = r#"
+$script:state = 'True'
+function Get-NetFirewallProfile($Name,$PolicyStore) {
+    [pscustomobject]@{Name=$Name;Enabled=$script:state}
+}
+function Set-NetFirewallProfile($Name,$PolicyStore,$Enabled,$Confirm) {
+    if ($Name -ne 'Private' -or $PolicyStore -ne 'PersistentStore') { throw 'wrong target' }
+    $script:state = $Enabled
+}
+"#;
+        let off = profile_change(Action::Disable).unwrap();
+        let rows = parse(&powershell(&format!("{mock}{off}"), "Private").unwrap()).unwrap();
+        assert_eq!(available(Tab::Firewall, "profile:Private", &rows, true), &[Action::Enable]);
+        let on = profile_change(Action::Enable).unwrap();
+        assert!(powershell(&format!("{mock}{on}"), "Private").is_err());
+    }
+
     #[test]
     fn critical_services_cannot_be_stopped() {
         assert!(refusal(Tab::Services, Action::Stop, "RpcSs").is_some());

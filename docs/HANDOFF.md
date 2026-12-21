@@ -18,9 +18,10 @@ SUDAH ADA DI PR #4
 - Rubber band di Rust Explorer (List dan Icons) dan di picker multiselect.
 - Administration → Services → Startup type memakai pemeriksaan System Configuration dan memerlukan administrator. Hanya Manual ↔ Automatic dan Disabled → Manual untuk layanan yang memenuhi syarat. Status berjalan tidak diubah.
 - Administration → Performance → Save CSV menyimpan hingga 1.800 sampel agregat terbaru dari Resources dan Performance selama jendela terbuka. Gunakan nama file baru. Periksa CI pada HEAD terbaru.
+- Administration → Firewall menampilkan profil Domain, Private dan Public. Perubahan memerlukan administrator dan konfirmasi. Jika status lokal dan efektif berbeda, gunakan konsol Windows. Tes CI menyimulasikan penyedia firewall.
 
 KERJAKAN BERIKUTNYA (urut)
-1. P2: membuat dan mengedit scheduled task, firewall rule dan credential; sakelar profil firewall; network dan disk per proses.
+1. P2: membuat dan mengedit scheduled task, firewall rule dan credential; network dan disk per proses.
 2. Sisa P1: aplikasi elevated, dialog non-Windows, lokasi jaringan dan virtual.
 3. P3: plugin API dan theme engine; media dan arsip; font viewer dan editor gambar ringan.
 Untuk aksi yang mengubah sistem: tampilkan target dan dampak, minta konfirmasi, baca ulang hasilnya, jangan simpan atau catat rahasia, dan pertahankan jalan ke konsol Windows.
