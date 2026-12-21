@@ -1,9 +1,10 @@
-//! Optional companion for standard Open/Save dialogs. Never submit the host
-//! dialog or read text from its fields. Only the normal-user helper sends a path.
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+//! Optional companion for standard Open/Save dialogs. Never submits the host
+//! dialog. The normal-user helper reads only the file name and file type boxes,
+//! and sends back one path.
+use std::{path::PathBuf, sync::atomic::{AtomicBool, Ordering::Relaxed}};
+use windows_sys::Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::*};
 use winrust_common::{reg, proc};
-use winrust_ui::widgets::{browse,picker::{Mode,Choice}};
+use winrust_ui::widgets::{browse,picker::{Mode,Choice,CompatFilter}};
 
 const PREF:&str="AssistFileDialogs";
 static ENABLED:AtomicBool=AtomicBool::new(false);
@@ -36,33 +37,135 @@ unsafe fn class(h:HWND)->String{
     let n=GetClassNameW(h,buf.as_mut_ptr(),80);
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
-unsafe extern "system" fn find_edit(h:HWND,data:isize)->i32{
-    if class(h)!="Edit" || IsWindowVisible(h)==0 || GetWindowLongW(h,GWL_STYLE) & (0x20|0x800)!=0 {return 1}
-    // edt1 or the editable filename combobox (cmb13). Never address the search box.
-    let parent=GetParent(h);
-    let combo=class(parent)=="ComboBox" && (GetDlgCtrlID(parent)==1148 ||
-        matches!(class(GetParent(parent)).as_str(),"FileNameControlHost"|"ComboBoxEx32") &&
-        (GetDlgCtrlID(GetParent(parent))==1148 || class(GetParent(parent))=="FileNameControlHost"));
-    if combo || (GetDlgCtrlID(h)==1152 && class(parent)=="#32770"){
-        let found=&mut *(data as *mut isize);
-        if *found!=0{*found=0;return 0}
-        *found=h as isize;
+/// The window's ancestors below the dialog, nearest first.
+unsafe fn ancestors(h:HWND,dialog:HWND)->Vec<(String,i32)>{
+    let mut out=Vec::new();
+    let mut p=unsafe{GetParent(h)};
+    while !p.is_null() && p!=dialog && out.len()<8{
+        out.push((unsafe{class(p)},unsafe{GetDlgCtrlID(p)}));
+        p=unsafe{GetParent(p)};
+    }
+    out
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum FieldKind{Open,Save,Folder,Legacy}
+
+/// Which file name box an edit control is, from its place in the dialog. The
+/// address and search boxes match none of these.
+fn field_kind(id:i32,parents:&[(String,i32)])->Option<FieldKind>{
+    let class_at=|i:usize|parents.get(i).map_or("",|p|p.0.as_str());
+    let id_at=|i:usize|parents.get(i).map_or(0,|p|p.1);
+    if class_at(0)=="ComboBox"{
+        // cmb13, the common Open dialog.
+        if id_at(0)==1148 || class_at(1)=="ComboBoxEx32" && id_at(1)==1148{return Some(FieldKind::Open)}
+        // The common Save dialog keeps its boxes inside the Explorer view.
+        if matches!(class_at(1),"FloatNotifySink"|"FileNameControlHost"|"AppControlHost"){return Some(FieldKind::Save)}
+    }
+    // edt1 directly on the dialog: folder pickers and old dialogs.
+    if parents.is_empty() && id==1152{return Some(FieldKind::Folder)}
+    if parents.is_empty() && id==1001{return Some(FieldKind::Legacy)}
+    None
+}
+
+#[derive(Default)]
+struct Scan{
+    field:isize,
+    kind:Option<FieldKind>,
+    ambiguous:bool,
+    /// The dialog shows an Explorer folder view, so it browses files.
+    view:bool,
+    types:isize,
+    dialog:isize,
+}
+
+unsafe extern "system" fn scan_child(h:HWND,data:isize)->i32{
+    let scan=unsafe{&mut *(data as *mut Scan)};
+    let name=unsafe{class(h)};
+    if matches!(name.as_str(),"DUIViewWndClassName"|"SHELLDLL_DefView"){scan.view=true}
+    if unsafe{IsWindowVisible(h)}==0{return 1}
+    let style=unsafe{GetWindowLongW(h,GWL_STYLE)};
+    let parents=unsafe{ancestors(h,scan.dialog as HWND)};
+    let id=unsafe{GetDlgCtrlID(h)};
+    // The file type list: a drop-down list (no edit box), cmb1 or in the Save view.
+    if name=="ComboBox" && style & 3==CBS_DROPDOWNLIST &&
+        (id==1136 && parents.is_empty() || parents.first().is_some_and(|p|matches!(p.0.as_str(),"FloatNotifySink"|"AppControlHost"))) && scan.types==0{
+        scan.types=h as isize;
+    }
+    // Read-only and password boxes are never a file name.
+    if name!="Edit" || style & (0x20|0x800)!=0{return 1}
+    if let Some(kind)=field_kind(id,&parents){
+        if scan.field!=0{scan.ambiguous=true}
+        scan.field=h as isize;
+        scan.kind=Some(kind);
     }
     1
 }
-unsafe fn identify(dialog:HWND)->Option<Target>{
-    if dialog.is_null() || class(dialog)!="#32770" || IsWindowVisible(dialog)==0 {return None}
+
+unsafe fn scan(dialog:HWND)->Scan{
+    let mut found=Scan{dialog:dialog as isize,..Scan::default()};
+    unsafe{EnumChildWindows(dialog,Some(scan_child),&mut found as *mut Scan as isize)};
+    found
+}
+
+/// The title decides when it is a known one. In other languages or with an
+/// application's own title, only a dialog with a folder view counts.
+fn resolve_mode(title:&str,kind:FieldKind,view:bool)->Option<Mode>{
+    mode(title).or_else(||if !view{None}else{match kind{
+        FieldKind::Open=>Some(Mode::Open),
+        FieldKind::Save=>Some(Mode::Save),
+        FieldKind::Folder=>Some(Mode::Folder),
+        FieldKind::Legacy=>None,
+    }})
+}
+
+unsafe fn window_text(h:HWND)->String{
+    let mut buf=[0u16;1024];
+    let mut n=0usize;
+    if unsafe{SendMessageTimeoutW(h,WM_GETTEXT,buf.len(),buf.as_mut_ptr() as isize,SMTO_ABORTIFHUNG|SMTO_BLOCK,500,&mut n)}==0{return String::new()}
+    String::from_utf16_lossy(&buf[..n.min(buf.len()-1)])
+}
+
+unsafe fn identify_window(dialog:HWND)->Option<(isize,isize,Mode)>{
+    if dialog.is_null() || unsafe{class(dialog)}!="#32770" || unsafe{IsWindowVisible(dialog)}==0 {return None}
     let mut caption=[0u16;128];
-    let n=GetWindowTextW(dialog,caption.as_mut_ptr(),128);
-    let mode=mode(&String::from_utf16_lossy(&caption[..n.max(0) as usize]))?;
+    let n=unsafe{GetWindowTextW(dialog,caption.as_mut_ptr(),128)};
+    let found=unsafe{scan(dialog)};
+    if found.field==0 || found.ambiguous{return None}
+    let mode=resolve_mode(&String::from_utf16_lossy(&caption[..n.max(0) as usize]),found.kind?,found.view)?;
+    Some((found.field,found.types,mode))
+}
+
+unsafe fn identify(dialog:HWND)->Option<Target>{
+    let (field,_,mode)=unsafe{identify_window(dialog)}?;
     let mut pid=0;
-    let tid=GetWindowThreadProcessId(dialog,&mut pid);
+    let tid=unsafe{GetWindowThreadProcessId(dialog,&mut pid)};
     if pid==0 || tid==0 || pid==std::process::id(){return None}
-    let mut field=0isize;
-    EnumChildWindows(dialog,Some(find_edit),&mut field as *mut isize as isize);
     let mut owner=0;
-    if field==0 || GetWindowThreadProcessId(field as HWND,&mut owner)!=tid || owner!=pid {return None}
+    if unsafe{GetWindowThreadProcessId(field as HWND,&mut owner)}!=tid || owner!=pid {return None}
     Some(Target{dialog:dialog as isize,field,pid,tid,mode})
+}
+
+/// The extensions of a file type entry such as "Images (*.png;*.jpg)". None:
+/// every file, or a label that names no pattern.
+fn parse_filter(label:&str)->Option<CompatFilter>{
+    let mut extensions=Vec::new();
+    for token in label.split(|c:char|matches!(c,';'|','|'('|')'|' ')){
+        let Some(ext)=token.strip_prefix("*.") else{continue};
+        if ext=="*"{return None}
+        if !ext.is_empty() && ext.len()<=16 && ext.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'_'|'-')){
+            extensions.push(ext.to_ascii_lowercase());
+        }
+        if extensions.len()==64{break}
+    }
+    (!extensions.is_empty()).then(||CompatFilter{label:label.chars().filter(|c|!c.is_control()).take(80).collect(),extensions})
+}
+
+/// Only the file name, never a folder the application put in the box.
+fn suggested_name(text:&str)->Option<PathBuf>{
+    let name=text.trim().trim_matches('"').rsplit(['\\','/']).next()?;
+    (!name.is_empty() && name.chars().count()<=255 && !name.chars().any(|c|c.is_control()||matches!(c,':'|'*'|'?'|'"'|'<'|'>'|'|')))
+        .then(||PathBuf::from(name))
 }
 
 pub fn tick(){
@@ -93,7 +196,12 @@ pub fn assist(){
     let Some(t)=(unsafe{identify(dialog)}) else{return};
     if std::env::args().nth(2)!=Some(t.dialog.to_string()) || std::env::args().nth(3)!=Some(t.pid.to_string()){return}
     let Some(app)=proc::exe_name(t.pid) else{return};
-    let path=match browse::assist(t.mode,app){
+    let types=unsafe{identify_window(dialog)}.map_or(0,|w|w.1);
+    let filter=(types!=0).then(||unsafe{window_text(types as HWND)}).and_then(|label|parse_filter(&label));
+    let suggested=(t.mode==Mode::Save).then(||unsafe{window_text(t.field as HWND)}).and_then(|text|suggested_name(&text));
+    let mut rect:RECT=unsafe{std::mem::zeroed()};
+    let over=(unsafe{GetWindowRect(dialog,&mut rect)}!=0).then_some([rect.left,rect.top,rect.right,rect.bottom]);
+    let path=match browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over}){
         Choice::Open(mut paths) if t.mode==Mode::Open && paths.len()==1=>paths.remove(0),
         Choice::Folder(path) if t.mode==Mode::Folder=>path,
         Choice::Save(path) if t.mode==Mode::Save=>path,
@@ -118,5 +226,100 @@ mod tests{
         assert_eq!(mode("Simpan Gambar Sebagai"),Some(Mode::Save));
         assert_eq!(mode("Select Folder"),Some(Mode::Folder));
         for s in ["Open with","Save password","Run","", "File Upload - preferences"]{assert_eq!(mode(s),None)}
+    }
+
+    fn parents(list:&[(&str,i32)])->Vec<(String,i32)>{list.iter().map(|(c,i)|((*c).to_owned(),*i)).collect()}
+    #[test]fn file_name_boxes_by_position(){
+        assert_eq!(field_kind(1148,&parents(&[("ComboBox",1148),("ComboBoxEx32",1148)])),Some(FieldKind::Open));
+        assert_eq!(field_kind(1001,&parents(&[("ComboBox",0),("FloatNotifySink",0),("DirectUIHWND",0)])),Some(FieldKind::Save));
+        assert_eq!(field_kind(1152,&[]),Some(FieldKind::Folder));
+        // The address bar.
+        assert_eq!(field_kind(41477,&parents(&[("ComboBox",0),("ComboBoxEx32",41477),("Address Band Root",0)])),None);
+    }
+    #[test]fn unknown_titles_need_a_folder_view(){
+        assert_eq!(resolve_mode("Anhängen",FieldKind::Open,true),Some(Mode::Open));
+        assert_eq!(resolve_mode("名前を付けて保存",FieldKind::Save,true),Some(Mode::Save));
+        assert_eq!(resolve_mode("Run",FieldKind::Open,false),None);
+        assert_eq!(resolve_mode("Save As",FieldKind::Open,false),Some(Mode::Save));
+    }
+    #[test]fn type_and_name_boxes_are_parsed_strictly(){
+        assert_eq!(parse_filter("Images (*.PNG;*.jpg)").unwrap().extensions,["png","jpg"]);
+        assert_eq!(parse_filter("All files (*.*)"),None);
+        assert_eq!(parse_filter("Text Documents"),None);
+        assert_eq!(suggested_name(r"C:\Users\a\photo.png"),Some(PathBuf::from("photo.png")));
+        assert_eq!(suggested_name("résumé.pdf"),Some(PathBuf::from("résumé.pdf")));
+        for s in ["",r"C:\folder\","*.txt","a:b"]{assert_eq!(suggested_name(s),None,"{s}")}
+    }
+}
+
+
+/// Checks detection against the dialogs Windows really creates. Runs on CI,
+/// which has a desktop session; skipped elsewhere so no window pops up.
+#[cfg(test)]
+mod windows_dialogs{
+    use super::*;
+    use std::time::{Duration,Instant};
+    use windows::core::{PCWSTR,w};
+    use windows::Win32::{
+        System::Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_APARTMENTTHREADED},
+        UI::Shell::{Common::COMDLG_FILTERSPEC,FileOpenDialog,FileSaveDialog,IFileDialog},
+    };
+
+    unsafe extern "system" fn find_dialog(h:HWND,data:isize)->i32{
+        let mut pid=0;
+        unsafe{GetWindowThreadProcessId(h,&mut pid)};
+        if pid==std::process::id() && unsafe{class(h)}=="#32770" && unsafe{IsWindowVisible(h)}!=0{
+            unsafe{*(data as *mut isize)=h as isize};
+            return 0
+        }
+        1
+    }
+    unsafe extern "system" fn describe(h:HWND,data:isize)->i32{
+        let out=unsafe{&mut *(data as *mut (isize,String))};
+        let parents=unsafe{ancestors(h,out.0 as HWND)};
+        out.1.push_str(&format!("{} id={} visible={} <- {parents:?}\n",unsafe{class(h)},unsafe{GetDlgCtrlID(h)},unsafe{IsWindowVisible(h)}));
+        1
+    }
+    fn check(save:bool){
+        // The title is one WinRust does not know, so only the structure decides.
+        let shown=std::thread::spawn(move||unsafe{
+            CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();
+            {
+                let clsid=if save{&FileSaveDialog}else{&FileOpenDialog};
+                let dialog:IFileDialog=CoCreateInstance(clsid,None,CLSCTX_INPROC_SERVER).unwrap();
+                let types=[COMDLG_FILTERSPEC{pszName:w!("Pictures (*.png;*.jpg)"),pszSpec:PCWSTR(w!("*.png;*.jpg").0)}];
+                dialog.SetFileTypes(&types).unwrap();
+                dialog.SetTitle(w!("Lampirkan sesuatu")).unwrap();
+                if save{dialog.SetFileName(w!("contoh.png")).unwrap();}
+                let _=dialog.Show(None);
+            }
+            CoUninitialize();
+        });
+        let start=Instant::now();
+        let mut dialog=0isize;
+        let mut result=None;
+        while start.elapsed()<Duration::from_secs(30) && result.is_none(){
+            std::thread::sleep(Duration::from_millis(100));
+            dialog=0;
+            unsafe{EnumWindows(Some(find_dialog),&mut dialog as *mut isize as isize)};
+            if dialog!=0{result=unsafe{identify_window(dialog as HWND)};}
+        }
+        assert!(dialog!=0,"the dialog never appeared");
+        let mut tree=(dialog,String::new());
+        unsafe{EnumChildWindows(dialog as HWND,Some(describe),&mut tree as *mut (isize,String) as isize)};
+        let texts=result.map(|(field,types,_)|unsafe{(window_text(field as HWND),if types==0{String::new()}else{window_text(types as HWND)})});
+        unsafe{PostMessageW(dialog as HWND,WM_COMMAND,IDCANCEL as usize,0)};
+        shown.join().unwrap();
+        let Some((_,_,found))=result else{panic!("not recognized:\n{}",tree.1)};
+        assert_eq!(found,if save{Mode::Save}else{Mode::Open},"{}",tree.1);
+        let (name,filter)=texts.unwrap();
+        if save{assert_eq!(suggested_name(&name),Some(PathBuf::from("contoh.png")),"{}",tree.1);}
+        assert_eq!(parse_filter(&filter).map(|f|f.extensions),Some(vec!["png".into(),"jpg".into()]),"filter {filter:?}\n{}",tree.1);
+    }
+    #[test]
+    fn open_and_save_are_recognized_without_a_known_title(){
+        if std::env::var_os("GITHUB_ACTIONS").is_none(){return}
+        check(false);
+        check(true);
     }
 }

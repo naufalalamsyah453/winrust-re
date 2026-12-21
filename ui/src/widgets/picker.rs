@@ -87,7 +87,12 @@ const FOLDER_NAME: Id = 244;
 const FOLDER_REVIEW: Id = 246;
 const FOLDER_CANCEL: Id = 247;
 const FOLDER_CREATE: Id = 248;
+const BACK: Id = 249;
+const SORT_NAME: Id = 227;
+const SORT_SIZE: Id = 228;
+const SORT_MODIFIED: Id = 229;
 const FIRST: Id = 250;
+const MAX_HISTORY: usize = 32;
 const MAX_ENTRIES: usize = 8192;
 const MAX_SELECTION: usize = 64;
 
@@ -104,7 +109,44 @@ pub enum Choice {
 }
 
 #[derive(Debug)]
-struct Entry { name: std::ffi::OsString, dir: bool }
+struct Entry { name: std::ffi::OsString, dir: bool, size: u64, modified: Option<std::time::SystemTime> }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortBy { Name, Size, Modified }
+
+/// Folders stay first in every order, as in Rust Explorer.
+fn sort_entries(entries: &mut [Entry], by: SortBy, descending: bool) {
+    entries.sort_by_cached_key(|e| e.name.to_string_lossy().to_lowercase());
+    match by {
+        SortBy::Name => if descending { entries.reverse() },
+        SortBy::Size => entries.sort_by(|a, b| if descending { b.size.cmp(&a.size) } else { a.size.cmp(&b.size) }),
+        SortBy::Modified => entries.sort_by(|a, b| if descending { b.modified.cmp(&a.modified) } else { a.modified.cmp(&b.modified) }),
+    }
+    entries.sort_by_key(|e| !e.dir);
+}
+
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.0} KB", bytes as f64 / 1024.0),
+        1_048_576..1_073_741_824 => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+        _ => format!("{:.1} GB", bytes as f64 / 1_073_741_824.0),
+    }
+}
+
+/// Local date of a file time; empty when Windows cannot convert it.
+fn date_text(time: Option<std::time::SystemTime>) -> String {
+    use windows_sys::Win32::{Foundation::{FILETIME, SYSTEMTIME}, Storage::FileSystem::FileTimeToLocalFileTime, System::Time::FileTimeToSystemTime};
+    let Some(since) = time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) else { return String::new() };
+    // 100 ns ticks since 1601.
+    let ticks = since.as_secs().saturating_add(11_644_473_600).saturating_mul(10_000_000);
+    let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    unsafe {
+        let (mut local, mut s): (FILETIME, SYSTEMTIME) = (std::mem::zeroed(), std::mem::zeroed());
+        if FileTimeToLocalFileTime(&utc, &mut local) == 0 || FileTimeToSystemTime(&local, &mut s) == 0 { return String::new() }
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute)
+    }
+}
 
 struct Listing { dir: PathBuf, entries: Vec<Entry>, truncated: bool }
 
@@ -150,10 +192,14 @@ fn read_listing(dir: PathBuf) -> io::Result<Listing> {
         let Ok(item) = item else { truncated=true; continue };
         let Ok(ty) = item.file_type() else { truncated=true; continue };
         if ty.is_dir() || ty.is_file() {
-            entries.push(Entry { name: item.file_name(), dir: ty.is_dir() });
+            // Windows fills this from the directory scan itself.
+            let meta = item.metadata().ok();
+            entries.push(Entry { name: item.file_name(), dir: ty.is_dir(),
+                size: meta.as_ref().map_or(0, |m| if m.is_dir() { 0 } else { m.len() }),
+                modified: meta.and_then(|m| m.modified().ok()) });
         }
     }
-    entries.sort_by_cached_key(|e| (!e.dir, e.name.to_string_lossy().to_lowercase()));
+    sort_entries(&mut entries, SortBy::Name, false);
     Ok(Listing { dir, entries, truncated })
 }
 
@@ -198,6 +244,10 @@ pub struct Picker {
     folder_capture:Option<Receiver<io::Result<winrust_common::guarded_save::FolderTarget>>>,
     folder_create:Option<Receiver<io::Result<PathBuf>>>,
     folder_fitted:bool,
+    history: Vec<PathBuf>,
+    going_back: bool,
+    sort: SortBy,
+    descending: bool,
 }
 impl Picker {
     pub fn new(mode: Mode, near: Option<&Path>, suggested: Option<&Path>, cx: &mut Cx) -> Self {
@@ -214,7 +264,7 @@ impl Picker {
         Self { places: Vec::new(), side_page: 0, side_pages: 1, places_rx: None, mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
             filter_name: "Text (*.txt)".into(), title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }.into(), default_ext: "txt".into(), extensions: vec!["txt".into()], compat_groups: None, compat_index: 0, compat_extension: String::new(), multiple: true, max_selection: MAX_SELECTION,
-            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false }
+            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false,history:Vec::new(),going_back:false,sort:SortBy::Name,descending:false }
     }
     /// Deterministic, in-memory picture picker for renderers and demo models.
     /// Never starts a scan or checks files on the machine, even when navigating.
@@ -296,7 +346,7 @@ impl Picker {
         if self.preview {
             if dir == self.dir {
                 self.address.set_text(&self.dir.to_string_lossy()); self.name.set_text("");
-                self.entries = ["Forest.jpg", "Sunset.png", "notes.txt"].into_iter().map(|name| Entry { name: name.into(), dir: false }).collect();
+                self.entries = ["Forest.jpg", "Sunset.png", "notes.txt"].into_iter().map(|name| Entry { name: name.into(), dir: false, size: 0, modified: None }).collect();
                 self.ready = true; self.error.clear(); self.refilter();
             } else { self.error = "The demo uses a sample folder only.".into(); }
             cx.invalidate(); return;
@@ -363,12 +413,19 @@ impl Picker {
         self.pending = None;
         match result {
             Ok(list) => {
+                let back = std::mem::take(&mut self.going_back);
+                if back { self.history.pop(); }
+                else if list.dir != self.dir {
+                    self.history.push(self.dir.clone());
+                    if self.history.len() > MAX_HISTORY { self.history.remove(0); }
+                }
                 self.dir = list.dir;
                 self.address.set_text(&self.dir.to_string_lossy());
                 self.entries = list.entries; self.truncated = list.truncated; self.ready = true;
+                sort_entries(&mut self.entries, self.sort, self.descending);
                 self.refilter();
             }
-            Err(e) => self.error = format!("Cannot read this folder: {e}"),
+            Err(e) => { self.going_back = false; self.error = format!("Cannot read this folder: {e}"); }
         }
         cx.invalidate();
     }
@@ -490,6 +547,18 @@ impl Picker {
             SYSTEM if self.allow_system => Some(Choice::System),
             GO => { self.navigate(PathBuf::from(self.address.text.trim()), cx); None }
             HOME => { let dir = if self.preview { self.dir.clone() } else { home() }; self.navigate(dir, cx); None }
+            BACK => {
+                if self.pending.is_none() { if let Some(p) = self.history.last().cloned() { self.going_back = true; self.navigate(p, cx); } }
+                None
+            }
+            SORT_NAME | SORT_SIZE | SORT_MODIFIED => {
+                let by = match id { SORT_SIZE => SortBy::Size, SORT_MODIFIED => SortBy::Modified, _ => SortBy::Name };
+                self.descending = self.sort == by && !self.descending;
+                self.sort = by;
+                sort_entries(&mut self.entries, by, self.descending);
+                self.refilter();
+                None
+            }
             UP => { if let Some(p) = self.dir.parent().map(Path::to_owned) { self.navigate(p, cx); } None }
             FILTER if self.mode != Mode::Folder => {
                 if let Some(groups)=&self.compat_groups{
@@ -620,9 +689,11 @@ impl Picker {
         let create=self.can_new_folder();
         c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{140.0}else{32.0},30.0), Font::new(15.0,600),look::T1,Align::Start);
         if create{button(c,f,NEW_FOLDER,Rect::new(x+w-122.0,y+4.0,110.0,30.0),"New folder",Kind::Quiet);}
-        button(c,f,HOME,Rect::new(x+12.0,y+40.0,62.0,30.0),"Home",Kind::Quiet);
-        button(c,f,UP,Rect::new(x+80.0,y+40.0,46.0,30.0),"Up",Kind::Quiet);
-        field::field(c,f,ADDRESS,Rect::new(x+132.0,y+40.0,w-202.0,30.0),&mut self.address,"Folder path");
+        let back = if self.history.is_empty() { 0.0 } else { 50.0 };
+        if back > 0.0 { button(c,f,BACK,Rect::new(x+12.0,y+40.0,46.0,30.0),"Back",Kind::Quiet); }
+        button(c,f,HOME,Rect::new(x+12.0+back,y+40.0,54.0,30.0),"Home",Kind::Quiet);
+        button(c,f,UP,Rect::new(x+70.0+back,y+40.0,36.0,30.0),"Up",Kind::Quiet);
+        field::field(c,f,ADDRESS,Rect::new(x+112.0+back,y+40.0,(w-182.0-back).max(1.0),30.0),&mut self.address,"Folder path");
         button(c,f,GO,Rect::new(x+w-64.0,y+40.0,52.0,30.0),"Go",Kind::Quiet);
         let foot = y+h-103.0;
         let body = (foot-y-76.0).max(0.0);
@@ -633,10 +704,27 @@ impl Picker {
         let header = if body >= 84.0 { 24.0 } else { 0.0 };
         let row_top = y+76.0+header;
         let details = width >= 360.0;
+        let columns = width >= 540.0;
+        // Right-hand columns, measured from the right edge: Modified, Type, Size.
+        let (modified_x, type_x, size_x) = if columns { (left+width-260.0, left+width-142.0, left+width-76.0) }
+            else { (0.0, left+width-104.0, 0.0) };
         if header > 0.0 {
             c.fill(Rect::new(left,y+76.0,width,header),0.0,ex::SIDE);
-            c.text_fit("Name",Rect::new(left+36.0,y+76.0,width-48.0,header),ex::SMALL,ex::T2,Align::Start);
-            if details { c.text_fit("Type",Rect::new(left+width-104.0,y+76.0,96.0,header),ex::SMALL,ex::T2,Align::Start); }
+            let arrow = if self.descending { " ↓" } else { " ↑" };
+            let heading = |c: &mut Canvas<'_>, f: &mut Frame<'_>, id: Id, text: &str, by: SortBy, r: Rect| {
+                let hot = f.focusable(id, r);
+                f.hand();
+                c.fill(r, 4.0, ex::ink(0.06*hot.hover));
+                let label = if self.sort == by { format!("{text}{arrow}") } else { text.to_owned() };
+                c.text_fit(&label, r, ex::SMALL, ex::T2, Align::Start);
+            };
+            let name_end = if columns { modified_x } else if details { type_x } else { left+width };
+            heading(c,f,SORT_NAME,"Name",SortBy::Name,Rect::new(left+36.0,y+76.0,(name_end-left-42.0).max(1.0),header));
+            if columns {
+                heading(c,f,SORT_MODIFIED,"Modified",SortBy::Modified,Rect::new(modified_x,y+76.0,112.0,header));
+                heading(c,f,SORT_SIZE,"Size",SortBy::Size,Rect::new(size_x,y+76.0,68.0,header));
+            }
+            if details { c.text_fit("Type",Rect::new(type_x,y+76.0,62.0,header),ex::SMALL,ex::T2,Align::Start); }
         }
         self.rows = (((foot-row_top-28.0)/26.0).floor().max(1.0) as usize).min(50);
         self.page = self.page.min(self.pages()-1);
@@ -657,13 +745,18 @@ impl Picker {
             let icon = if e.dir { IconKind::Folder(None) } else { IconKind::File(ex::ext_of(&name)) };
             ex::icon(c,icon,(r.x+16.0,r.cy()),18.0,1.5,false);
             f.tip(name.to_string());
-            let reserve = if details { 144.0 } else { 40.0 };
+            let reserve = if columns { 300.0 } else if details { 144.0 } else { 40.0 };
             c.text_fit(&name,Rect::new(r.x+32.0,r.y,r.w-reserve,r.h),ex::BODY,ex::T1,Align::Start);
             if details {
                 let kind = if e.dir { "Folder".to_owned() } else {
                     Path::new(&e.name).extension().map_or_else(|| "File".into(), |ext| format!("{} file",ext.to_string_lossy().to_ascii_uppercase()))
                 };
-                c.text_fit(&kind,Rect::new(left+width-104.0,r.y,96.0,r.h),ex::SMALL,ex::T2,Align::Start);
+                let kind_width = if columns { 62.0 } else { 96.0 };
+                c.text_fit(&kind,Rect::new(type_x,r.y,kind_width,r.h),ex::SMALL,ex::T2,Align::Start);
+            }
+            if columns {
+                c.text_fit(&date_text(e.modified),Rect::new(modified_x,r.y,112.0,r.h),ex::SMALL,ex::T3,Align::Start);
+                if !e.dir { c.text_fit(&size_text(e.size),Rect::new(size_x,r.y,68.0,r.h),ex::SMALL,ex::T3,Align::Start); }
             }
         }
         let py=foot-27.0;
@@ -912,4 +1005,23 @@ fn compact_navigation_reserves_list_space() {
         assert!((116.0..=184.0).contains(&side));
         assert!(width as f32 - side >= 300.0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sorting_keeps_folders_first_and_back_needs_history(){
+    let at=|s|Some(std::time::UNIX_EPOCH+std::time::Duration::from_secs(s));
+    let e=|n:&str,dir,size,t|Entry{name:n.into(),dir,size,modified:at(t)};
+    let mut list=vec![e("b",false,1,3),e("z",true,0,1),e("a",false,9,2)];
+    let names=|l:&[Entry]|l.iter().map(|e|e.name.to_string_lossy().into_owned()).collect::<Vec<_>>();
+    sort_entries(&mut list,SortBy::Name,false);assert_eq!(names(&list),["z","a","b"]);
+    sort_entries(&mut list,SortBy::Size,true);assert_eq!(names(&list),["z","a","b"]);
+    sort_entries(&mut list,SortBy::Modified,true);assert_eq!(names(&list),["z","b","a"]);
+    assert_eq!(size_text(1536),"2 KB");
+    assert!(date_text(at(1_700_000_000)).starts_with("2023-11-1"));
+    let mut cx=Cx::default();
+    let mut p=Picker::preview_images("Test","Images",&["jpg"],&mut cx);
+    assert!(p.history.is_empty());
+    assert!(p.click(BACK,Button::Left,&mut cx).is_none());
+    assert!(!p.going_back);
 }

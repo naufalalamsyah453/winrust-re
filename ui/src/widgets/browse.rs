@@ -3,8 +3,20 @@ use crate::{
     core::App, frame::{Button, Cx, Frame, Id, Mods}, gfx::{Align, Canvas, Rect},
     window::{Options, post, run},
 };
-use super::{caption, explorer, picker::{Choice, Picker, Mode}};
-use std::{sync::mpsc::{self, Sender}};
+use super::{caption, explorer, picker::{Choice, CompatFilter, Picker, Mode}};
+use std::{path::PathBuf, sync::mpsc::{self, Sender}};
+
+/// Put the picker where the dialog it stands in for is.
+fn center_over(hwnd: isize, [left, top, right, bottom]: [i32; 4]) {
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER}};
+    unsafe {
+        let mut own: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd as _, &mut own) == 0 { return }
+        let x = left + (right - left - (own.right - own.left)) / 2;
+        let y = top + (bottom - top - (own.bottom - own.top)) / 2;
+        SetWindowPos(hwnd as _, std::ptr::null_mut(), x, y.max(top.min(0)), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
 
 const READY: u32 = 0x8001;
 
@@ -14,12 +26,25 @@ pub fn open(title: &'static str, label: &'static str, extensions: &'static [&'st
     display(title, label, extensions, None)
 }
 
-/// Assisted selection leaves the caller responsible for validation and confirmation.
-pub fn assist(mode: Mode, app: String) -> Choice {
-    display("WinRust Explorer", "All files", &[], Some((mode, app)))
+/// What an assisted picker copies from the dialog it stands in for.
+pub struct Assist {
+    pub mode: Mode,
+    /// The application's name, shown in the heading.
+    pub app: String,
+    /// The file name the application proposed (Save only).
+    pub suggested: Option<PathBuf>,
+    /// The application's selected file type; "All files" is always added.
+    pub filter: Option<CompatFilter>,
+    /// The original dialog's left, top, right and bottom, in screen pixels.
+    pub over: Option<[i32; 4]>,
 }
 
-fn display(title: &'static str, label: &'static str, extensions: &'static [&'static str], assist: Option<(Mode,String)>) -> Choice {
+/// Assisted selection leaves the caller responsible for validation and confirmation.
+pub fn assist(request: Assist) -> Choice {
+    display("WinRust Explorer", "All files", &[], Some(request))
+}
+
+fn display(title: &'static str, label: &'static str, extensions: &'static [&'static str], assist: Option<Assist>) -> Choice {
     let (send, recv) = mpsc::channel();
     let dialog = Browser { title, label, extensions, assist, picker: None, send };
     let code = run(Box::new(dialog), Options {
@@ -33,7 +58,7 @@ struct Browser {
     title: &'static str,
     label: &'static str,
     extensions: &'static [&'static str],
-    assist: Option<(Mode,String)>,
+    assist: Option<Assist>,
     picker: Option<Picker>,
     send: Sender<Choice>,
 }
@@ -55,13 +80,18 @@ impl App for Browser {
     fn title(&self) -> String { self.title.into() }
     fn min_size(&self) -> (f32, f32) { (440.0, 362.0) }
     fn caption_height(&self) -> f32 { 36.0 }
-    fn start(&mut self, hwnd: isize) { post(hwnd, READY, 0, 0); }
+    fn start(&mut self, hwnd: isize) {
+        if let Some(over) = self.assist.as_ref().and_then(|a| a.over) { center_over(hwnd, over); }
+        post(hwnd, READY, 0, 0);
+    }
     fn message(&mut self, msg: u32, _: usize, _: isize, cx: &mut Cx) {
         if msg == READY && self.picker.is_none() {
-            self.picker = Some(if let Some((mode, app)) = &self.assist {
-                let action = match mode { Mode::Open => "Open", Mode::Save => "Save as", Mode::Folder => "Select folder" };
-                let dir = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_default();
-                Picker::compatibility(*mode, &dir, None, &format!("{action} for {app}"), vec![], 0, "", false, cx)
+            self.picker = Some(if let Some(a) = &self.assist {
+                let action = match a.mode { Mode::Open => "Open", Mode::Save => "Save as", Mode::Folder => "Select folder" };
+                let dir = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+                let mut groups: Vec<CompatFilter> = a.filter.clone().into_iter().collect();
+                groups.push(CompatFilter { label: "All files".into(), extensions: vec![] });
+                Picker::compatibility(a.mode, &dir, a.suggested.as_deref(), &format!("{action} for {}", a.app), groups, 0, "", false, cx)
             } else { Picker::open_filtered(None, self.title, self.label, self.extensions, cx) });
             cx.invalidate();
         }

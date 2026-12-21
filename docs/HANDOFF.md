@@ -12,6 +12,16 @@ Prioritaskan sisa P1. Periksa dxdiag dari Win+R, Start, Search, Task Manager dan
 Kerjakan langsung sampai satu paket perubahan lengkap. Jalankan tes lokal yang tersedia, perbarui dokumentasi, lalu commit dan push sekaligus ke branch pengembangan jika memiliki akses. Pantau CI Windows sampai selesai dan perbaiki kegagalan. Jangan merge ke main, mengubah versi atau menerbitkan rilis tanpa instruksi baru. Laporkan bukti tes, keterbatasan dan pekerjaan tersisa. Tes visual desktop akan saya lakukan setelah rilis. Tunda notifikasi pihak ketiga.
 ```
 
+## Batch terbaru di PR #4 (21 Desember 2026, setelah 7638c0d)
+
+Bagian ini menggantikan catatan di bawah bila berbeda.
+
+- File picker: dialog dikenali dari strukturnya (judul apa pun atau bahasa apa pun), nama awal dan filter mengikuti dialog asal, picker muncul di atas dialog asal, ada Back, kolom ukuran dan tanggal, serta urutan. Konfirmasi akhir tetap di aplikasi asal. Belum: multiselect, aplikasi elevated, dialog non-Windows.
+- Administration: monitor real-time, detail dan aksi Services, Task Scheduler, Firewall, Credential Manager (tanpa membaca kata sandi) dan hub Computer Management. Rinciannya di roadmap bagian P2.
+- P3 belum dikerjakan.
+- Cek cepat di Linux tanpa Actions: `cargo check --workspace --exclude plugin-launcher --all-targets` untuk `x86_64-pc-windows-msvc` dengan `-Zbuild-std`. Test tetap harus di CI Windows.
+- Arahan pemilik: jangan memasukkan asisten AI sebagai contributor atau co-author di commit dan PR.
+
 ## Titik awal yang sudah diverifikasi
 
 - [Rilis v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) dan tag latest saat serah terima menunjuk [1a326f3](https://github.com/naufalalamsyah453/winrust-refork/commit/1a326f363901141509a57f6d2241bfedf3a9eeba). [Workflow publikasi](https://github.com/naufalalamsyah453/winrust-refork/actions/runs/50737209669) memverifikasi tanda tangan manifest pembaruan. EXE tidak memiliki tanda tangan Authenticode.

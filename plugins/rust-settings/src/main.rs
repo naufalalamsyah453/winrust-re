@@ -56,6 +56,8 @@ mod sysx;
 mod system_properties;
 mod system_configuration;
 mod directx_diagnostics;
+mod admin_monitor;
+mod admin_ops;
 mod administration;
 mod wall;
 mod wifi;
@@ -953,7 +955,7 @@ pub fn finish_confirm(keep: bool) {
 fn main() {
     winrust_common::crash::install("rust-settings"); // a panic leaves its message in %LOCALAPPDATA%\WinRust\crash.log before the abort
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--administration") { return administration::run(); }
+    if args.first().map(String::as_str) == Some("--administration") { return administration::run(args.get(1).and_then(|a| a.parse().ok()).unwrap_or(0)); }
     if args.first().map(String::as_str) == Some("--directx-diagnostics") {
         return directx_diagnostics::run();
     }

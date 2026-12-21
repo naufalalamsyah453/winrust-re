@@ -1362,17 +1362,22 @@ Run one CI at a time; preserve the acceptance matrix below.
 
 - [x] Route interactive DxDiag through the WinRust Settings component in Start, Run, launcher results, Rust Explorer and Task Manager. A bar-only install gets a one-shot Run window without registering Alt+Space. Explicit diagnostic export arguments remain with Windows. No machine-wide redirect for unrelated launchers.
 - [x] Bar settings → Integration → WinRust file dialogs. Opt in to a companion picker for recognized standard Windows dialogs across applications. The original application validates and confirms the selected path. Turning it off stops new assistance. The existing broker supports applications that integrate directly.
+- [x] Dialogs with unknown or localized titles are recognized from their folder view and file name box. Save keeps the proposed name, the selected file type filters the list, and the picker opens over the original dialog. The picker has Back, size and modified columns and sortable headings.
+- [ ] Still not covered: multi-selection handoff, elevated applications, custom non-Windows dialogs, network and virtual locations. The original dialog keeps the final confirmation.
 - [ ] Desktop checks after release. Try Win+R with and without Search installed, run dxdiag from Start, request an export with /t, and compare with a same-named executable outside Windows. Confirm that DxDiag needs Settings. Try Firefox file upload, Save Image As, Chrome, Edge and a classic Win32 Open dialog. Test cancellation, switching tabs, closing the original window and turning assistance off. Custom dialogs, elevated targets, virtual locations and unsupported languages may keep the native workflow. No universal replacement claim.
 
 ## P2 — administration (in development)
 
-Settings → About → Administration provides local, on-demand snapshots with filtering, paging, copy and refresh. The first six tabs query services, scheduled tasks, processes, performance counters, computer details and firewall profiles/rules. Queries use fixed Windows PowerShell commands on a worker. F5 refreshes. Windows handles credential management and configuration changes via explicit buttons. No credential enumeration. No service installation or policy changes.
-- [x] Initial administration views and native handoff integrated into Settings.
-- [ ] Verify counts and localized output as a normal user, unavailable providers, denied access, slow queries, switching tabs and removal with Settings. Full native editing remains open.
-- [ ] Services, Task Scheduler, Resource/Performance Monitor.
-- [ ] Computer Management, Firewall management, Credential Manager.
-- [ ] Integrate tools into Settings and safe installer/uninstaller, keep
-  system services, security and OS policies intact.
+Settings → About → Administration, or `rust-settings.exe --administration [tab 0–6]`. Lists are local queries on a worker with filter, paging, copy and F5. Click a row for its properties. A change needs an action button and then a second confirm button; the object is read again afterwards. Selected names reach PowerShell only through an environment variable and must match exactly one object. When not elevated, Services, Tasks and Firewall offer a relaunch through Windows UAC.
+
+- [x] Services: properties and dependencies; start, stop, restart. No forced stop of a service others depend on. Stop/restart refused for a fixed list of critical services.
+- [x] Task Scheduler: properties, actions, triggers, last and next run; run now, enable, disable.
+- [x] Resource and Performance monitor: native two second sampling with pause; CPU, memory, per process I/O, physical network, counts and a two minute CPU/memory graph.
+- [x] Computer Management: hub for Event Viewer, Device Manager, Disk Management, users and groups (installed WinRust tools open in place of the snap-ins) and drive summary.
+- [x] Firewall: profiles and rule details; enable or disable one local rule.
+- [x] Credential Manager: target, type and user of the current user's credentials; reviewed delete. Secrets are wiped from the returned buffer and never shown.
+- [ ] Creating or editing tasks, rules and credentials; service startup type here (System Configuration has the bounded edit); firewall profile switches; per process network and disk; saved performance logs.
+- [ ] Desktop checks: standard user and administrator, refused UAC, localized Windows, denied access, mixed DPI, keyboard, install and uninstall with Settings.
 
 ## P3 — ecosystem (after v0.8.36)
 - [ ] Script/plugin API with capability isolation; shared theme engine.
