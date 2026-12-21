@@ -1,0 +1,77 @@
+# Melanjutkan WinRust REfork
+
+Catatan serah terima 21 Desember 2026. Periksa kondisi GitHub terbaru sebelum mengubah kode. Jika ada perbedaan dengan catatan ini, gunakan riwayat commit, hasil CI, dan arahan terbaru pemilik sebagai acuan.
+
+## Prompt siap salin ke akun lain
+
+```text
+Lanjutkan pengembangan https://github.com/naufalalamsyah453/winrust-refork dalam bahasa Indonesia. Baca README.md, docs/HANDOFF.md dan docs/full-replacement-roadmap.md dari branch yang memuat pekerjaan terbaru. Periksa status PR #4, HEAD, perubahan lokal, CI dan rilis terbaru. Jika PR #4 masih terbuka, lanjutkan dari HEAD fix/winrust-dialog-routing. Jika sudah digabung, gunakan main terbaru. Jangan mulai ulang dari tag rilis.
+
+Prioritaskan sisa P1. Periksa dxdiag dari Win+R, Start, Search, Task Manager dan Rust Explorer. Perluas file picker mini Rust Explorer untuk Open, Save As, upload, folder dan lokasi unduhan di berbagai aplikasi, termasuk Firefox, Chrome, Edge dan Office. Bedakan dialog yang benar-benar diganti, dialog yang hanya dibantu, dan yang belum didukung. Lanjutkan P2 dari Settings > About > Administration. Mulai dari pemantauan real-time dan manajemen layanan yang aman. Ikuti kriteria dan batasan di HANDOFF.md.
+
+Kerjakan langsung sampai satu paket perubahan lengkap. Jalankan tes lokal yang tersedia, perbarui dokumentasi, lalu commit dan push sekaligus ke branch pengembangan jika memiliki akses. Pantau CI Windows sampai selesai dan perbaiki kegagalan. Jangan merge ke main, mengubah versi atau menerbitkan rilis tanpa instruksi baru. Laporkan bukti tes, keterbatasan dan pekerjaan tersisa. Tes visual desktop akan saya lakukan setelah rilis. Tunda notifikasi pihak ketiga.
+```
+
+## Titik awal yang sudah diverifikasi
+
+- [Rilis v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) dan tag latest saat serah terima menunjuk [1a326f3](https://github.com/naufalalamsyah453/winrust-refork/commit/1a326f363901141509a57f6d2241bfedf3a9eeba). [Workflow publikasi](https://github.com/naufalalamsyah453/winrust-refork/actions/runs/50737209669) memverifikasi tanda tangan manifest pembaruan. EXE tidak memiliki tanda tangan Authenticode.
+- [PR #4](https://github.com/naufalalamsyah453/winrust-refork/pull/4) masih draft saat ditulis. Commit kode [7638c0d](https://github.com/naufalalamsyah453/winrust-refork/commit/7638c0d6d602dc767ad9e7abbd331c3ecc081f62) sudah di-push. [CI Windows](https://github.com/naufalalamsyah453/winrust-refork/actions/runs/50748812025) lulus untuk build, workspace, Firefox, rust-search, pemulihan taskbar dan renderer. Publikasi dilewati. Perubahan di PR ini belum ada di v0.8.37.
+- Estimasi sebelumnya dari asisten adalah P0 100%, P1 95%, P2 40%, P3 0%. Ini perkiraan cakupan implementasi tanpa tes visual dan notifikasi pihak ketiga. Jangan gunakan angka ini sebagai bukti kompatibilitas atau hasil pengujian. Catat progres baru berdasarkan fungsi yang berhasil diverifikasi.
+- [Roadmap lengkap dan matriks regresi](full-replacement-roadmap.md) juga memuat catatan historis. Untuk prioritas saat ini lihat bagian Post-0.8.37, P2 dan P3.
+
+## Urutan kerja
+
+### 1. P1 · Periksa dua laporan pengguna pada v0.8.37
+
+**DxDiag masih memakai Windows.** PR #4 memperbaiki jalur peluncuran dan memasang helper Run sekali pakai untuk taskbar tanpa Search. Pastikan Settings terpasang. Bandingkan `dxdiag`, `dxdiag.exe`, path System32 dan pintasan WinRust DirectX Diagnostics. Uji instalasi baru serta upgrade dengan Search aktif dan nonaktif. Pertahankan ekspor Windows dengan argumen `/t` dan `/x`, executable lain bernama sama, serta UAC milik Windows. Perintah langsung dari terminal pihak ketiga belum dialihkan secara global.
+
+- [Rute bersama](../common/src/launch.rs), [Run](../plugins/topbar/src/run.rs), [Start dan pencarian](../plugins/topbar/src/ui/search_panel.rs), [launcher](../plugins/rust-search/src/bin/rs-launcher.rs), [Task Manager](../plugins/rtaskmgr-win32/src/run.rs), [Explorer](../plugins/rust-explorer/src/files.rs), [DxDiag](../plugins/rust-settings/src/directx_diagnostics.rs).
+- [Instalasi taskbar](../src/install/topbar.rs) dan [migrasi helper](../src/update/mod.rs). Cek juga rollback dan uninstall.
+
+**File picker masih native di Firefox.** Targetnya seluas mungkin lintas aplikasi. Ikuti warna, sidebar, posisi drive, lokasi pin, filter, ikon, dan ukuran ringkas Rust Explorer. Ada tiga jalur berbeda.
+
+| Jalur | Kondisi |
+| --- | --- |
+| [Picker internal](../ui/src/widgets/picker.rs) | Aplikasi WinRust menggunakan komponen bersama. Beberapa jalur tetap menyediakan pilihan System dialog. Periksa tiap pemanggil. |
+| [Broker dan adapter](../integrations/file-dialog/README.md) | Aplikasi yang mengintegrasikan Tkinter atau WinForms bisa meminta dialog WinRust secara langsung. [Ekstensi Firefox](../integrations/firefox/README.md) hanya menambah perintah ekspor gambar terpisah. |
+| [Bantuan lintas aplikasi PR #4](../plugins/topbar/src/file_assist.rs) | Aktifkan Bar Settings → Integration → WinRust file dialogs. Default mati. Dialog standar tertentu dengan judul Inggris atau Indonesia dikenali melalui jendela dan kolom nama file. [Picker pendamping](../ui/src/widgets/browse.rs) mengisi satu path lokal. Konfirmasi akhir tetap di aplikasi asal. |
+
+Uji unggah, Ctrl+O, Ctrl+S, Save Image As, folder unduhan, impor/ekspor bookmark, nama Unicode, filter, multiselect, pembatalan, dan dialog asal yang ditutup saat picker aktif. Catat aplikasi, versi, aksi, bahasa, apakah dialog dikenali, hasil pilihan, dan siapa yang mengonfirmasi. Prioritaskan kesenjangan pada filter dan nama awal, dialog khusus, serta dukungan bahasa. Jangan kirim pilihan otomatis, menimpa file tanpa persetujuan, menonaktifkan proteksi browser, atau mengganti kelas COM global. Tes judul dialog yang sudah lulus belum membuktikan kompatibilitas aplikasi nyata.
+
+### 2. P2 · Administrasi
+
+[Administration](../plugins/rust-settings/src/administration.rs) dibuka dari Settings → About → Administration atau `rust-settings.exe --administration`. Enam tab menjalankan kueri PowerShell lokal tetap pada worker. Data berupa snapshot dengan Refresh/F5, filter, halaman dan salin. Tab Credentials meneruskan pengguna ke Windows tanpa membaca kredensial. Tombol Open in Windows membuka konsol terkait.
+
+1. Tambahkan pembaruan berkala Resources dan Performance dengan jeda, pembatalan saat pindah tab atau tutup, serta batas penggunaan CPU. Pertahankan filter dan posisi halaman. Tes proses keluar dan data yang terlambat.
+2. Detail layanan, status, startup dan dependensi. Untuk aksi perubahan gunakan izin Windows, tinjauan target dan dampak, konfirmasi, serta verifikasi ulang. Uji penolakan akses dan layanan uji nonkritis di VM. Hindari perubahan otomatis saat halaman dibuka.
+3. Lanjutkan Task Scheduler, Computer Management dan Firewall secara bertahap. Pertahankan konsol Windows untuk operasi yang belum didukung. Jangan menyimpan atau mencatat rahasia. Uji hak pengguna biasa, kegagalan provider, pemasangan, pembaruan dan uninstall.
+4. Pertahankan pemisahan UI dan backend [Os](../plugins/rust-settings/src/os.rs) serta data demo selama tes. P3 mencakup API plugin, tema, media, arsip, font dan editor gambar ringan.
+
+## Verifikasi dan pengiriman
+
+Untuk checkout yang sudah tersedia, periksa dahulu tanpa menghapus pekerjaan lokal.
+
+```powershell
+git status --short --branch
+git fetch origin
+git log -5 --oneline --decorate
+git ls-remote origin refs/heads/main refs/heads/fix/winrust-dialog-routing refs/tags/latest
+```
+
+Gunakan Windows x64 dengan toolchain Rust sesuai [Cargo.toml](../Cargo.toml), MSVC, Windows SDK, Node.js, Python dengan Tk dan IDLE, serta .NET SDK untuk adapter. Ikuti [workflow build](../.github/workflows/build.yml). Dari root repo, hentikan proses jika salah satu perintah gagal.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+cargo test --workspace
+cargo test --manifest-path plugins/rust-search/Cargo.toml
+node integrations/firefox/background.test.cjs
+python -B -m unittest discover -s integrations/file-dialog
+dotnet build integrations/file-dialog/WinRustDialogs.csproj -c Release
+git diff --check
+```
+
+Tes Python untuk broker Windows membutuhkan binary release dari langkah build. Pada Linux tes tersebut dilewati. Gunakan CI Windows untuk validasi akhir. Hindari push terpisah per fitur atau menjalankan banyak workflow bersamaan. Periksa HEAD remote sebelum push, pertahankan perubahan pemilik dan hindari force push. Push ke main dapat langsung memublikasikan rilis. Jangan menyalin token, kunci, atau data akun lama.
+
+## Screenshot README
+
+Pemilik akan mengirim ZIP hasil `WinRust-README.cmd`. Saat tersedia, periksa `summary.txt`, `manifest.csv`, frame gagal dan versi instalasi. Ada 28 target lama dalam 14 pasangan gelap/terang, ditambah hingga 20 frame tambahan. [Skrip komposisi](../scripts/readme-shots.py) memberi acuan pemotongan, bayangan, dan WebP. Jangan mengganti gambar dengan frame kosong atau menyatakan fitur PR #4 sudah terlihat di gambar v0.8.37. Preview installer membutuhkan build khusus `cargo build --release -p plugin-launcher --example installer-ui`.

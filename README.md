@@ -44,7 +44,15 @@
 
 ## Development status
 
-[Release v0.8.36](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.36) is the P0 baseline. [Pull request #3](https://github.com/naufalalamsyah453/winrust-refork/pull/3) tracks P1 on `dev-full-roadmap`. Version 0.8.37 adds the following features. Third-party notifications are deferred.
+**Continuing development?** Read the [handoff and copy-ready prompt in Indonesian](docs/HANDOFF.md) before editing. The active work is on [PR #4](https://github.com/naufalalamsyah453/winrust-refork/pull/4) in `fix/winrust-dialog-routing`. Check its current status before choosing a branch.
+
+| Milestone | Verified scope as of 21 December 2026 |
+| --- | --- |
+| [v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) | Published from [PR #3](https://github.com/naufalalamsyah453/winrust-refork/pull/3). P0 baseline and the P1 features below. |
+| [PR #4](https://github.com/naufalalamsyah453/winrust-refork/pull/4) · development only | DxDiag routing corrections, optional assistance for standard file dialogs, initial read-only administration views. [Windows CI passed for 7638c0d](https://github.com/naufalalamsyah453/winrust-refork/actions/runs/50748812025). Desktop acceptance remains open. |
+| Next | Validate cross-application picker behavior and DxDiag launch paths. Continue P2 administration. Third-party notifications remain deferred. |
+
+### Features in v0.8.37
 
 | Feature | Where to find it |
 | --- | --- |
