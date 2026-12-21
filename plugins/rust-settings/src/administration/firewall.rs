@@ -4,6 +4,8 @@ const SCRIPT: &str = include_str!("firewall.ps1");
 const NAME: Id = 701;
 const PORT: Id = 702;
 const CHOICE: Id = 703;
+pub(super) const PROGRAM: Id = 707;
+const ALL_PROGRAMS: Id = 708;
 const REVIEW: Id = 710;
 const SAVE: Id = 711;
 const OPTIONS: [&[&str]; 4] = [
@@ -16,20 +18,64 @@ pub(super) struct Editor {
     original: Option<(String, String)>,
     name: String,
     port: String,
+    program: String,
     selected: [usize; 4],
     field: Id,
     review: bool,
 }
 
+fn valid_program(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 8 && b.len() <= 500 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\"
+        && path[3..].split('\\').all(|part| !part.is_empty() && !part.ends_with([' ', '.'])
+            && !part.contains([':', '/', '|', '*', '?', '"', '<', '>', '%']))
+        && !path.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        && std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+fn ports(text: &str) -> Result<String, &'static str> {
+    if text.len() > 208 { return Err("Port list is too long.") }
+    let parse = |s: &str| s.parse::<u16>().ok().filter(|&n| n != 0 && n.to_string() == s)
+        .ok_or("Use ports 1 to 65535, for example 443, 8000-8010.");
+    let mut spans = Vec::new();
+    for item in text.split(',').map(str::trim) {
+        if spans.len() == 16 { return Err("Choose up to 16 ports or ranges.") }
+        if let Some((a,b)) = item.split_once('-') {
+            let (a,b) = (parse(a)?,parse(b)?);
+            if a >= b { return Err("A range must start below its end.") }
+            spans.push((a,b));
+        } else {
+            let n = parse(item)?;
+            spans.push((n,n));
+        }
+    }
+    spans.sort_unstable();
+    if spans.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return Err("Remove duplicate or overlapping ports.")
+    }
+    Ok(spans.into_iter().map(|(a,b)| if a == b { a.to_string() } else { format!("{a}-{b}") })
+        .collect::<Vec<_>>().join(","))
+}
+
 impl Editor {
-    pub(super) fn new() -> Self { Self { field: NAME, ..Self::default() } }
+    pub(super) fn can_browse(&self) -> bool { !self.review }
+
+    pub(super) fn choose_program(&mut self, paths: &[std::path::PathBuf]) -> Result<(), &'static str> {
+        let [path] = paths else { return Err("Select one executable.") };
+        let program = path.to_str().filter(|s| valid_program(s)).ok_or("Choose a drive path ending in .exe.")?;
+        if self.review || !path.is_file() { return Err("Executable unavailable.") }
+        self.program = program.into();
+        Ok(())
+    }
+
+    pub(super) fn new() -> Self { Self { program: "Any".into(), field: NAME, ..Self::default() } }
 
     pub(super) fn load(key: &str, rows: &[Entry]) -> Option<Self> {
         let id = key.strip_prefix("rule:")?;
         if id.is_empty() || id.len() > 256 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"{}._-".contains(&b)) { return None }
         let get = |k: &str| rows.iter().find(|r| r[0] == k).map(|r| r[1].as_str());
         if get("Source")? != "Local" || get("Enabled")? != "False" { return None }
-        for label in ["Program", "Service", "Local addresses", "Remote addresses"] {
+        for label in ["Service", "Local addresses", "Remote addresses"] {
             if get(label)? != "Any" { return None }
         }
         let mut e = Self::new();
@@ -39,6 +85,7 @@ impl Editor {
         }
         let (port, other) = if e.selected[0] == 0 { ("Local port", "Remote port") } else { ("Remote port", "Local port") };
         if get(other)? != "Any" { return None }
+        e.program = get("Program")?.into();
         e.name = get("Rule")?.into();
         e.port = get(port)?.into();
         e.original = Some((id.into(), e.values().ok()?));
@@ -50,20 +97,10 @@ impl Editor {
             || self.name.contains('|') || self.name.starts_with('@') || self.name.chars().any(char::is_control) {
             return Err("Enter a name up to 80 characters without |, leading @ or outer spaces.")
         }
-        if self.port.len() > 112 { return Err("Port list is too long.") }
-        let mut ports = Vec::new();
-        for item in self.port.split(',').map(str::trim) {
-            let number = item.parse::<u16>().ok().filter(|&n| n != 0 && n.to_string() == item)
-                .ok_or("Enter comma-separated ports from 1 to 65535 without leading zeros.")?;
-            if ports.len() >= 16 || ports.contains(&number) {
-                return Err("Choose up to 16 distinct ports.")
-            }
-            ports.push(number);
-        }
-        ports.sort_unstable();
-        let port = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
+        if self.program != "Any" && !valid_program(&self.program) { return Err("Invalid executable.") }
+        let port = ports(&self.port)?;
         let [direction, action, scope, protocol] = std::array::from_fn(|i| OPTIONS[i][self.selected[i]]);
-        Ok(format!("{}|{direction}|{action}|{scope}|{protocol}|{port}", self.name))
+        Ok(format!("{}|{direction}|{action}|{scope}|{protocol}|{port}|{}", self.name, self.program))
     }
 
     fn request(&self) -> Result<String, &'static str> {
@@ -108,6 +145,7 @@ impl Editor {
             if id == REVIEW { self.review = false; }
         } else {
             match id {
+                ALL_PROGRAMS => self.program = "Any".into(),
                 NAME | PORT => self.field = id,
                 REVIEW => match self.request() {
                     Ok(_) => { self.review = true; cx.focus(CANCEL); }
@@ -129,7 +167,7 @@ impl Editor {
             else if self.original.is_some() { "Edit disabled port rule" } else { "New disabled port rule" };
         c.text_fit(title, Rect::new(24.,50.,w-48.,36.), Font::new(21.,600), look::T1, Align::Start);
         let port = if self.selected[0] == 0 { "Local ports" } else { "Remote ports" };
-        let step = ((h-265.)/6.).clamp(35.,52.);
+        let step = ((h-265.)/7.).clamp(35.,52.);
         for (i, label) in ["Name", port, "Direction", "Action", "Profile", "Protocol"].iter().enumerate() {
             let y = 96. + step*i as f32;
             let id = NAME+i as Id;
@@ -149,15 +187,27 @@ impl Editor {
                 button(c,f,id,rect,&display,if id==self.field {Kind::Accent} else {Kind::Quiet});
             }
         }
+        let y = 96. + 6. * step;
+        c.text_fit("Program", Rect::new(24.,y,140.,32.), look::BODY, look::T2, Align::Start);
+        let rect = Rect::new(170.,y,w-if self.review {196.} else {286.},32.);
+        if self.review {
+            f.item(PROGRAM,rect);
+            c.text_fit(&self.program, rect, look::BODY, look::T1, Align::Start);
+        } else {
+            let label = if self.program == "Any" { "Any program · Choose .exe…" } else { &self.program };
+            button(c,f,PROGRAM,rect,label,Kind::Quiet);
+        }
+        f.tip(self.program.clone());
+        if !self.review { button(c,f,ALL_PROGRAMS,Rect::new(w-108.,y,82.,32.),"Any",Kind::Quiet); }
         let hint = match &self.original {
             Some((id,old)) => format!("Previous · {old} · {id}"),
-            None => "All programs and addresses. The opposite port is unrestricted.".into(),
+            None => "All addresses. The opposite port is unrestricted.".into(),
         };
         let r = Rect::new(24.,h-151.,w-48.,32.);
         f.item(713,r);
         f.tip(hint.clone());
         c.text_fit(&hint,r,look::BODY,look::T2,Align::Start);
-        c.text_fit("Separate up to 16 ports with commas. Saved disabled. Tab switches text fields.",
+        c.text_fit("Up to 16 entries, e.g. 443, 8000-8010. Saved disabled. Tab switches text fields.",
             Rect::new(24.,h-112.,w-48.,34.),look::BODY,look::T1,Align::Start);
         button(c,f,CANCEL,Rect::new(24.,h-55.,120.,32.),"Cancel",Kind::Quiet);
         button(c,f,REVIEW,Rect::new(164.,h-55.,140.,32.),if self.review {"Back to edit"} else {"Review"},Kind::Quiet);
@@ -195,7 +245,7 @@ mod tests {
         assert_eq!(e.click(SAVE,&mut cx),None);
         assert_eq!(e.click(REVIEW,&mut cx),None);
         e.text("1");
-        assert_eq!(e.click(SAVE,&mut cx).unwrap(),"|Example|Inbound|Block|Private|TCP|8080");
+        assert_eq!(e.click(SAVE,&mut cx).unwrap(),"|Example|Inbound|Block|Private|TCP|8080|Any");
         assert!(!e.key(27));
         assert!(e.click(SAVE,&mut cx).is_none());
         assert!(e.key(27));
@@ -212,9 +262,28 @@ mod tests {
         e.port.clear();
         e.text("443, 80");
         e.selected[2] = 5;
-        assert_eq!(e.request().unwrap(), "|Web|Inbound|Block|Private, Public|TCP|80,443");
+        assert_eq!(e.request().unwrap(), "|Web|Inbound|Block|Private, Public|TCP|80,443|Any");
         e.text(",443");
         assert!(e.request().is_err());
+    }
+
+    #[test]
+    fn ranges_and_programs_are_checked_before_review() {
+        assert_eq!(ports("8000-8010, 443,65535").unwrap(), "443,8000-8010,65535");
+        for s in ["443-443", "1-2,2-4", "30-40,32", "1-65536", "2-3-4", "1,,2"] {
+            assert!(ports(s).is_err());
+        }
+        assert!(valid_program(r"C:\Program Files\A B\APP.EXE"));
+        for bad in [r"C:\..\a.exe", r"\\host\share\a.exe", r"C:\x|y.exe", r"C:\a:stream.exe", r"C:\a.cmd"] {
+            assert!(!valid_program(bad));
+        }
+        let mut rows=sample();
+        rows[9][1]=r"C:\Tools\net.exe".into();
+        let mut e=Editor::load("rule:Example",&rows).unwrap();
+        assert!(e.request().is_err());
+        e.port="8000-8010".into();
+        let request=e.request().unwrap();
+        assert_eq!(request.matches(r"C:\Tools\net.exe").count(),2);
     }
 
     #[test]
@@ -231,12 +300,12 @@ mod tests {
         }
         let mut e = Editor::load("rule:Example",&rows).unwrap();
         assert!(e.request().is_err());
-        for port in ["0","01","65536","*", "1-2"] {
+        for port in ["0","01","65536","*", "2-1"] {
             e.port = port.into();
             assert!(e.request().is_err());
         }
         e.port = "65535".into();
-        assert!(e.request().unwrap().ends_with("|65535|Example|Inbound|Block|Private|TCP|8080"));
+        assert!(e.request().unwrap().ends_with("|65535|Any|Example|Inbound|Block|Private|TCP|8080|Any"));
         e.name = "a|b".into();
         assert!(e.request().is_err());
     }
@@ -246,20 +315,23 @@ mod tests {
         if std::env::var_os("GITHUB_ACTIONS").is_none() { return }
         let mock = r#"
 $script:port = '8080'
+$script:program = 'Any'
 function Get-NetFirewallRule($Name,$PolicyStore) {
     [pscustomobject]@{Name=$Name;Enabled='False';DisplayName='Example';Direction='Inbound';Action='Block';Profile='Private'}
 }
 function Get-NetFirewallPortFilter { [pscustomobject]@{LocalPort=$script:port;RemotePort='Any';Protocol='TCP'} }
-function Get-NetFirewallApplicationFilter { [pscustomobject]@{Program='Any'} }
+function Get-NetFirewallApplicationFilter { [pscustomobject]@{Program=$script:program} }
 function Get-NetFirewallServiceFilter { [pscustomobject]@{Service='Any'} }
 function Get-NetFirewallAddressFilter { [pscustomobject]@{LocalAddress='Any';RemoteAddress='Any'} }
-function New-NetFirewallRule($Name,$DisplayName,$Enabled,$LocalPort,$PolicyStore) {
+function New-NetFirewallRule($Name,$DisplayName,$Enabled,$LocalPort,$PolicyStore,$Program) {
     if ($Enabled -ne 'False' -or $Name -notlike 'WinRust-*' -or $PolicyStore -ne 'PersistentStore') { throw 'unsafe create' }
     $script:port = $LocalPort
+    $script:program = $Program
 }
-function Set-NetFirewallRule($Name,$NewDisplayName,$LocalPort,$PolicyStore) {
+function Set-NetFirewallRule($Name,$NewDisplayName,$LocalPort,$PolicyStore,$Program) {
     if ($Name -ne 'Example' -or $PolicyStore -ne 'PersistentStore') { throw 'wrong target' }
     $script:port = $LocalPort
+    $script:program = $Program
 }
 "#;
         let run = |data: &str| ops::powershell(&format!("{mock}{SCRIPT}"),data);
@@ -270,7 +342,8 @@ function Set-NetFirewallRule($Name,$NewDisplayName,$LocalPort,$PolicyStore) {
         assert_eq!(rows[0][3],"rule:Example");
         assert!(run(&request.replace("8080","8090")).is_err());
         e.original = None;
-        e.port = "8443,443".into();
+        e.port = "8443-8445,443".into();
+        e.program = r"C:\Program Files\Example\test.exe".into();
         let rows = ops::parse(&run(&e.request().unwrap()).unwrap()).unwrap();
         assert!(rows[0][3].starts_with("rule:WinRust-"));
     }

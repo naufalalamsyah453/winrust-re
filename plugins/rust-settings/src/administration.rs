@@ -188,7 +188,15 @@ impl Admin {
         self.status = "Checking startup configuration…".into();
         self.work(move || Reply::Startup(review_startup(&key, &name)));
     }
-    fn export_choice(&mut self, choice: Choice, cx: &mut Cx) {
+    fn picker_choice(&mut self, choice: Choice, cx: &mut Cx) {
+        if let Some(editor) = &mut self.editor {
+            if let Choice::Open(paths) = choice {
+                if let Err(e) = editor.choose_program(&paths) { cx.toast(e, None); return }
+            }
+            self.picker = None;
+            cx.invalidate();
+            return
+        }
         if let Choice::Save(path) = choice {
             if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
                 cx.toast("Choose a new .csv filename.", None);
@@ -481,12 +489,16 @@ impl App for Admin {
     }
     fn click(&mut self, id: Id, b: Button, _: f32, _: f32, cx: &mut Cx) {
         if let Some(p) = &mut self.picker {
-            if let Some(choice) = p.click(id, b, cx) { self.export_choice(choice, cx); }
+            if let Some(choice) = p.click(id, b, cx) { self.picker_choice(choice, cx); }
             return
         }
         if b != Button::Left || self.saving { return }
         if let Some(editor) = &mut self.editor {
             if id == CANCEL { self.editor = None; }
+            else if id == firewall::PROGRAM && editor.can_browse() {
+                self.picker = Some(Picker::open_filtered(None, "Select firewall program",
+                    "Applications (*.exe)", &["exe"], cx).local_only());
+            }
             else if let Some(data) = editor.click(id, cx) {
                 self.editor = None;
                 self.status = "Saving disabled rule…".into();
@@ -505,7 +517,7 @@ impl App for Admin {
                     None => Some(firewall::Editor::new()),
                 };
                 if self.editor.is_none() {
-                    self.status = "Edit disabled local TCP/UDP rules with up to 16 ports. Use Windows for other rules.".into();
+                    self.status = "Edit disabled local TCP/UDP rules with up to 16 ports or ranges. Use Windows for other rules.".into();
                 }
             }
             STARTUP => { self.preview_startup(); cx.focus(CANCEL); }
@@ -568,7 +580,7 @@ impl App for Admin {
     fn key(&mut self, vk: u32, mods: Mods, cx: &mut Cx) -> bool {
         if let Some(p) = &mut self.picker {
             let (used, choice) = p.key(vk, mods, cx);
-            if let Some(choice) = choice { self.export_choice(choice, cx); }
+            if let Some(choice) = choice { self.picker_choice(choice, cx); }
             return used
         }
         if self.saving { return true }
@@ -597,7 +609,7 @@ impl App for Admin {
     fn drag(&mut self,id:Id,x:f32,_:f32,cx:&mut Cx){if let Some(p)=&mut self.picker{p.drag(id,x,cx);}}
     fn release(&mut self,id:Id,_:&mut Cx){if let Some(p)=&mut self.picker{p.release(id);}}
     fn close(&mut self, cx: &mut Cx) -> bool {
-        if self.picker.is_some() { self.export_choice(Choice::Cancel, cx); return false }
+        if self.picker.is_some() { self.picker_choice(Choice::Cancel, cx); return false }
         if self.editor.take().is_some() { cx.invalidate(); return false }
         !(self.saving || (self.detail.is_some() && self.rx.is_some()))
     }

@@ -1,6 +1,6 @@
 # Melanjutkan WinRust REfork
 
-Catatan serah terima 21 Desember 2026. Periksa kondisi GitHub terbaru sebelum mengubah kode. Jika ada perbedaan dengan catatan ini, gunakan riwayat commit, hasil CI, dan arahan terbaru pemilik sebagai acuan.
+Catatan serah terima 22 Desember 2026. Periksa kondisi GitHub terbaru sebelum mengubah kode. Jika ada perbedaan dengan catatan ini, gunakan riwayat commit, hasil CI, dan arahan terbaru pemilik sebagai acuan.
 
 ## Prompt siap salin ke akun lain
 
@@ -19,17 +19,19 @@ SUDAH ADA DI PR #4
 - Administration → Services → Startup type memakai pemeriksaan System Configuration dan memerlukan administrator. Hanya Manual ↔ Automatic dan Disabled → Manual untuk layanan yang memenuhi syarat. Status berjalan tidak diubah.
 - Administration → Performance → Save CSV menyimpan hingga 1.800 sampel agregat terbaru dari Resources dan Performance selama jendela terbuka. Gunakan nama file baru. Periksa CI pada HEAD terbaru.
 - Administration → Firewall menampilkan profil Domain, Private dan Public. Perubahan memerlukan administrator dan konfirmasi. Jika status lokal dan efektif berbeda, gunakan konsol Windows. Tes CI menyimulasikan penyedia firewall.
-- Firewall → New port rule / Edit port rule untuk aturan lokal nonaktif dengan hingga 16 port TCP atau UDP dan pilihan beberapa profil, semua alamat, program dan layanan. Tinjau sebelum menyimpan. Aktivasi terpisah. Aturan kompleks tetap lewat konsol Windows.
+- Firewall → New port rule / Edit port rule untuk aturan lokal nonaktif dengan hingga 16 port atau rentang TCP/UDP, pilihan beberapa profil dan satu program .exe melalui picker WinRust atau semua program. Alamat dan layanan masih harus Any. Tinjau sebelum menyimpan. Aktivasi terpisah. Aturan kompleks tetap lewat konsol Windows.
+
+Tes dialog CI memakai proses terpisah untuk Open, Save dan pemilihan tunggal/jamak. Batas per skenario 60 detik. Dua run sebelumnya berhenti di tes multiselect. Periksa hasil CI HEAD sebelum menghitung progres.
 
 KERJAKAN BERIKUTNYA (urut)
-1. P2: membuat dan mengedit scheduled task dan credential; perluas editor firewall untuk aturan kompleks; network dan disk per proses.
+1. P2: membuat dan mengedit scheduled task dan credential; perluas editor firewall untuk alamat dan layanan; network dan disk per proses.
 2. Sisa P1: aplikasi elevated, dialog non-Windows, lokasi jaringan dan virtual.
 3. P3: plugin API dan theme engine; media dan arsip; font viewer dan editor gambar ringan.
 Untuk aksi yang mengubah sistem: tampilkan target dan dampak, minta konfirmasi, baca ulang hasilnya, jangan simpan atau catat rahasia, dan pertahankan jalan ke konsol Windows.
 
 ATURAN
 - Tes langsung di Windows diabaikan. Syarat selesai: build dan unit test CI Windows lolos. Tulis unit test untuk fitur baru. Jangan mencentang tes desktop yang tidak dijalankan.
-- Selesaikan satu paket perubahan lengkap, perbarui dokumen, lalu commit dan push sekali ke branch kerja. Pantau CI sampai selesai dan perbaiki kegagalan. Commit khusus dokumen boleh [skip ci].
+- Selesaikan satu paket perubahan lengkap, perbarui dokumen, lalu commit dan push sekali ke branch kerja. Hemat GitHub Actions. Validasi lokal dahulu, beri jeda panjang saat memantau CI, jangan rerun berulang. Periksa log kegagalan sebelum memperbaiki. Commit khusus dokumen boleh [skip ci].
 - Commit atas nama pemilik repo, tanpa asisten AI sebagai author, contributor atau co-author di commit dan PR.
 - Jangan merge ke main, mengubah versi, menerbitkan rilis, atau force push tanpa instruksi baru.
 - Setiap informasi yang kamu sampaikan harus punya link sumber yang valid dan bisa dibuka. Jika tidak ada link valid, lewati informasinya.

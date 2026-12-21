@@ -191,6 +191,10 @@ fn allows_multiple(dialog:HWND)->bool{
     }
 }
 
+fn accepts_count(multiple: bool, count: usize) -> bool {
+    count == 1 || (multiple && count > 1)
+}
+
 /// What goes into the file name box: one path as it is, several quoted, the way
 /// the Windows dialog writes its own multiple selection.
 fn field_text(paths:&[PathBuf])->Option<OsString>{
@@ -254,7 +258,7 @@ pub fn assist(){
     let over=(unsafe{GetWindowRect(dialog,&mut rect)}!=0).then_some([rect.left,rect.top,rect.right,rect.bottom]);
     let multiple=t.mode==Mode::Open && allows_multiple(dialog);
     let paths=match browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over,multiple}){
-        Choice::Open(paths) if t.mode==Mode::Open && (multiple || paths.len()==1)=>paths,
+        Choice::Open(paths) if t.mode==Mode::Open && accepts_count(multiple,paths.len())=>paths,
         Choice::Folder(path) if t.mode==Mode::Folder=>vec![path],
         Choice::Save(path) if t.mode==Mode::Save=>vec![path],
         _=>return
@@ -300,6 +304,13 @@ mod tests{
         assert_eq!(resolve_mode("Run",FieldKind::Open,false),None);
         assert_eq!(resolve_mode("Save As",FieldKind::Open,false),Some(Mode::Save));
     }
+    #[test]fn single_file_dialog_rejects_lists_before_filling(){
+        for multi in [false,true] {
+            assert!(!accepts_count(multi,0));
+            assert!(accepts_count(multi,1));
+            assert_eq!(accepts_count(multi,2),multi);
+        }
+    }
     #[test]fn several_paths_are_quoted_and_bounded(){
         let a=PathBuf::from(r"C:\d\a b.txt");
         let b=PathBuf::from(r"C:\d\é.txt");
@@ -332,6 +343,56 @@ mod windows_dialogs{
         System::Com::{CoCreateInstance,CoInitializeEx,CoTaskMemFree,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_APARTMENTTHREADED,COINIT_MULTITHREADED},
         UI::Shell::{Common::COMDLG_FILTERSPEC,FileOpenDialog,FileSaveDialog,IFileDialog,IFileOpenDialog,FOS_ALLOWMULTISELECT,SIGDN_FILESYSPATH},
     };
+
+    // These tests used to race for the first visible #32770 in the test
+    // process. Give each case its own process and serialize desktop access.
+    // The outer deadline also covers COM calls that never return to Rust.
+    static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const CASE: &str = "WINRUST_DIALOG_TEST_CASE";
+
+    fn isolated(test: &str, run: fn(bool)) {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() { return }
+        if let Ok(value) = std::env::var(CASE) {
+            run(value.parse::<bool>().unwrap());
+            println!("WINRUST_DIALOG_COMPLETED");
+            return
+        }
+        let _guard = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+        for value in [false, true] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CASE, value.to_string())
+                .stdout(std::process::Stdio::piped())
+                .spawn().expect("start isolated Windows dialog test");
+            let start = Instant::now();
+            loop {
+                if child.try_wait().unwrap().is_some() { break }
+                if start.elapsed() >= Duration::from_secs(60) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{test} ({value}): Windows dialog timed out after 60 seconds");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let output = child.wait_with_output().unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            // libtest also exits successfully if an exact filter matches zero tests.
+            assert!(output.status.success() && log.contains("WINRUST_DIALOG_COMPLETED"),
+                "{test} ({value}) failed or did not run: {log}");
+        }
+    }
+
+    fn finish_dialog<T>(shown: std::thread::JoinHandle<T>, dialog: isize) -> T {
+        let start = Instant::now();
+        while !shown.is_finished() {
+            if start.elapsed() >= Duration::from_secs(10) {
+                unsafe { PostMessageW(dialog as HWND, WM_CLOSE, 0, 0); }
+                panic!("Windows did not finish the dialog command within 10 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        shown.join().unwrap()
+    }
 
     unsafe extern "system" fn find_dialog(h:HWND,data:isize)->i32{
         let mut pid=0;
@@ -381,7 +442,7 @@ mod windows_dialogs{
         unsafe{EnumChildWindows(dialog as HWND,Some(describe),&mut tree as *mut (isize,String) as isize)};
         let texts=result.map(|(field,types,_)|unsafe{(window_text(field as HWND),if types==0{String::new()}else{window_text(types as HWND)})});
         unsafe{PostMessageW(dialog as HWND,WM_COMMAND,IDCANCEL as usize,0)};
-        shown.join().unwrap();
+        finish_dialog(shown,dialog);
         let Some((_,_,found))=result else{panic!("not recognized:\n{}",tree.1)};
         assert_eq!(found,if save{Mode::Save}else{Mode::Open},"{}",tree.1);
         let (name,filter)=texts.unwrap();
@@ -434,37 +495,35 @@ mod windows_dialogs{
             // The file view is built a moment after the window appears.
             if field.is_some() && (answer==multiple && multiple || start.elapsed()>Duration::from_secs(5)){break}
         }
-        let filled=field.is_some_and(|f|unsafe{fill(f as HWND,&field_text(&files).unwrap(),true)});
-        let press=if multiple && answer && filled{IDOK}else{IDCANCEL};
-        unsafe{PostMessageW(dialog as HWND,WM_COMMAND,press as usize,0)};
-        let waited=Instant::now();
-        while !shown.is_finished(){
-            if waited.elapsed()>Duration::from_secs(10){unsafe{PostMessageW(dialog as HWND,WM_CLOSE,0,0)};}
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let picked=shown.join().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(dialog,0,"Open dialog never appeared");
+        let field=field.expect("Open dialog has no file name field");
         assert_eq!(answer,multiple,"selection mode");
+        // The companion never writes a list to a single-selection dialog.
+        let press=if accepts_count(answer,files.len()) {
+            assert!(unsafe{fill(field as HWND,&field_text(&files).unwrap(),true)},
+                "the name box did not keep the list");
+            IDOK
+        } else { IDCANCEL };
+        assert_ne!(unsafe{PostMessageW(dialog as HWND,WM_COMMAND,press as usize,0)},0);
+        let picked=finish_dialog(shown,dialog);
+        std::fs::remove_dir_all(&dir).unwrap();
         if multiple{
-            assert!(filled,"the name box did not keep the list");
             let mut names:Vec<_>=picked.expect("the dialog was cancelled").iter()
                 .map(|p|p.rsplit('\\').next().unwrap().to_owned()).collect();
             names.sort();
             assert_eq!(names,["one file.txt","two.txt"]);
-        }
+        } else { assert!(picked.is_none(),"single-selection dialog submitted"); }
     }
     #[test]
     fn several_files_reach_only_a_multiselect_dialog(){
-        if std::env::var_os("GITHUB_ACTIONS").is_none(){return}
-        unsafe{CoInitializeEx(None,COINIT_MULTITHREADED).ok().unwrap()};
-        pick_two(false);
-        pick_two(true);
-        unsafe{CoUninitialize()};
+        isolated("file_assist::windows_dialogs::several_files_reach_only_a_multiselect_dialog", |multiple| {
+            unsafe{CoInitializeEx(None,COINIT_MULTITHREADED).ok().unwrap()};
+            pick_two(multiple);
+            unsafe{CoUninitialize()};
+        });
     }
     #[test]
     fn open_and_save_are_recognized_without_a_known_title(){
-        if std::env::var_os("GITHUB_ACTIONS").is_none(){return}
-        check(false);
-        check(true);
+        isolated("file_assist::windows_dialogs::open_and_save_are_recognized_without_a_known_title", check);
     }
 }
