@@ -19,12 +19,12 @@ SUDAH ADA DI PR #4
 - Administration → Services → Startup type memakai pemeriksaan System Configuration dan memerlukan administrator. Hanya Manual ↔ Automatic dan Disabled → Manual untuk layanan yang memenuhi syarat. Status berjalan tidak diubah.
 - Administration → Performance → Save CSV menyimpan hingga 1.800 sampel agregat terbaru dari Resources dan Performance selama jendela terbuka. Gunakan nama file baru. Periksa CI pada HEAD terbaru.
 - Administration → Firewall menampilkan profil Domain, Private dan Public. Perubahan memerlukan administrator dan konfirmasi. Jika status lokal dan efektif berbeda, gunakan konsol Windows. Tes CI menyimulasikan penyedia firewall.
-- Firewall → New port rule / Edit port rule untuk aturan lokal nonaktif dengan hingga 16 port atau rentang TCP/UDP, pilihan beberapa profil dan satu program .exe melalui picker WinRust atau semua program. Alamat dan layanan masih harus Any. Tinjau sebelum menyimpan. Aktivasi terpisah. Aturan kompleks tetap lewat konsol Windows.
+- Firewall → New port rule / Edit port rule untuk aturan lokal nonaktif dengan hingga 16 port atau rentang TCP/UDP, pilihan beberapa profil dan satu program .exe melalui picker WinRust atau semua program. Alamat lokal dan remote mendukung hingga delapan IPv4/IPv6 atau subnet per sisi, LocalSubnet, atau Any. Isi layanan dengan nama pendek terpasang atau Any. Tinjau sebelum menyimpan. Aktivasi terpisah. Aturan kompleks tetap lewat konsol Windows.
 
-Tes dialog CI memakai proses terpisah untuk Open, Save dan pemilihan tunggal/jamak. Batas per skenario 60 detik. Dua run sebelumnya berhenti di tes multiselect. Periksa hasil CI HEAD sebelum menghitung progres.
+Tes dialog CI memakai proses terpisah untuk Open, Save dan pemilihan tunggal/jamak. Batas per skenario 60 detik. Perbaikan tes multiselect lolos pada 18b0521. Periksa hasil CI HEAD sebelum menghitung progres.
 
 KERJAKAN BERIKUTNYA (urut)
-1. P2: membuat dan mengedit scheduled task dan credential; perluas editor firewall untuk alamat dan layanan; network dan disk per proses.
+1. P2: membuat dan mengedit scheduled task dan credential; network dan disk per proses.
 2. Sisa P1: aplikasi elevated, dialog non-Windows, lokasi jaringan dan virtual.
 3. P3: plugin API dan theme engine; media dan arsip; font viewer dan editor gambar ringan.
 Untuk aksi yang mengubah sistem: tampilkan target dan dampak, minta konfirmasi, baca ulang hasilnya, jangan simpan atau catat rahasia, dan pertahankan jalan ke konsol Windows.

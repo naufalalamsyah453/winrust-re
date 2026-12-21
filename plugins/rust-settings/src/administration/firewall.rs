@@ -6,6 +6,9 @@ const PORT: Id = 702;
 const CHOICE: Id = 703;
 pub(super) const PROGRAM: Id = 707;
 const ALL_PROGRAMS: Id = 708;
+const LOCAL: Id = 714;
+const REMOTE: Id = 715;
+const SERVICE: Id = 716;
 const REVIEW: Id = 710;
 const SAVE: Id = 711;
 const OPTIONS: [&[&str]; 4] = [
@@ -19,6 +22,7 @@ pub(super) struct Editor {
     name: String,
     port: String,
     program: String,
+    scopes: [String; 3],
     selected: [usize; 4],
     field: Id,
     review: bool,
@@ -57,6 +61,48 @@ fn ports(text: &str) -> Result<String, &'static str> {
         .collect::<Vec<_>>().join(","))
 }
 
+// Never turn missing or malformed restrictions into an unrestricted rule.
+fn addresses(input: &str) -> Result<String, &'static str> {
+    use std::net::IpAddr;
+    if input.eq_ignore_ascii_case("Any") { return Ok("Any".into()) }
+    if input.eq_ignore_ascii_case("LocalSubnet") { return Ok("LocalSubnet".into()) }
+    if input.len() > 400 { return Err("Address list too long.") }
+    let mut entries = Vec::new();
+    for raw in input.split(',').map(str::trim) {
+        let (host, prefix) = raw.split_once('/').map_or((raw, None), |(a,b)| (a, Some(b)));
+        let ip = host.parse::<IpAddr>().map_err(|_| "Enter IP addresses, CIDR networks, LocalSubnet or Any.")?;
+        let (width, bits) = match ip {
+            IpAddr::V4(v) => (32u32, u32::from(v) as u128),
+            IpAddr::V6(v) => (128u32, u128::from(v)),
+        };
+        let mut entry = ip.to_string();
+        if let Some(raw) = prefix {
+            let n = if width == 32 && raw.contains('.') {
+                let mask = u32::from(raw.parse::<std::net::Ipv4Addr>().map_err(|_| "Invalid IPv4 mask.")?);
+                if mask == 0 || mask.leading_ones() != mask.count_ones() { return Err("Use a contiguous IPv4 mask.") }
+                mask.leading_ones()
+            } else {
+                raw.parse::<u32>().ok().filter(|&n| n > 0 && n <= width && n.to_string() == raw)
+                    .ok_or("Invalid network prefix. Use Any for all addresses.")?
+            };
+            if bits.trailing_zeros() < width - n { return Err("Use the network address at the start of the subnet.") }
+            if n != width { entry.push_str(&format!("/{n}")); }
+        }
+        if entries.len() >= 8 || entries.contains(&entry) { return Err("Use up to eight distinct addresses per side.") }
+        entries.push(entry);
+    }
+    entries.sort();
+    Ok(entries.join(","))
+}
+
+fn service_name(input: &str) -> Result<&str, &'static str> {
+    if input.eq_ignore_ascii_case("Any") { return Ok("Any") }
+    if input.is_empty() || input.len() > 256 || !input.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-$".contains(&b)) {
+        return Err("Enter a service short name such as Spooler, or Any.")
+    }
+    Ok(input)
+}
+
 impl Editor {
     pub(super) fn can_browse(&self) -> bool { !self.review }
 
@@ -68,17 +114,15 @@ impl Editor {
         Ok(())
     }
 
-    pub(super) fn new() -> Self { Self { program: "Any".into(), field: NAME, ..Self::default() } }
+    pub(super) fn new() -> Self { Self { scopes: std::array::from_fn(|_| "Any".into()), program: "Any".into(), field: NAME, ..Self::default() } }
 
     pub(super) fn load(key: &str, rows: &[Entry]) -> Option<Self> {
         let id = key.strip_prefix("rule:")?;
         if id.is_empty() || id.len() > 256 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"{}._-".contains(&b)) { return None }
         let get = |k: &str| rows.iter().find(|r| r[0] == k).map(|r| r[1].as_str());
         if get("Source")? != "Local" || get("Enabled")? != "False" { return None }
-        for label in ["Service", "Local addresses", "Remote addresses"] {
-            if get(label)? != "Any" { return None }
-        }
         let mut e = Self::new();
+        e.scopes = [get("Local addresses")?.into(), get("Remote addresses")?.into(), get("Service")?.into()];
         for (i, k) in ["Direction", "Action", "Profiles", "Protocol"].iter().enumerate() {
             let v = get(k)?;
             e.selected[i] = OPTIONS[i].iter().position(|&s| s == v)?;
@@ -100,7 +144,10 @@ impl Editor {
         if self.program != "Any" && !valid_program(&self.program) { return Err("Invalid executable.") }
         let port = ports(&self.port)?;
         let [direction, action, scope, protocol] = std::array::from_fn(|i| OPTIONS[i][self.selected[i]]);
-        Ok(format!("{}|{direction}|{action}|{scope}|{protocol}|{port}|{}", self.name, self.program))
+        let local = addresses(&self.scopes[0])?;
+        let remote = addresses(&self.scopes[1])?;
+        let service = service_name(&self.scopes[2])?;
+        Ok(format!("{}|{direction}|{action}|{scope}|{protocol}|{port}|{}|{local}|{remote}|{service}", self.name, self.program))
     }
 
     fn request(&self) -> Result<String, &'static str> {
@@ -116,7 +163,12 @@ impl Editor {
         if self.review { return }
 
         for ch in s.chars() {
-            if self.field == PORT {
+            if (LOCAL..=SERVICE).contains(&self.field) {
+                let field = &mut self.scopes[(self.field-LOCAL) as usize];
+                if !ch.is_control() && field.len() <= 400 {
+                    field.push(if ch.is_ascii() { ch } else { '?' });
+                }
+            } else if self.field == PORT {
                 if !ch.is_control() && self.port.len() < 256 {
                     self.port.push(if ch.is_ascii() { ch } else { '?' });
                 }
@@ -131,8 +183,14 @@ impl Editor {
             self.review = false;
         } else if !self.review {
             match vk {
-                8 => { if self.field == PORT { self.port.pop(); } else { self.name.pop(); } }
-                9 => self.field = if self.field == NAME { PORT } else { NAME },
+                8 => {
+                    match self.field {
+                        PORT => { self.port.pop(); }
+                        LOCAL..=SERVICE => { self.scopes[(self.field-LOCAL) as usize].pop(); }
+                        _ => { self.name.pop(); }
+                    }
+                }
+                9 => self.field = match self.field { NAME => PORT, PORT => LOCAL, LOCAL => REMOTE, REMOTE => SERVICE, _ => NAME },
                 _ => {}
             }
         }
@@ -146,7 +204,11 @@ impl Editor {
         } else {
             match id {
                 ALL_PROGRAMS => self.program = "Any".into(),
-                NAME | PORT => self.field = id,
+                NAME | PORT | LOCAL | REMOTE | SERVICE => self.field = id,
+                717..=719 => {
+                    self.scopes[(id-717) as usize].clear();
+                    self.field = id-717+LOCAL;
+                }
                 REVIEW => match self.request() {
                     Ok(_) => { self.review = true; cx.focus(CANCEL); }
                     Err(e) => cx.toast(e, None),
@@ -167,7 +229,7 @@ impl Editor {
             else if self.original.is_some() { "Edit disabled port rule" } else { "New disabled port rule" };
         c.text_fit(title, Rect::new(24.,50.,w-48.,36.), Font::new(21.,600), look::T1, Align::Start);
         let port = if self.selected[0] == 0 { "Local ports" } else { "Remote ports" };
-        let step = ((h-265.)/7.).clamp(35.,52.);
+        let step = ((h-254.)/10.).clamp(33.,52.);
         for (i, label) in ["Name", port, "Direction", "Action", "Profile", "Protocol"].iter().enumerate() {
             let y = 96. + step*i as f32;
             let id = NAME+i as Id;
@@ -199,15 +261,32 @@ impl Editor {
         }
         f.tip(self.program.clone());
         if !self.review { button(c,f,ALL_PROGRAMS,Rect::new(w-108.,y,82.,32.),"Any",Kind::Quiet); }
+        for (i,label) in ["Local IPs", "Remote IPs", "Service"].iter().enumerate() {
+            let y = 96. + (7+i) as f32 * step;
+            let id = LOCAL + i as Id;
+            let value = &self.scopes[i];
+            c.text_fit(label,Rect::new(24.,y,140.,32.),look::BODY,look::T2,Align::Start);
+            let r = Rect::new(170.,y,w-if self.review {196.} else {286.},32.);
+            if self.review {
+                f.item(id,r);
+                c.text_fit(value,r,look::BODY,look::T1,Align::Start);
+            } else {
+                let active = id == self.field;
+                let display = if active { format!("{value}│") } else { value.clone() };
+                button(c,f,id,r,&display,if active {Kind::Accent} else {Kind::Quiet});
+            }
+            f.tip(value.clone());
+            if !self.review { button(c,f,717+i as Id,Rect::new(w-108.,y,82.,32.),"Clear",Kind::Quiet); }
+        }
         let hint = match &self.original {
             Some((id,old)) => format!("Previous · {old} · {id}"),
-            None => "All addresses. The opposite port is unrestricted.".into(),
+            None => "Use Any for no restriction. The opposite port is unrestricted.".into(),
         };
         let r = Rect::new(24.,h-151.,w-48.,32.);
         f.item(713,r);
         f.tip(hint.clone());
         c.text_fit(&hint,r,look::BODY,look::T2,Align::Start);
-        c.text_fit("Up to 16 entries, e.g. 443, 8000-8010. Saved disabled. Tab switches text fields.",
+        c.text_fit("Ports 443, 8000-8010 · IPv4, IPv6, CIDR or LocalSubnet · Service short name · Saved disabled",
             Rect::new(24.,h-112.,w-48.,34.),look::BODY,look::T1,Align::Start);
         button(c,f,CANCEL,Rect::new(24.,h-55.,120.,32.),"Cancel",Kind::Quiet);
         button(c,f,REVIEW,Rect::new(164.,h-55.,140.,32.),if self.review {"Back to edit"} else {"Review"},Kind::Quiet);
@@ -245,7 +324,7 @@ mod tests {
         assert_eq!(e.click(SAVE,&mut cx),None);
         assert_eq!(e.click(REVIEW,&mut cx),None);
         e.text("1");
-        assert_eq!(e.click(SAVE,&mut cx).unwrap(),"|Example|Inbound|Block|Private|TCP|8080|Any");
+        assert_eq!(e.click(SAVE,&mut cx).unwrap(),"|Example|Inbound|Block|Private|TCP|8080|Any|Any|Any|Any");
         assert!(!e.key(27));
         assert!(e.click(SAVE,&mut cx).is_none());
         assert!(e.key(27));
@@ -262,7 +341,7 @@ mod tests {
         e.port.clear();
         e.text("443, 80");
         e.selected[2] = 5;
-        assert_eq!(e.request().unwrap(), "|Web|Inbound|Block|Private, Public|TCP|80,443|Any");
+        assert_eq!(e.request().unwrap(), "|Web|Inbound|Block|Private, Public|TCP|80,443|Any|Any|Any|Any");
         e.text(",443");
         assert!(e.request().is_err());
     }
@@ -287,6 +366,30 @@ mod tests {
     }
 
     #[test]
+    fn scopes_are_explicit_and_checked() {
+        assert_eq!(addresses("2001:0db8::/32, 10.0.0.0/8").unwrap(), "10.0.0.0/8,2001:db8::/32");
+        assert_eq!(addresses("10.0.0.0/255.0.0.0").unwrap(), "10.0.0.0/8");
+        assert!(addresses("10.0.0.0/255.0.255.0").is_err());
+        assert_eq!(addresses("192.0.2.1/32").unwrap(), "192.0.2.1");
+        for invalid in ["", "Any,10.0.0.1","10.1.0.1/16","::/0","::1/129","1.2.3.4,1.2.3.4","*","10.0.0.1|Any"] {
+            assert!(addresses(invalid).is_err(), "{invalid}");
+        }
+        for invalid in ["","*","A|B","Spooler; stop","?"] { assert!(service_name(invalid).is_err()); }
+        let mut rows=sample();
+        rows[10][1]="Spooler".into();
+        rows[11][1]="192.0.2.1".into();
+        rows[12][1]="LocalSubnet".into();
+        let mut editor=Editor::load("rule:Example",&rows).unwrap();
+        assert!(editor.request().is_err());
+        editor.click(718,&mut Cx::default());
+        assert!(editor.request().is_err());
+        editor.text("2001:db8::1");
+        let data=editor.request().unwrap();
+        assert!(data.contains("|192.0.2.1|2001:db8::1|Spooler|"));
+        assert!(data.ends_with("|192.0.2.1|LocalSubnet|Spooler"));
+    }
+
+    #[test]
     fn exact_target_and_port_only() {
         let rows = sample();
         for id in ["rule:", "rule:*", "rule:a|b", "profile:Private"] {
@@ -305,7 +408,7 @@ mod tests {
             assert!(e.request().is_err());
         }
         e.port = "65535".into();
-        assert!(e.request().unwrap().ends_with("|65535|Any|Example|Inbound|Block|Private|TCP|8080|Any"));
+        assert!(e.request().unwrap().ends_with("|65535|Any|Any|Any|Any|Example|Inbound|Block|Private|TCP|8080|Any|Any|Any|Any"));
         e.name = "a|b".into();
         assert!(e.request().is_err());
     }
@@ -316,31 +419,44 @@ mod tests {
         let mock = r#"
 $script:port = '8080'
 $script:program = 'Any'
+$script:localIps = 'Any'
+$script:remoteIps = 'Any'
+$script:svc = 'Any'
+function Get-Service($Name) { [pscustomobject]@{Name='Spooler'} }
 function Get-NetFirewallRule($Name,$PolicyStore) {
     [pscustomobject]@{Name=$Name;Enabled='False';DisplayName='Example';Direction='Inbound';Action='Block';Profile='Private'}
 }
 function Get-NetFirewallPortFilter { [pscustomobject]@{LocalPort=$script:port;RemotePort='Any';Protocol='TCP'} }
 function Get-NetFirewallApplicationFilter { [pscustomobject]@{Program=$script:program} }
-function Get-NetFirewallServiceFilter { [pscustomobject]@{Service='Any'} }
-function Get-NetFirewallAddressFilter { [pscustomobject]@{LocalAddress='Any';RemoteAddress='Any'} }
-function New-NetFirewallRule($Name,$DisplayName,$Enabled,$LocalPort,$PolicyStore,$Program) {
+function Get-NetFirewallServiceFilter { [pscustomobject]@{Service=$script:svc} }
+function Get-NetFirewallAddressFilter { [pscustomobject]@{LocalAddress=$script:localIps;RemoteAddress=$script:remoteIps} }
+function New-NetFirewallRule($Name,$DisplayName,$Enabled,$LocalPort,$PolicyStore,$Program,$LocalAddress,$RemoteAddress,$Service) {
     if ($Enabled -ne 'False' -or $Name -notlike 'WinRust-*' -or $PolicyStore -ne 'PersistentStore') { throw 'unsafe create' }
     $script:port = $LocalPort
     $script:program = $Program
+    $script:localIps = $LocalAddress
+    $script:remoteIps = $RemoteAddress
+    $script:svc = $Service
 }
-function Set-NetFirewallRule($Name,$NewDisplayName,$LocalPort,$PolicyStore,$Program) {
+function Set-NetFirewallRule($Name,$NewDisplayName,$LocalPort,$PolicyStore,$Program,$LocalAddress,$RemoteAddress,$Service) {
     if ($Name -ne 'Example' -or $PolicyStore -ne 'PersistentStore') { throw 'wrong target' }
     $script:port = $LocalPort
     $script:program = $Program
+    $script:localIps = $LocalAddress
+    $script:remoteIps = $RemoteAddress
+    $script:svc = $Service
 }
 "#;
         let run = |data: &str| ops::powershell(&format!("{mock}{SCRIPT}"),data);
         let mut e = Editor::load("rule:Example",&sample()).unwrap();
         e.port = "8443".into();
+        e.scopes = ["10.0.0.0/8".into(), "192.0.2.3,192.0.2.1".into(), "Spooler".into()];
         let request = e.request().unwrap();
         let rows = ops::parse(&run(&request).unwrap()).unwrap();
         assert_eq!(rows[0][3],"rule:Example");
         assert!(run(&request.replace("8080","8090")).is_err());
+        assert!(run(&request.replace("Spooler","Missing")).is_err());
+        assert!(run(&request.replace("8080|Any|Any","8080|Any|LocalSubnet")).is_err());
         e.original = None;
         e.port = "8443-8445,443".into();
         e.program = r"C:\Program Files\Example\test.exe".into();
