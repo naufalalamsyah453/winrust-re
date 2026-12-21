@@ -126,6 +126,7 @@ fn act(a: Act) {
                 theme_changed();
             }
             Act::StartIcon => crate::start_icon::edit(),
+            Act::EmojiGif => crate::emoji::show(),
             Act::Tile => tile_windows(),
             Act::OpenLog => open_log(),
             Act::Restart => restart_bar(),

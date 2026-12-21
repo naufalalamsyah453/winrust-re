@@ -1,6 +1,6 @@
-//! Explicit opt-in COM dialog prototype. The SDK interfaces are implemented
+//! Explicit opt-in COM dialog adapter. The SDK interfaces are implemented
 //! directly; nothing is registered under the Windows system class IDs.
-//! The WinRust renderer is used only in the isolated test/client executable.
+//! The WinRust renderer is used only in the isolated broker executable.
 #![allow(non_snake_case)]
 use std::{cell::RefCell, ffi::{OsStr,OsString}, os::windows::{ffi::{OsStrExt,OsStringExt},fs::MetadataExt},
     path::{Path,PathBuf,Component,Prefix}, sync::{Arc,Mutex}};
@@ -454,5 +454,78 @@ mod tests{
         let array=unsafe{com.GetResults().unwrap()};assert_eq!(unsafe{array.GetCount().unwrap()},2);
         let d=Dialog::new(false);assert_eq!(d.accept(None).unwrap_err().code(),CANCELLED);assert!(d.items().is_err());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+// One request per process. All untrusted strings are length checked before UI.
+fn decode_request(input:&str)->Result<Request>{
+    if input.len()>65536 || input.chars().any(|c|c.is_control()&&c!='\n'){return err(E_INVALIDARG)}
+    let fields:Vec<_>=input.split_terminator('\n').collect();
+    if fields.len()<6 || fields.len()>38 || fields.len()%2!=0{return err(E_INVALIDARG)}
+    let mut q=Request::new(fields[0]=="save");
+    match fields[0]{
+        "save"|"open"=>{},
+        "multiple"=>q.options|=FOS_ALLOWMULTISELECT,
+        "folder" if fields.len()==6=>q.set_options(FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_PICKFOLDERS)?,
+        _=>return err(E_INVALIDARG)
+    }
+    if fields[1].is_empty() || fields[1].encode_utf16().count()>128{return err(E_INVALIDARG)}
+    q.title=fields[1].into();
+    if !fields[2].is_empty(){
+        let dir=PathBuf::from(fields[2]);
+        if !local(&dir)||dir.components().any(|c|matches!(c,Component::ParentDir)){return err(E_INVALIDARG)}
+        q.folder=Some(dir);
+    }
+    if !fields[3].is_empty(){
+        if q.mode()==Mode::Folder || fields[3].encode_utf16().count()>255 || !validate_leaf(fields[3]){return err(E_INVALIDARG)}
+        q.name=fields[3].into();
+    }
+    if !fields[4].is_empty(){
+        if !q.save || !extension_valid(fields[4]){return err(E_INVALIDARG)}
+        q.extension=fields[4].into();
+    }
+    for pair in fields[6..].chunks_exact(2){
+        if pair[0].len()>128 || pair[1].len()>1024{return err(E_INVALIDARG)}
+        q.groups.push(parse_filter(pair[0].into(),pair[1])?);
+    }
+    let Ok(index)=fields[5].parse::<usize>() else{return err(E_INVALIDARG)};
+    if index==0||index>q.groups.len().max(1){return err(E_INVALIDARG)}
+    q.index=index-1;
+    Ok(q)
+}
+
+pub fn broker(validate_only:bool)->Result<()>{
+    use std::io::Read;
+    let mut input=String::new();
+    std::io::stdin().take(65537).read_to_string(&mut input).map_err(|_|Error::from_hresult(E_INVALIDARG))?;
+    let request=decode_request(&input)?;
+    if validate_only {
+        println!("VALID {} {}",request.index+1,request.groups.len());
+        return Ok(())
+    }
+    let dialog=Dialog::new(request.save);
+    dialog.request.replace(request);
+    if let Err(e)=dialog.show(HWND::default()){
+        if cancelled(&e){println!("CANCEL");return Ok(())}
+        return Err(e)
+    }
+    let result=dialog.result()?;
+    let mut out=format!("OK {} {}\n",result.index+1,result.paths.len());
+    for path in result.paths{
+        let Some(s)=path.to_str().filter(|s|!s.chars().any(char::is_control)) else{return err(E_INVALIDARG)};
+        out.push_str(s);out.push('\n');
+    }
+    print!("{out}");
+    Ok(())
+}
+
+#[test]
+fn broker_contract(){
+    let q=decode_request("save\nSave report\n\nrésumé\ntxt\n2\nImages\n*.gif;*.png\nText\n*.txt\n").unwrap();
+    assert_eq!(q.index,1);assert_eq!(q.name,"résumé");
+    assert!(decode_request("multiple\nOpen\n\n\n\n1\n").unwrap().options.0&FOS_ALLOWMULTISELECT.0!=0);
+    assert!(decode_request("folder\nFolder\n\n\n\n1\n").unwrap().mode()==Mode::Folder);
+    for bad in ["","open\nOpen\n\n\n\n0\n","save\nSave\n\n../x\ntxt\n1\n","open\nOpen\n\n\n\n1\nBad\n*.exe;*.*\n","folder\nFolder\n\n\n\n1\nA\n*.txt\n"]{
+        assert!(decode_request(bad).is_err());
     }
 }

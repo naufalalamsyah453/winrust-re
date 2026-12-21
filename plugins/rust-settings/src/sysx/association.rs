@@ -12,7 +12,7 @@ type Rows = BTreeMap<String, String>;
 
 fn valid_id(s: &str) -> bool {
     if s.starts_with('.') { crate::more::clean_ext(s).as_deref() == Some(s) }
-    else { matches!(s, "http" | "https" | "mailto") }
+    else { crate::more::protocol(s) }
 }
 fn valid_prog(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))

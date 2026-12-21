@@ -109,6 +109,7 @@ const GO_HELP: i32 = 41;
 const CLEAR: i32 = 42;
 const GO_BUTTONS: i32 = 43;
 const START_ICON: i32 = 44;
+const EMOJI_GIF: i32 = 45;
 const COLOR_ROW: i32 = 100; // + row
 const CHIP: i32 = 2000; // + row * 20 + chip (12 is "as in the theme")
 const OPACITY: i32 = 300;
@@ -207,6 +208,7 @@ impl Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     StartIcon,
+    EmojiGif,
     /// The bar's look, size or side changed: repaint, move, and bring the panel along.
     Relook,
     /// The language changed.
@@ -1007,6 +1009,7 @@ impl SettingsPanel {
                         on: s.clipboard,
                     },
                     R::Sw { id: BEHAVIOR + 7, label: t!("Снимок выделенной области", "Capture a region", ja: "範囲を選択してキャプチャ", pt: "Capturar uma região", zh: "截取所选区域"), sub: t!("Вместо снимка всего экрана", "Instead of the whole screen", ja: "全画面の代わりに", pt: "Em vez da tela inteira", zh: "代替全屏截图"), kbd: &["PrtSc"], on: prt },
+                    R::Link(EMOJI_GIF, Row::new(KEYS, "Emoji and GIFs · Ctrl+Alt+.").chevron()),
                 ],
             }, Grp { title: "Screenshot", rows: vec![
                 R::Seg { base: SHOT_COPY, label: "Copy selection shortcut", opts: vec!["Ctrl+C", "Ctrl+Shift+C", "Alt+C"], cur: usize::from(capture.copy_key) },
@@ -1518,6 +1521,7 @@ impl Content for SettingsPanel {
             GO_LAYOUT => self.go(Page::Layout, true),
             GO_BUTTONS => self.go(Page::Buttons, true),
             START_ICON => cx.run(move || act(Act::StartIcon)),
+            EMOJI_GIF => cx.run(move || act(Act::EmojiGif)),
             GO_WIDGETS => self.go(Page::Widgets, true),
             GO_WINDOWS => self.go(Page::Windows, true),
             GO_KEYS => self.go(Page::Keys, true),

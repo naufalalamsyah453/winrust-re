@@ -164,10 +164,6 @@ fn argb(c: Rgb) -> u32 {
     0xff00_0000 | (c.0 as u32) << 16 | (c.1 as u32) << 8 | c.2 as u32
 }
 
-/// Asks every drive's service, in drive order; a drive whose service is down or busy is skipped.
-fn ask(q: &str) -> Vec<String> {
-    winrust_common::search::ask_all(q)
-}
 
 fn is_app(path: &str) -> bool {
     let l = path.to_lowercase();
@@ -324,7 +320,7 @@ unsafe fn refresh(h: HWND) {
     }
     let hw = h as isize;
     std::thread::spawn(move || {
-        let res = ask(&q);
+        let res = winrust_common::search::ask_files(&q, || QUERY_SEQ.load(SeqCst) != seq);
         if QUERY_SEQ.load(SeqCst) == seq {
             *ANSWER.lock().unwrap() = Some((seq, res));
             unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };

@@ -99,7 +99,7 @@ pub(super) fn ask_files(q: &str) {
         if FILE_GEN.load(Relaxed) != gen_ {
             return;
         }
-        let hits: Vec<FileHit> = winrust_common::search::ask_all(&q)
+        let hits: Vec<FileHit> = winrust_common::search::ask_files(&q,||FILE_GEN.load(Relaxed)!=gen_)
             .into_iter()
             // the shortcuts of the Start menu are the apps above, not files
             .filter(|p| !(p.to_lowercase().ends_with(".lnk") && p.to_lowercase().contains(r"\start menu\")))

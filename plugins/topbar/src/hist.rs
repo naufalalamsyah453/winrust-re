@@ -57,9 +57,22 @@ pub unsafe fn on_update(bar: HWND) {
     }
 }
 
-unsafe fn set_text(bar: HWND, s: &str) -> bool {
+pub(super) unsafe fn set_text(bar: HWND, s: &str) -> bool {
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    let g = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+    set_words(bar,CF_UNICODETEXT,&w)
+}
+
+pub(super) unsafe fn gif(bar:HWND,path:&std::path::Path)->bool{
+    use std::os::windows::ffi::OsStrExt;
+    // DROPFILES: 20-byte header, wide single-item list, double terminator.
+    let mut words=vec![20,0,0,0,0,0,0,0,1,0];
+    words.extend(path.as_os_str().encode_wide());
+    words.extend([0,0]);
+    set_words(bar,15,&words)
+}
+
+unsafe fn set_words(bar:HWND,format:u32,w:&[u16])->bool{
+    let g = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(w));
     if g.is_null() {
         return false;
     }
@@ -75,7 +88,7 @@ unsafe fn set_text(bar: HWND, s: &str) -> bool {
         return false;
     }
     EmptyClipboard();
-    let ok = !SetClipboardData(CF_UNICODETEXT, g as _).is_null(); // the clipboard owns the memory from here on
+    let ok = !SetClipboardData(format, g as _).is_null(); // the clipboard owns the memory from here on
     CloseClipboard();
     if !ok {
         GlobalFree(g);

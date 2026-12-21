@@ -44,14 +44,19 @@
 
 ## Development status
 
-[Release v0.8.36](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.36) is the P0 baseline. [Pull request #3](https://github.com/naufalalamsyah453/winrust-refork/pull/3) tracks P1 on `dev-full-roadmap`. The following features are in development.
+[Release v0.8.36](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.36) is the P0 baseline. [Pull request #3](https://github.com/naufalalamsyah453/winrust-refork/pull/3) tracks P1 on `dev-full-roadmap`. Version 0.8.37 adds the following features. Third-party notifications are deferred.
 
 | Feature | Where to find it |
 | --- | --- |
 | Custom Start icon | Bar settings → Bar layout → Buttons on the bar → Start button icon. Preview a PNG, ICO, JPG or BMP and apply it or restore the default. |
 | Snap Assist | Bar settings → Windows → Arranging. Enable suggestions for the other half of the screen after a side snap. |
 | Window tiling | Choose Auto, Columns, Rows or Grid. Each display arranges its own windows. Change the default Ctrl+Alt+W shortcut in Arranging. |
-| Compact file dialogs | Open, Save As and folder pickers share Explorer’s icons, pinned locations and drive list. [COM support](integrations/file-dialog/README.md) is experimental and opt-in. |
+| Compact file dialogs | Open, Save As and folder pickers share Explorer’s icons, pinned locations and drive list. [Application integration](integrations/file-dialog/README.md) is opt-in. |
+| Emoji and GIFs | Ctrl+Alt+period opens a local picker. Select an emoji or GIF, then paste with Ctrl+V. GIFs paste as file attachments in compatible apps. |
+| Input | Settings → Keyboard & mouse offers accessibility controls and Precision Touchpad gestures on supported Windows 11 24H2+ devices. |
+| Accounts | Settings → Privacy shows the signed-in identity and local accounts, read-only. |
+| Default apps | Search for an extension or a protocol such as tel, sms, ftp, magnet or webcal. Windows association protections still apply. |
+| File search | The bar, launcher, Explorer and rs support bounded scans of local non-NTFS drives. Removable drives are not indexed permanently. |
 | Diagnostics | Launch DirectX Diagnostics to inspect and export a local report. |
 | Firefox image export | The [optional Firefox integration](integrations/firefox/README.md) adds a separate Save image as (WinRust) command. |
 
@@ -339,9 +344,10 @@ The search reads a ready-made MFT index (about 50 MB of memory) while `dir` walk
 
 ---
 
-### P1 — file dialog COM compatibility (experimental)
+### File dialogs for other applications
 
-A dedicated `winrust-dialog-compat.exe` prototype now implements SDK save/open dialog interfaces for a standalone explicit client, reusing WinRust's native picker for local paths. It returns ShellItem results without writing files and has an explicit native fallback. This is **not** a global replacement or a fix for Firefox's built-in menu yet. See [the compatibility test instructions](integrations/file-dialog/README.md). The previous Firefox preview remains opt-in and separate.
+The [WinRust broker, Tkinter and WinForms adapters](integrations/file-dialog/README.md) support Open, multiple selection, Save As and folder selection. Run IDLE through the adapter to try it. Applications must opt in. Stock browser dialogs remain unchanged. Firefox users can enable the separate image export command.
+
 
 ## For developers
 

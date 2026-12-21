@@ -1340,15 +1340,15 @@ Run one CI at a time; preserve the acceptance matrix below.
   and safe parity. Follow-up adds exact native SCM detail and bounded Manual ↔ Automatic startup editing with explicit UAC relaunch and Cancel-first confirmation; advanced startup types, boot and service operations remain explicit hand-off. Do not mark this bounded increment as a full replacement.
 
 ## P1 — settings and desktop shell (after v0.8.36)
-- [ ] Third-party Windows notifications (supported identity/permission path).
-- [ ] Emoji/GIF input picker, hotkey.
-- [ ] Snap Assist and tiling settings, custom shortcuts. Implemented in the development branch. Windows CI and post-release desktop acceptance are tracked separately.
+- Deferred by owner for 0.8.37 — third-party Windows notifications.
+- [x] Emoji and local GIF clipboard picker. Open from Bar settings → Shortcuts or Ctrl+Alt+period. Paste with Ctrl+V. GIF file paste depends on the destination app.
+- [x] Snap Assist and tiling settings, custom shortcuts. Implemented in the development branch. Windows CI and post-release desktop acceptance are tracked separately.
   - Bar settings → Windows → Arranging. Edge snapping defaults on. Snap Assist defaults off. Enable it to pick a second eligible window from the same monitor after a left/right drag. Escape or dismissal leaves the second window alone. Windows' own snapping settings remain independent.
   - Auto uses Windows tiling per monitor. Columns, Rows and Grid use the monitor work area and visible frame offsets. Fixed-size, hidden, hung, cloaked and minimized windows are excluded. Applications can enforce minimum sizes.
   - Tiling shortcut uses Ctrl + left Alt + a letter. Select the row and press A–Z (except T for Terminal), Delete to disable or Escape to cancel. W is the default. Avoid chords already in use by other applications.
   - After release, verify drag and dismissal, selecting a companion, changing or closing the source while the menu is open, mixed-DPI monitors, maximized windows, shortcut persistence, AltGr and reset.
-- [ ] Touchpad/gestures, accounts, accessibility.
-- [ ] Default-app coverage within Windows' association protections.
+- [x] Input switches for supported Precision Touchpads (Windows 11 24H2+), keyboard cues, animations and pointer visibility. Privacy shows signed-in and local accounts without changing permissions or credentials.
+- [x] Expanded supported URL schemes and retained extension search, handler verification and Windows association protections.
 - UAC is intentionally out of scope for UI replacement by user decision:
   keep the Windows-owned consent/credential prompt and secure-desktop policy.
   Registry Editor's explicit Run as administrator invokes native Windows
@@ -1356,7 +1356,7 @@ Run one CI at a time; preserve the acceptance matrix below.
   failure leaves the original non-elevated window open. Retain the normal
   privilege boundary and test administrator/standard-user cases as a release
   regression check, not a migration feature.
-- [ ] Search on non-NTFS volumes.
+- [x] Search local fixed/removable non-NTFS volumes under the caller identity, skip reparse points, bound traversal and discard results when media changes. The CLI allows longer scans than interactive clients.
 
 ## P2 — administration (after v0.8.36)
 - [ ] Services, Task Scheduler, Resource/Performance Monitor.
@@ -1421,13 +1421,14 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 Passing CI alone is not manual visual or physical-device acceptance. Keep every
 unverified gate unchecked and the draft PR/production release separate.
 
-### P1 follow-up — explicit COM dialog compatibility (prototype)
+### P1 follow-up — explicit COM and external dialog compatibility
 
 - [x] Implement SDK `IFileSaveDialog` / `IFileOpenDialog` objects for an isolated client; shared owned filter group model, options, local folder/name, shell-item and array results, overwrite review, explicit fallback on unsupported configuration.
 - [x] Package the normal-user harness and map both helper executables to the Settings update target (previous CI exposed the missing Firefox host mapping).
 - [ ] Verify combined Windows CI for this commit, including previous P1 tests.
 - [ ] Verify the standalone harness manually: Save/Open/Folder, cancel, no destination file created, overwrite review, filter and default-extension, Unicode, multiselect, local fallback comparison.
-- [ ] Production integration: isolated broker with owner modality and cancellation, customization/events, supported options/namespace coverage, app-specific opt-in, regression suite and rollback; no global system CLSID takeover or browser security changes.
-- [ ] Legacy common dialog APIs and separate picker stacks; supported third-party application integration and acceptance. Stock Firefox Save Image As remains Windows until a supported integration exists.
+- [x] Opt-in broker with versioned stdin/stdout, Tk and Windows Forms owner modality, selection veto, filter groups, initial paths, cancellation, local filesystem results, adapter rollback and IDLE integration.
+- [ ] After release, verify the IDLE Open and Save As paths, owner repaint and reactivation, cancellation, veto, extension switching, Unicode filenames and normal IDLE launch without the adapter.
+- Separate compatibility work includes legacy Win32 interception, unsupported custom COM controls/events, shell namespaces and applications without opt-in support. Stock browser menus are unaffected.
 
-See [compatibility instructions](../integrations/file-dialog/README.md). This is one P1 prototype increment, not completion of P1. Prior CI #50698727762 built successfully but failed the updater payload-target test; the mapping is corrected here. Do not mark CI or desktop acceptance complete before verified.
+See [compatibility instructions](../integrations/file-dialog/README.md) for supported calls, tests and rollback.

@@ -6,13 +6,14 @@ use windows::{core::{Result,w},Win32::{System::Com::{CoInitializeEx,CoUninitiali
 use dialog_compat::*;
 fn run()->Result<()>{
     let args:Vec<_>=std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s|s=="--broker-v1"){return dialog_compat::broker(false)}
     let native=!args.iter().any(|s|s=="--system");
     let folder=args.iter().any(|s|s=="--folder");
     let open=folder||args.iter().any(|s|s=="--open");
     let multi=args.iter().any(|s|s=="--multi")&&!folder;
     if args.iter().any(|s|s=="--help"){
         println!("winrust-dialog-compat [--save | --open [--multi] | --folder] [--system]");
-        println!("Experimental explicit COM compatibility client. Returns paths only; it never saves or opens files.");
+        println!("Explicit COM compatibility client. Returns paths only; it never saves or opens files.");
         return Ok(())
     }
     let filters=[COMDLG_FILTERSPEC{pszName:w!("Images"),pszSpec:w!("*.png;*.jpg;*.jpeg;*.webp")},
@@ -49,7 +50,11 @@ fn run()->Result<()>{
     Ok(())
 }
 fn main(){
-    // This is an isolated prototype, never a registered global COM server.
+    // Protocol tests only parse stdin and never access the filesystem or initialize a window.
+    if std::env::args().nth(1).as_deref()==Some("--check-request-v1"){
+        std::process::exit(if dialog_compat::broker(true).is_ok(){0}else{2});
+    }
+    // This is an isolated broker, never a registered global COM server.
     // Do not operate at an elevated token in the test harness.
     if winrust_common::proc::elevated(){eprintln!("Run as a normal user.");std::process::exit(1)}
     let init=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok()};

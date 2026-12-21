@@ -31,6 +31,17 @@ pub(crate) fn search_rows(dir: &Path, q: &str) -> fm::backend::Found {
         rows = local;
         if cut { more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围"); }
     }
+    if indexed {
+        for d in winrust_common::search::drive_letters() {
+            if let Some(found)=winrust_common::portable_search::search(d,q,std::time::Duration::from_millis(750),||false) {
+                if found.partial { more.push_str(&format!(", {d}: partial results")); }
+                for path in found.paths {
+                    let meta=fs::metadata(&path).ok();
+                    rows.push(row(path,meta.as_ref()));
+                }
+            }
+        }
+    }
     fm::backend::Found { rows, more, indexed }
 }
 

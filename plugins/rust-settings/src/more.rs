@@ -1,7 +1,7 @@
 //! The pages of the second design round: Notifications, Privacy & security, Keyboard & mouse, Date & time. The types are what the
 //! window asks of `os()` for them (the real answers are sysx.rs, the demo's are demo.rs); the builders make the groups of the pages.
 //! What Windows has no way to set from a program is not here (see the header of main.rs): the design's Default apps and Shortcuts
-//! pages, the automatic Do-not-disturb rules, the layout editor, the touchpad, the screen-recording switches.
+//! pages, the automatic Do-not-disturb rules, the layout editor, the screen-recording switches.
 use std::cell::Cell;
 
 use crate::{Cmd, Extra, Group, Line, Op, Row, Tile, Tone, is_on, look, os::os};
@@ -76,6 +76,7 @@ pub enum Flag {
     Dnd,
     /// Enhance pointer precision.
     MouseAccel,
+    Input(u8),
     /// Windows sets the clock from the internet (the time service; changing it needs administrator rights).
     AutoTime,
     /// WinRust updates itself (the installer keeps the choice for the whole PC; changing it runs the installer with administrator rights).
@@ -713,8 +714,8 @@ pub fn clean_ext(q: &str) -> Option<String> {
 /// Search individual file types or supported URL schemes.
 pub fn clean_assoc(q: &str) -> Option<Assoc> {
     let s = q.trim().to_ascii_lowercase();
-    let scheme = s.trim_end_matches(':');
-    if matches!(scheme, "http" | "https" | "mailto") {
+    let scheme = s.strip_suffix(':').unwrap_or(&s);
+    if protocol(scheme) {
         return Some(Assoc { name: scheme.into(), protocol: true });
     }
     clean_ext(q).map(|name| Assoc { name, protocol: false })
@@ -733,7 +734,7 @@ pub fn defaults_rows() -> Vec<Group> {
     let mut head = Group::new(t!("Открыть в", "Open with", ja: "開くアプリ", pt: "Abrir com", zh: "打开方式"))
         .note(t!("Выберите приложение для каждого вида файлов", "Pick an app for each kind of file"))
         .extra(Extra::Search(String::new()))
-        .foot("Unprotected file defaults can change directly. Protected defaults require device-wide policy approval and sign-in. Search an extension or http, https, mailto. No Windows Settings app opens.");
+        .foot("Unprotected file defaults can change directly. Protected defaults require device-wide policy approval and sign-in. Search an extension or http, https, mailto, tel, sms, callto, ftp, webcal, news, nntp, feed, irc, ircs, magnet. No Windows Settings app opens.");
     if q.trim().is_empty() {
         head.rows = DefKind::ALL
             .iter()
@@ -763,4 +764,31 @@ pub fn defaults_rows() -> Vec<Group> {
         head = head.empty(tf!("«{}» не похоже на расширение файла.", "\u{201c}{}\u{201d} doesn\u{2019}t look like a file extension.", q.trim()));
     }
     vec![head]
+}
+
+pub fn protocol(name:&str)->bool{
+    matches!(name,"http"|"https"|"mailto"|"tel"|"sms"|"callto"|"ftp"|"webcal"|"news"|"nntp"|"feed"|"irc"|"ircs"|"magnet")
+}
+
+pub fn input_groups()->Vec<Group>{
+    let mut groups=keyboard_rows();
+    let o=os();
+    let mut add=|title:&str,items:&[(u8,&str)]|{
+        let rows:Vec<_>=items.iter().filter_map(|&(id,label)|{
+            o.flag(&Flag::Input(id))?;
+            Some(Line::new(Row::Flag(label.into(),Flag::Input(id))).key(format!("preference:{id}")))
+        }).collect();
+        if !rows.is_empty(){groups.push(Group::new(title).rows(rows))}
+    };
+    add("Precision touchpad", &[(0,"Keep active with an external mouse"),(2,"Tap to click"),(3,"Tap and drag"),(4,"Two-finger tap for right click"),(5,"Right-click corner"),(7,"Two-finger scrolling"),(8,"Pinch to zoom"),(9,"Reverse scroll direction")]);
+    add("Accessibility",&[(16,"Underline keyboard shortcuts"),(17,"Animate controls inside windows"),(18,"Hide pointer while typing")]);
+    groups
+}
+
+pub fn account_groups()->Vec<Group>{
+    let mut groups=privacy_rows();
+    let rows:Vec<_>=os().accounts().into_iter().enumerate().map(|(i,(kind,name))|
+        Line::new(Row::Info(name,kind)).key(format!("account:{i}"))).collect();
+    if !rows.is_empty(){groups.insert(0,Group::new("Accounts").rows(rows))}
+    groups
 }
