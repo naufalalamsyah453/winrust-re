@@ -99,6 +99,10 @@ fn read_listing(dir: PathBuf) -> io::Result<Listing> {
     Ok(Listing { dir, entries, truncated })
 }
 
+/// An owned file-type group supplied by an explicit compatibility client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompatFilter { pub label: String, pub extensions: Vec<String> }
+
 pub struct Picker {
     mode: Mode,
     dir: PathBuf,
@@ -108,10 +112,13 @@ pub struct Picker {
     visible: Vec<usize>,
     chosen: Vec<usize>,
     txt: bool,
-    filter_name: &'static str,
-    title: &'static str,
-    default_ext: &'static str,
-    extensions: &'static [&'static str],
+    filter_name: String,
+    title: String,
+    default_ext: String,
+    extensions: Vec<String>,
+    compat_groups: Option<Vec<CompatFilter>>,
+    compat_index: usize,
+    compat_extension: String,
     multiple: bool,
     max_selection: usize,
     page: usize,
@@ -144,7 +151,7 @@ impl Picker {
         if let Some(n) = suggested.and_then(Path::file_name) { name.set_text(&n.to_string_lossy()); }
         Self { mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
-            filter_name: "Text (*.txt)", title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }, default_ext: "txt", extensions: &["txt"], multiple: true, max_selection: MAX_SELECTION,
+            filter_name: "Text (*.txt)".into(), title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }.into(), default_ext: "txt".into(), extensions: vec!["txt".into()], compat_groups: None, compat_index: 0, compat_extension: String::new(), multiple: true, max_selection: MAX_SELECTION,
             page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false }
     }
     /// Deterministic, in-memory picture picker for renderers and demo models.
@@ -152,7 +159,7 @@ impl Picker {
     pub fn preview_images(title: &'static str, label: &'static str, extensions: &'static [&'static str], cx: &mut Cx) -> Self {
         let dir = PathBuf::from(r"C:\Pictures");
         let mut s = Self::blank(Mode::Open, dir.clone(), None);
-        s.preview = true; s.title = title; s.filter_name = label; s.extensions = extensions; s.txt = true; s.multiple = false;
+        s.preview = true; s.title = title.into(); s.filter_name = label.into(); s.extensions = extensions.iter().map(|s|(*s).into()).collect(); s.txt = true; s.multiple = false;
         s.navigate(dir, cx);
         cx.focus(ADDRESS);
         s
@@ -169,16 +176,16 @@ impl Picker {
     }
     fn filtered_open(near: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], multiple:bool, cx: &mut Cx) -> Self {
         let mut s = Self::new(Mode::Open, near, None, cx);
-        s.title=title; s.filter_name=label; s.extensions=extensions; s.txt=true; s.multiple=multiple; s.refilter(); s
+        s.title=title.into(); s.filter_name=label.into(); s.extensions=extensions.iter().map(|s|(*s).into()).collect(); s.txt=true; s.multiple=multiple; s.refilter(); s
     }
     pub fn save_filtered(near: Option<&Path>, suggested: Option<&Path>, title: &'static str, label: &'static str, extensions: &'static [&'static str], default_ext: &'static str, cx: &mut Cx) -> Self {
         let mut s = Self::new(Mode::Save, near, suggested, cx);
-        s.title=title; s.filter_name=label; s.extensions=extensions; s.default_ext=default_ext; s.txt=true; s.multiple=false; s.refilter(); s
+        s.title=title.into(); s.filter_name=label.into(); s.extensions=extensions.iter().map(|s|(*s).into()).collect(); s.default_ext=default_ext.into(); s.txt=true; s.multiple=false; s.refilter(); s
     }
     /// Folder-mode picker with an explicit source/destination action title.
     pub fn folder_with_title(near:Option<&Path>,title:&'static str,cx:&mut Cx)->Self{
         let mut picker=Self::new(Mode::Folder,near,None,cx);
-        picker.title=title;
+        picker.title=title.into();
         picker
     }
     /// A restricted caller must not offer a Shell fallback when it can only accept local folders.
@@ -193,7 +200,32 @@ impl Picker {
     fn folder_active(&self)->bool{self.folder_name.is_some()||self.folder_review.is_some()||self.folder_capture.is_some()||self.folder_create.is_some()}
     fn can_new_folder(&self)->bool{self.allow_new_folder&&!self.preview&&self.ready&&!self.loading()&&self.address.text.as_str()==self.dir.to_string_lossy().as_ref()}
     pub fn mode(&self)->Mode{self.mode}
-    pub fn title(&self) -> &'static str { self.title }
+    pub fn title(&self) -> &str { &self.title }
+    /// Owned request data, with a caller-controlled list of file-type groups.
+    /// The index is zero-based here (COM exposes it as one-based).
+    pub fn compatibility(mode: Mode, directory: &Path, suggested: Option<&Path>, title: &str,
+        groups: Vec<CompatFilter>, index: usize, extension: &str, multiple: bool, cx: &mut Cx) -> Self {
+        let near=directory.join("WinRust-picker");
+        let mut s=Self::new(mode,Some(&near),suggested,cx).local_only();
+        s.title=title.to_owned();
+        s.default_ext=extension.to_owned();s.compat_extension=extension.to_owned();
+        s.multiple=mode==Mode::Open && multiple;
+        s.allow_new_folder=false; // this adapter returns a path, never creates files/folders
+        s.compat_groups=Some(if groups.is_empty(){vec![CompatFilter{label:"All files".into(),extensions:vec![]}]}else{groups});
+        s.compat_index=index.min(s.compat_groups.as_ref().unwrap().len()-1);
+        s.set_compat_filter();
+        s
+    }
+    pub fn compatibility_index(&self)->usize { self.compat_index }
+    fn set_compat_filter(&mut self){
+        if let Some(group)=self.compat_groups.as_ref().and_then(|g|g.get(self.compat_index)){
+            self.filter_name=group.label.clone();self.extensions=group.extensions.clone();self.txt=!self.extensions.is_empty();
+            self.default_ext=if self.txt && !self.extensions.iter().any(|e|e.eq_ignore_ascii_case(&self.compat_extension)){
+                self.extensions[0].clone()
+            }else{self.compat_extension.clone()};
+        }
+        self.refilter();
+    }
     fn navigate(&mut self, dir: PathBuf, cx: &mut Cx) {
         if self.preview {
             if dir == self.dir {
@@ -259,7 +291,7 @@ impl Picker {
     }
     fn refilter(&mut self) {
         self.visible = self.entries.iter().enumerate().filter_map(|(i, e)|
-            (e.dir || (self.mode != Mode::Folder && (!self.txt || Path::new(&e.name).extension().is_some_and(|ext|self.extensions.iter().any(|n|ext.eq_ignore_ascii_case(*n)))))).then_some(i)).collect();
+            (e.dir || (self.mode != Mode::Folder && (!self.txt || Path::new(&e.name).extension().is_some_and(|ext|self.extensions.iter().any(|n|ext.eq_ignore_ascii_case(n)))))).then_some(i)).collect();
         self.chosen.clear();
         self.page = 0;
     }
@@ -297,7 +329,7 @@ impl Picker {
                 Mode::Folder => unreachable!(),
             });
         }
-        let Some(name) = leaf(&self.name.text, (self.mode == Mode::Save && self.txt).then_some(self.default_ext)) else {
+        let Some(name) = leaf(&self.name.text, (self.mode == Mode::Save && !self.default_ext.is_empty() && (self.txt || self.compat_groups.is_some())).then_some(self.default_ext.as_str())) else {
             self.error = "Enter a valid file name (not a path).".into(); return None;
         };
         let path = self.dir.join(name);
@@ -368,7 +400,13 @@ impl Picker {
             GO => { self.navigate(PathBuf::from(self.address.text.trim()), cx); None }
             HOME => { let dir = if self.preview { self.dir.clone() } else { home() }; self.navigate(dir, cx); None }
             UP => { if let Some(p) = self.dir.parent().map(Path::to_owned) { self.navigate(p, cx); } None }
-            FILTER if self.mode != Mode::Folder => { self.txt = !self.txt; self.refilter(); None }
+            FILTER if self.mode != Mode::Folder => {
+                if let Some(groups)=&self.compat_groups{
+                    self.compat_index=(self.compat_index+1)%groups.len();
+                    self.set_compat_filter();
+                }else{self.txt = !self.txt; self.refilter();}
+                None
+            }
             PREV => { self.page = self.page.saturating_sub(1); None }
             NEXT => { self.page = (self.page + 1).min(self.pages() - 1); None }
             ACCEPT => self.accept(),
@@ -473,7 +511,7 @@ impl Picker {
         c.text_fit(&format!("{} / {} · {} selected{detail}",self.page+1,self.pages(),self.chosen.len()),Rect::new(x+92.0,py,w-184.0,24.0),Font::new(11.0,400),look::T2,Align::Center);
         if self.mode != Mode::Folder {
             field::field(c,f,NAME,Rect::new(x+12.0,foot+5.0,w-160.0,30.0),&mut self.name,"File name");
-            button(c,f,FILTER,Rect::new(x+w-142.0,foot+5.0,130.0,30.0),if self.txt {self.filter_name}else{"All files"},Kind::Quiet);
+            button(c,f,FILTER,Rect::new(x+w-142.0,foot+5.0,130.0,30.0),if self.txt || self.compat_groups.is_some() {self.filter_name.as_str()}else{"All files"},Kind::Quiet);
         } else {
             c.text_fit(&self.dir.to_string_lossy(),Rect::new(x+12.0,foot+5.0,w-24.0,30.0),look::BODY,look::T2,Align::Start);
         }
@@ -674,4 +712,25 @@ fn folder_creation_is_opt_in_and_modal_without_touching_disk(){
     assert!(!save.folder_active());
     save.preview=true;
     assert!(!save.can_new_folder());
+}
+
+
+#[cfg(test)]
+#[test]
+fn compatibility_filters_are_owned_and_report_one_selected_group(){
+    let dir=std::env::temp_dir().join(format!("wr-compat-owned-filter-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cx=Cx::default();
+    let groups=vec![CompatFilter{label:"Images".into(),extensions:vec!["png".into()]},
+        CompatFilter{label:"Text".into(),extensions:vec!["txt".into()]},
+        CompatFilter{label:"All files".into(),extensions:vec![]}];
+    let mut p=Picker::compatibility(Mode::Save,&dir,Some(Path::new("example")),"Compat",groups,1,"txt",false,&mut cx);
+    for _ in 0..200{p.poll(&mut cx);if !p.loading(){break}std::thread::sleep(std::time::Duration::from_millis(5));}
+    assert!(p.ready);assert_eq!(p.compatibility_index(),1);
+    assert_eq!(p.accept(),Some(Choice::Save(dir.join("example.txt"))));
+    p.click(FILTER,Button::Left,&mut cx);assert_eq!(p.compatibility_index(),2);
+    p.click(FILTER,Button::Left,&mut cx);assert_eq!(p.compatibility_index(),0);
+    assert_eq!(p.accept(),Some(Choice::Save(dir.join("example.png"))));
+    assert!(!p.allow_system);assert!(!p.allow_new_folder);
+    std::fs::remove_dir_all(dir).unwrap();
 }

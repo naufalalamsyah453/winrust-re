@@ -476,6 +476,10 @@ The search reads a ready-made MFT index (about 50 MB of memory) while `dir` walk
 
 ---
 
+### P1 — file dialog COM compatibility (experimental)
+
+A dedicated `winrust-dialog-compat.exe` prototype now implements SDK save/open dialog interfaces for a standalone explicit client, reusing WinRust's native picker for local paths. It returns ShellItem results without writing files and has an explicit native fallback. This is **not** a global replacement or a fix for Firefox's built-in menu yet. See [the compatibility test instructions](integrations/file-dialog/README.md). The previous Firefox preview remains opt-in and separate.
+
 ## For developers
 
 ```

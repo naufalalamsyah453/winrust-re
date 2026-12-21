@@ -20,6 +20,7 @@ rs-diskmgmt.exe = target/release/rs-diskmgmt.exe
 rs-mmc.exe = target/release/rs-mmc.exe
 rust-settings.exe = target/release/rust-settings.exe
 winrust-firefox-host.exe = target/release/winrust-firefox-host.exe
+winrust-dialog-compat.exe = target/release/winrust-dialog-compat.exe
 rs-term.exe = target/release/rs-term.exe
 debloat.exe = target/release/debloat.exe
 purge.exe = target/release/purge.exe

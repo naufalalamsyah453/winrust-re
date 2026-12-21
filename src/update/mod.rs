@@ -39,6 +39,7 @@ pub(crate) fn targets(name: &str) -> Vec<PathBuf> {
         "topbar.exe" | "reshell.exe" => vec![bar_dir().join(name)],
         "rust-explorer.exe" => vec![rx_dir().join(name), files_dir().join(FILES_EXE)], // and the copy that is the app alone
         "rs-shell.exe" => vec![rx_dir().join(name)],
+        "winrust-firefox-host.exe" | "winrust-dialog-compat.exe" => vec![pf.join("rust-settings").join(name)],
         "winrust-disk.exe" | "photoview.exe" | "videoview.exe" | "rust-settings.exe" | "rs-term.exe" | "purge.exe" => vec![pf.join(name.trim_end_matches(".exe")).join(name)],
         // the Windows tools and mmc's stand-in (install/standin.rs): each in a folder of its own name
         "rs-notepad.exe" | "rs-calc.exe" | "rs-events.exe" | "rs-devices.exe" | "rs-regedit.exe" | "rs-diskmgmt.exe" | "rs-mmc.exe" => vec![pf.join(name.trim_end_matches(".exe")).join(name)],

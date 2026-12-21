@@ -1416,3 +1416,15 @@ test shares. Do not use real personal data for conflict, move or delete tests.
 
 Passing CI alone is not manual visual or physical-device acceptance. Keep every
 unverified gate unchecked and the draft PR/production release separate.
+
+### P1 follow-up — explicit COM dialog compatibility (prototype)
+
+- [x] Implement SDK `IFileSaveDialog` / `IFileOpenDialog` objects for an isolated client; shared owned filter group model, options, local folder/name, shell-item and array results, overwrite review, explicit fallback on unsupported configuration.
+- [x] Package the normal-user harness and map both helper executables to the Settings update target (previous CI exposed the missing Firefox host mapping).
+- [ ] Verify combined Windows CI for this commit, including previous P1 tests.
+- [ ] Verify the standalone harness manually: Save/Open/Folder, cancel, no destination file created, overwrite review, filter and default-extension, Unicode, multiselect, local fallback comparison.
+- [ ] Production integration: isolated broker with owner modality and cancellation, customization/events, supported options/namespace coverage, app-specific opt-in, regression suite and rollback; no global system CLSID takeover or browser security changes.
+- [ ] Legacy common dialog APIs and separate picker stacks; supported third-party application integration and acceptance. Stock Firefox Save Image As remains Windows until a supported integration exists.
+
+See [compatibility instructions](../integrations/file-dialog/README.md). This is one P1 prototype increment, not completion of P1. Prior CI #50698727762 built successfully but failed the updater payload-target test; the mapping is corrected here. Do not mark CI or desktop acceptance complete before verified.
+
