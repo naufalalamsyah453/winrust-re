@@ -335,6 +335,12 @@ pub fn start(line: &str, hwnd: isize, admin: bool) -> Outcome {
 
 /// The file dialog of "Browse", modal over `hwnd`.
 pub fn browse(hwnd: isize) -> Option<String> {
+    use winrust_ui::widgets::{browse, picker::Choice};
+    match browse::open("Run new task", "Programs", &["exe","com","bat","cmd","msc","cpl"]) {
+        Choice::Open(paths) => return paths.first()?.to_str().map(str::to_owned),
+        Choice::System => {}
+        _ => return None,
+    }
     use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     let (programs, all) = (t!("Программы", "Programs", ja: "プログラム", pt: "Programas", zh: "程序"), t!("Все файлы", "All files", ja: "すべてのファイル", pt: "Todos os arquivos", zh: "所有文件"));
     let filter = wide(&format!("{programs}\0*.exe;*.com;*.bat;*.cmd;*.msc;*.cpl\0{all}\0*.*\0"));

@@ -13,6 +13,64 @@ use crate::{
     widgets::{button::{button, Kind}, field, field_model::{Ev, TextField}, look},
 };
 
+use super::explorer::{self as ex, IconKind, DriveKind, Special};
+
+const SIDE_PREV: Id = 301;
+const SIDE_NEXT: Id = 302;
+const PLACE: Id = 310;
+
+struct Place {
+    label: String,
+    path: PathBuf,
+    icon: IconKind,
+    used: Option<u32>,
+}
+
+// Run on the listing worker, never during paint or a demo.
+fn places() -> Vec<Place> {
+    let mut result = vec![Place { used: None, label: "Home".into(), path: home(), icon: IconKind::Home }];
+    let known = super::pins::known_dirs();
+    let kinds = [Special::Desktop, Special::Downloads, Special::Documents,
+                 Special::Pictures, Special::Music, Special::Videos];
+    for path in super::pins::pins().into_iter().filter(|p| drive_path(p)).take(90) {
+        let special = known.iter().position(|p| p.as_ref() == Some(&path)).map(|i| kinds[i]);
+        let label = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        result.push(Place { used: None, label, path, icon: IconKind::Folder(special) });
+    }
+    for letter in winrust_common::search::drive_letters() {
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW, GetDiskFreeSpaceExW};
+        let root = format!(r"{letter}:\");
+        let wide = winrust_common::wide(&root);
+        let mut used = None;
+        // Only query capacities of local volumes. Offline mapped shares may stall.
+        let (kind, base) = unsafe {
+            let ty = GetDriveTypeW(wide.as_ptr());
+            match ty {
+                4 => (DriveKind::Net, "Network Drive".to_string()),
+                2 | 3 => {
+                    let mut name = [0u16; 64];
+                    let nil = std::ptr::null_mut();
+                    let ok = GetVolumeInformationW(wide.as_ptr(), name.as_mut_ptr(), 64, nil, nil, nil, std::ptr::null_mut(), 0);
+                    let (mut free, mut total) = (0u64, 0u64);
+                    if GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) != 0 && total > 0 {
+                        used = Some(((total.saturating_sub(free) as u128 * 100) / total as u128) as u32);
+                    }
+                    let label = if ok != 0 && name[0] != 0 { winrust_common::from_wide(&name) }
+                        else if ty == 2 { "USB Drive".into() } else { "Local Disk".into() };
+                    (if ty == 2 { DriveKind::Usb } else { DriveKind::Hdd }, label)
+                }
+                _ => continue,
+            }
+        };
+        result.push(Place { label: format!("{base} ({letter}:)"), path: root.into(), icon: IconKind::Drive(kind), used });
+    }
+    result
+}
+
+fn side_width(w: f32, h: f32) -> f32 {
+    if w < 416.0 || h < 120.0 { 0.0 } else { (w * 0.24).clamp(116.0, 184.0) }
+}
+
 const ADDRESS: Id = 230;
 const NAME: Id = 232;
 const GO: Id = 234;
@@ -104,6 +162,10 @@ fn read_listing(dir: PathBuf) -> io::Result<Listing> {
 pub struct CompatFilter { pub label: String, pub extensions: Vec<String> }
 
 pub struct Picker {
+    places: Vec<Place>,
+    side_page: usize,
+    side_pages: usize,
+    places_rx: Option<Receiver<Vec<Place>>>,
     mode: Mode,
     dir: PathBuf,
     address: TextField,
@@ -149,7 +211,7 @@ impl Picker {
         let mut name = TextField::new();
         let txt = mode == Mode::Save && suggested.is_none_or(|p| p.extension().is_none_or(|e| e.eq_ignore_ascii_case("txt")));
         if let Some(n) = suggested.and_then(Path::file_name) { name.set_text(&n.to_string_lossy()); }
-        Self { mode, dir, address: TextField::new(), name,
+        Self { places: Vec::new(), side_page: 0, side_pages: 1, places_rx: None, mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
             filter_name: "Text (*.txt)".into(), title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }.into(), default_ext: "txt".into(), extensions: vec!["txt".into()], compat_groups: None, compat_index: 0, compat_extension: String::new(), multiple: true, max_selection: MAX_SELECTION,
             page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false }
@@ -159,6 +221,10 @@ impl Picker {
     pub fn preview_images(title: &'static str, label: &'static str, extensions: &'static [&'static str], cx: &mut Cx) -> Self {
         let dir = PathBuf::from(r"C:\Pictures");
         let mut s = Self::blank(Mode::Open, dir.clone(), None);
+        s.places = vec![
+            Place { label: "Pictures".into(), path: dir.clone(), icon: IconKind::Folder(Some(Special::Pictures)), used: None },
+            Place { label: "Local Disk (C:)".into(), path: PathBuf::from(r"C:\"), icon: IconKind::Drive(DriveKind::Ssd), used: Some(42) },
+        ];
         s.preview = true; s.title = title.into(); s.filter_name = label.into(); s.extensions = extensions.iter().map(|s|(*s).into()).collect(); s.txt = true; s.multiple = false;
         s.navigate(dir, cx);
         cx.focus(ADDRESS);
@@ -235,6 +301,15 @@ impl Picker {
             } else { self.error = "The demo uses a sample folder only.".into(); }
             cx.invalidate(); return;
         }
+        if self.places.is_empty() && self.places_rx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            if std::thread::Builder::new().name("picker-places".into()).spawn(move || {
+                let _ = tx.send(places());
+            }).is_ok() {
+                self.places_rx = Some(rx);
+                cx.wake_in(50);
+            }
+        }
         if self.pending.is_some() { return; } // one bounded background scan at a time
         if !drive_path(&dir) {
             self.error = if self.allow_system{"Use the system dialog for network or virtual locations.".into()}else{"Choose an ordinary local drive folder.".into()};
@@ -255,6 +330,14 @@ impl Picker {
     /// Caller keeps the wake timer armed until the scan has finished.
     pub fn loading(&self) -> bool { self.pending.is_some()||self.folder_capture.is_some()||self.folder_create.is_some() }
     pub fn poll(&mut self, cx: &mut Cx) {
+        if let Some(rx) = &self.places_rx {
+            match rx.try_recv() {
+                Ok(items) => { self.places = items; self.places_rx = None; cx.invalidate(); }
+                Err(TryRecvError::Empty) => cx.wake_in(50),
+                Err(TryRecvError::Disconnected) => self.places_rx = None,
+            }
+        }
+        if self.pending.is_some() { cx.wake_in(50); }
         if let Some(rx)=&self.folder_capture{
             match rx.try_recv(){
                 Ok(result)=>{self.folder_capture=None;match result{Ok(target)=>{self.folder_review=Some(target);self.folder_fitted=false;cx.focus(FOLDER_CANCEL);},Err(e)=>{self.error=format!("Cannot review new folder: {e}");cx.focus(FOLDER_NAME);}}cx.invalidate();}
@@ -394,6 +477,14 @@ impl Picker {
             return None
         }
         let result = match id {
+            SIDE_PREV => { self.side_page = self.side_page.saturating_sub(1); None }
+            SIDE_NEXT => { self.side_page = (self.side_page + 1).min(self.side_pages - 1); None }
+            i if (PLACE..PLACE+117).contains(&i) => {
+                if let Some(place) = self.places.get((i-PLACE) as usize) {
+                    self.navigate(place.path.clone(), cx);
+                }
+                None
+            }
             NEW_FOLDER=>{self.begin_folder(cx);None},
             CANCEL => Some(Choice::Cancel),
             SYSTEM if self.allow_system => Some(Choice::System),
@@ -452,11 +543,61 @@ impl Picker {
     }
     /// Draws only into this application's content area. The caller retains its
     /// own caption; no duplicate window, transparent snapshot or shell hook.
+    fn sidebar(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect) {
+        c.fill(r, 0.0, ex::SIDE);
+        let full = ((r.h - 44.0) / 24.0).floor().max(1.0) as usize;
+        let capacity = if self.places.len() <= full { full } else {
+            ((r.h - 72.0) / 24.0).floor().max(1.0) as usize
+        };
+        self.side_pages = self.places.len().div_ceil(capacity).max(1);
+        self.side_page = self.side_page.min(self.side_pages - 1);
+        let start = self.side_page * capacity;
+        let mut y = r.y;
+        let mut drives = None;
+        for (i, item) in self.places.iter().enumerate().skip(start).take(capacity) {
+            let disk = matches!(item.icon, IconKind::Drive(_));
+            if drives != Some(disk) {
+                c.text_fit(if disk { "This PC" } else { "Quick access" },
+                    Rect::new(r.x+10.0,y,r.w-14.0,22.0), Font::new(11.0,600),ex::T2,Align::Start);
+                y += 22.0;
+                drives = Some(disk);
+            }
+            let row = Rect::new(r.x+4.0,y,r.w-8.0,23.0);
+            let hot = f.focusable(PLACE+i as Id,row);
+            f.hand();
+            f.tip(item.path.display().to_string());
+            let active = self.dir.as_os_str().eq_ignore_ascii_case(item.path.as_os_str())
+                || (disk && self.dir.starts_with(&item.path));
+            c.fill(row,4.0,if active { ex::accent().alpha(0.16) } else { ex::ink(0.06*hot.hover) });
+            if hot.focus { c.ring(row,4.0,1.0,ex::accent()); }
+            let glyph = match item.icon {
+                IconKind::Drive(kind) => ex::drive_glyph(kind),
+                other => ex::place_glyph(other),
+            };
+            c.icon(glyph,(row.x+13.0,row.cy()),15.0,1.8,if active {ex::accent()} else {ex::T3},0.0);
+            if let Some(percent) = item.used {
+                let track = Rect::new(row.x+26.0,y+20.0,row.w-34.0,2.0);
+                c.fill(track,1.0,ex::ink(0.12));
+                if percent > 0 {
+                    c.fill(Rect::new(track.x,track.y,track.w*percent as f32/100.0,track.h),1.0,ex::bar_colour(percent));
+                }
+            }
+            c.text_fit(&item.label,Rect::new(row.x+26.0,y,row.w-30.0,if disk {19.0} else {23.0}),ex::SMALL,if active {ex::T1} else {ex::T2},Align::Start);
+            y += 24.0;
+        }
+        if self.side_pages > 1 {
+            let bottom = r.y+r.h-26.0;
+            if self.side_page > 0 { button(c,f,SIDE_PREV,Rect::new(r.x+3.0,bottom,30.0,24.0),"‹",Kind::Quiet); }
+            if self.side_page+1 < self.side_pages { button(c,f,SIDE_NEXT,Rect::new(r.x+r.w-33.0,bottom,30.0,24.0),"›",Kind::Quiet); }
+            c.text_fit(&format!("{}/{}",self.side_page+1,self.side_pages),Rect::new(r.x+33.0,bottom,r.w-66.0,24.0),ex::SMALL,ex::T2,Align::Center);
+        }
+    }
+
     pub fn draw(&mut self, c: &mut Canvas<'_>, f: &mut Frame<'_>, area: Rect) {
         let (x, y, w, h) = (area.x, area.y, area.w, area.h);
-        c.fill(area, 0.0, look::WELL);
+        c.fill(area, 0.0, ex::WIN);
         if self.folder_active(){
-            c.text_fit("New folder",Rect::new(x+16.0,y+4.0,w-32.0,30.0),Font::new(20.0,600),look::T1,Align::Start);
+            c.text_fit("New folder",Rect::new(x+16.0,y+4.0,w-32.0,30.0),Font::new(15.0,600),look::T1,Align::Start);
             if self.folder_create.is_some()||self.folder_capture.is_some(){
                 c.text_fit(if self.folder_create.is_some(){"Creating and verifying the new folder…"}else{"Checking the destination folder…"},Rect::new(x+16.0,y+52.0,w-32.0,36.0),look::BODY,look::T1,Align::Start);
             }else if let Some(target)=&self.folder_review{
@@ -475,50 +616,72 @@ impl Picker {
             if self.folder_create.is_none(){button(c,f,FOLDER_CANCEL,Rect::new(x+12.0,y+h-39.0,80.0,30.0),"Cancel",Kind::Quiet);}
             return
         }
+        c.fill(Rect::new(x,y,w,76.0),0.0,ex::BAR);
         let create=self.can_new_folder();
-        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{140.0}else{32.0},30.0), Font::new(20.0,600),look::T1,Align::Start);
+        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{140.0}else{32.0},30.0), Font::new(15.0,600),look::T1,Align::Start);
         if create{button(c,f,NEW_FOLDER,Rect::new(x+w-122.0,y+4.0,110.0,30.0),"New folder",Kind::Quiet);}
         button(c,f,HOME,Rect::new(x+12.0,y+40.0,62.0,30.0),"Home",Kind::Quiet);
         button(c,f,UP,Rect::new(x+80.0,y+40.0,46.0,30.0),"Up",Kind::Quiet);
         field::field(c,f,ADDRESS,Rect::new(x+132.0,y+40.0,w-202.0,30.0),&mut self.address,"Folder path");
         button(c,f,GO,Rect::new(x+w-64.0,y+40.0,52.0,30.0),"Go",Kind::Quiet);
-        let row_top = y+78.0;
         let foot = y+h-103.0;
+        let body = (foot-y-76.0).max(0.0);
+        let side = side_width(w,body);
+        if side > 0.0 { self.sidebar(c,f,Rect::new(x,y+76.0,side,body)); }
+        let left = x+side;
+        let width = w-side;
+        let header = if body >= 84.0 { 24.0 } else { 0.0 };
+        let row_top = y+76.0+header;
+        let details = width >= 360.0;
+        if header > 0.0 {
+            c.fill(Rect::new(left,y+76.0,width,header),0.0,ex::SIDE);
+            c.text_fit("Name",Rect::new(left+36.0,y+76.0,width-48.0,header),ex::SMALL,ex::T2,Align::Start);
+            if details { c.text_fit("Type",Rect::new(left+width-104.0,y+76.0,96.0,header),ex::SMALL,ex::T2,Align::Start); }
+        }
         self.rows = (((foot-row_top-28.0)/26.0).floor().max(1.0) as usize).min(50);
         self.page = self.page.min(self.pages()-1);
-        let list = Rect::new(x+12.0,row_top,w-24.0,foot-row_top);
-        c.fill(list,8.0,look::CARD);
+        c.fill(Rect::new(x,foot,w,103.0),0.0,ex::BAR);
         if self.loading() || !self.ready || self.visible.is_empty() {
             let message = if self.loading() { "Reading folder…" } else if !self.ready { "Folder unavailable" } else { "No matching files" };
-            c.text_fit(message,Rect::new(x+22.0,row_top,w-44.0,26.0),look::BODY,look::T2,Align::Start);
+            c.text_fit(message,Rect::new(left+12.0,row_top,width-24.0,26.0),look::BODY,look::T2,Align::Start);
         }
         for (n, &i) in self.visible.iter().skip(self.page*self.rows).take(self.rows).enumerate() {
             let e = &self.entries[i];
-            let r = Rect::new(x+16.0,row_top+n as f32*26.0,w-32.0,25.0);
+            let r = Rect::new(left+4.0,row_top+n as f32*26.0,width-8.0,25.0);
             let hot = f.focusable(FIRST+n as Id,r);
             f.hand();
             let selected = self.chosen.contains(&i);
             c.fill(r,6.0,if selected { look::accent().alpha(0.20) } else { look::T1.alpha(0.055*hot.hover) });
             if hot.focus || selected { c.ring(r,6.0,1.0,look::accent()); }
-            let glyph = if e.dir { "M3 5h7l2 3h9v12H3z" } else { "M6 3h8l4 4v14H6zM14 3v5h4" };
-            c.icon(glyph,(r.x+16.0,r.cy()),16.0,1.6,look::T2,0.0);
-            c.text_fit(&e.name.to_string_lossy(),Rect::new(r.x+32.0,r.y,r.w-44.0,r.h),look::BODY,look::T1,Align::Start);
+            let name = e.name.to_string_lossy();
+            let icon = if e.dir { IconKind::Folder(None) } else { IconKind::File(ex::ext_of(&name)) };
+            ex::icon(c,icon,(r.x+16.0,r.cy()),18.0,1.5,false);
+            f.tip(name.to_string());
+            let reserve = if details { 144.0 } else { 40.0 };
+            c.text_fit(&name,Rect::new(r.x+32.0,r.y,r.w-reserve,r.h),ex::BODY,ex::T1,Align::Start);
+            if details {
+                let kind = if e.dir { "Folder".to_owned() } else {
+                    Path::new(&e.name).extension().map_or_else(|| "File".into(), |ext| format!("{} file",ext.to_string_lossy().to_ascii_uppercase()))
+                };
+                c.text_fit(&kind,Rect::new(left+width-104.0,r.y,96.0,r.h),ex::SMALL,ex::T2,Align::Start);
+            }
         }
         let py=foot-27.0;
-        if self.page > 0 { button(c,f,PREV,Rect::new(x+16.0,py,74.0,24.0),"Previous",Kind::Quiet); }
+        if self.page > 0 { button(c,f,PREV,Rect::new(left+6.0,py,74.0,24.0),"Previous",Kind::Quiet); }
         if self.page+1 < self.pages() { button(c,f,NEXT,Rect::new(x+w-88.0,py,72.0,24.0),"Next",Kind::Quiet); }
         let detail=if self.truncated { " · limited list" } else { "" };
-        c.text_fit(&format!("{} / {} · {} selected{detail}",self.page+1,self.pages(),self.chosen.len()),Rect::new(x+92.0,py,w-184.0,24.0),Font::new(11.0,400),look::T2,Align::Center);
+        c.text_fit(&format!("{} / {} · {} selected{detail}",self.page+1,self.pages(),self.chosen.len()),Rect::new(left+82.0,py,width-170.0,24.0),Font::new(11.0,400),look::T2,Align::Center);
         if self.mode != Mode::Folder {
-            field::field(c,f,NAME,Rect::new(x+12.0,foot+5.0,w-160.0,30.0),&mut self.name,"File name");
-            button(c,f,FILTER,Rect::new(x+w-142.0,foot+5.0,130.0,30.0),if self.txt || self.compat_groups.is_some() {self.filter_name.as_str()}else{"All files"},Kind::Quiet);
+            let filter_width = (w*0.32).clamp(100.0,245.0);
+            field::field(c,f,NAME,Rect::new(x+12.0,foot+5.0,w-30.0-filter_width,30.0),&mut self.name,"File name");
+            button(c,f,FILTER,Rect::new(x+w-12.0-filter_width,foot+5.0,filter_width,30.0),if self.txt || self.compat_groups.is_some() {self.filter_name.as_str()}else{"All files"},Kind::Quiet);
         } else {
             c.text_fit(&self.dir.to_string_lossy(),Rect::new(x+12.0,foot+5.0,w-24.0,30.0),look::BODY,look::T2,Align::Start);
         }
         let multi_hint=format!("Ctrl-click to select up to {} files.",self.max_selection);
         let message=if !self.error.is_empty(){self.error.as_str()}else if self.mode==Mode::Open && self.multiple {multi_hint.as_str()}else{""};
         c.text_fit(message,Rect::new(x+12.0,foot+36.0,w-24.0,24.0),Font::new(11.0,400),if self.error.is_empty(){look::T2}else{look::RED},Align::Start);
-        if self.allow_system{button(c,f,SYSTEM,Rect::new(x+12.0,y+h-39.0,134.0,30.0),if self.mode==Mode::Folder{"System (pick file)"}else{"System dialog…"},Kind::Quiet);}
+        if self.allow_system{button(c,f,SYSTEM,Rect::new(x+12.0,y+h-39.0,(w-216.0).clamp(1.0,134.0),30.0),if self.mode==Mode::Folder{"System (pick file)"}else{"System dialog…"},Kind::Quiet);}
         button(c,f,CANCEL,Rect::new(x+w-198.0,y+h-39.0,80.0,30.0),"Cancel",Kind::Quiet);
         button(c,f,ACCEPT,Rect::new(x+w-110.0,y+h-39.0,98.0,30.0),match self.mode {Mode::Open=>"Open",Mode::Save=>"Save",Mode::Folder=>"Select"},Kind::Accent);
     }
@@ -530,13 +693,17 @@ fn demo_picture_picker_never_scans_the_filesystem() {
     let mut cx = Cx::default();
     let mut p = Picker::preview_images("Choose wallpaper", "Pictures", &["jpg", "png"], &mut cx);
     assert!(!p.loading());
+    assert!(p.places_rx.is_none());
     assert_eq!(p.visible.len(), 2);
+    assert!(p.click(PLACE, Button::Left, &mut cx).is_none());
+    assert!(p.places_rx.is_none());
     assert!(p.click(FIRST, Button::Left, &mut cx).is_none());
     assert_eq!(p.click(ACCEPT, Button::Left, &mut cx), Some(Choice::Open(vec![PathBuf::from(r"C:\Pictures\Forest.jpg")])));
     p.navigate(PathBuf::from(r"C:\Windows"), &mut cx);
     assert!(!p.loading());
     let _ = p.click(HOME, Button::Left, &mut cx);
     assert!(!p.loading());
+    assert!(p.places_rx.is_none());
     assert_eq!(p.visible.len(), 2);
 }
 
@@ -733,4 +900,16 @@ fn compatibility_filters_are_owned_and_report_one_selected_group(){
     assert_eq!(p.accept(),Some(Choice::Save(dir.join("example.png"))));
     assert!(!p.allow_system);assert!(!p.allow_new_folder);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+
+#[test]
+fn compact_navigation_reserves_list_space() {
+    assert_eq!(side_width(390.0,320.0),0.0);
+    assert_eq!(side_width(800.0,100.0),0.0);
+    for width in 416..1600 {
+        let side = side_width(width as f32,240.0);
+        assert!((116.0..=184.0).contains(&side));
+        assert!(width as f32 - side >= 300.0);
+    }
 }

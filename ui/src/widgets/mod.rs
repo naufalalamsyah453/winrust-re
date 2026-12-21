@@ -14,3 +14,7 @@ pub mod list_model;
 #[cfg(test)]
 #[path = "widget_tests.rs"]
 mod widget_tests;
+
+pub mod explorer;
+pub mod pins;
+pub mod browse;
