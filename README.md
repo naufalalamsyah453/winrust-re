@@ -49,7 +49,7 @@
 | Milestone | Verified scope as of 21 December 2026 |
 | --- | --- |
 | [v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) | Published from [PR #3](https://github.com/naufalalamsyah453/winrust-refork/pull/3). P0 baseline and the P1 features below. |
-| [PR #4](https://github.com/naufalalamsyah453/winrust-refork/pull/4) · development only | DxDiag routing corrections, assistance for standard file dialogs (recognized by structure, keeping the proposed name and file type), and Administration with live monitoring and reviewed changes. Desktop acceptance remains open. |
+| [PR #4](https://github.com/naufalalamsyah453/winrust-refork/pull/4) · development only | DxDiag routing corrections, assistance for standard file dialogs (recognized by structure, keeping the proposed name and file type, with multiselect where the original dialog allows it), and Administration with live monitoring and reviewed changes. Desktop acceptance remains open. |
 | Next | Desktop checks of the picker across applications and of the Administration changes. P3. Third-party notifications remain deferred. |
 
 ### Features in v0.8.37

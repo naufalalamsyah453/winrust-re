@@ -16,7 +16,9 @@ Kerjakan langsung sampai satu paket perubahan lengkap. Jalankan tes lokal yang t
 
 Bagian ini menggantikan catatan di bawah bila berbeda.
 
-- File picker: dialog dikenali dari strukturnya (judul apa pun atau bahasa apa pun), nama awal dan filter mengikuti dialog asal, picker muncul di atas dialog asal, ada Back, kolom ukuran dan tanggal, serta urutan. Konfirmasi akhir tetap di aplikasi asal. Belum: multiselect, aplikasi elevated, dialog non-Windows.
+- Multiselect: bila dialog Open asal mengizinkan beberapa file (dibaca lewat UI Automation pada tampilan file), picker pendamping juga mengizinkan Ctrl-click sampai 64 file dan mengisi path berkutip ke kotak nama file. Jika tidak terbaca, tetap satu file. Tes CI memakai dialog Windows asli; aplikasi nyata (Firefox, Chrome, Edge, Office) belum diuji di desktop.
+
+- File picker: dialog dikenali dari strukturnya (judul apa pun atau bahasa apa pun), nama awal dan filter mengikuti dialog asal, picker muncul di atas dialog asal, ada Back, kolom ukuran dan tanggal, serta urutan. Konfirmasi akhir tetap di aplikasi asal. Belum: aplikasi elevated, dialog non-Windows.
 - Administration: monitor real-time, detail dan aksi Services, Task Scheduler, Firewall, Credential Manager (tanpa membaca kata sandi) dan hub Computer Management. Rinciannya di roadmap bagian P2.
 - P3 belum dikerjakan.
 - Cek cepat di Linux tanpa Actions: `cargo check --workspace --exclude plugin-launcher --all-targets` untuk `x86_64-pc-windows-msvc` dengan `-Zbuild-std`. Test tetap harus di CI Windows.

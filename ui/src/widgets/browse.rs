@@ -1,4 +1,4 @@
-//! Single-file browser for callers that already dispatch Browse to a dedicated thread.
+//! Compact browser for callers that already dispatch Browse to a dedicated thread.
 use crate::{
     core::App, frame::{Button, Cx, Frame, Id, Mods}, gfx::{Align, Canvas, Rect},
     window::{Options, post, run},
@@ -37,6 +37,8 @@ pub struct Assist {
     pub filter: Option<CompatFilter>,
     /// The original dialog's left, top, right and bottom, in screen pixels.
     pub over: Option<[i32; 4]>,
+    /// The original Open dialog takes several files.
+    pub multiple: bool,
 }
 
 /// Assisted selection leaves the caller responsible for validation and confirmation.
@@ -66,7 +68,8 @@ struct Browser {
 impl Browser {
     fn finish(&mut self, choice: Choice, cx: &mut Cx) {
         if let Choice::Open(paths) = &choice {
-            if paths.len() != 1 || !paths[0].is_file() {
+            let multiple = self.assist.as_ref().is_some_and(|a| a.multiple);
+            if !acceptable(paths, multiple) {
                 cx.toast("Choose an existing file.", None);
                 return;
             }
@@ -74,6 +77,11 @@ impl Browser {
         let _ = self.send.send(choice);
         cx.close_window();
     }
+}
+
+/// Existing files only, and one unless the caller takes several.
+fn acceptable(paths: &[PathBuf], multiple: bool) -> bool {
+    !paths.is_empty() && (multiple || paths.len() == 1) && paths.iter().all(|p| p.is_file())
 }
 
 impl App for Browser {
@@ -91,7 +99,7 @@ impl App for Browser {
                 let dir = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
                 let mut groups: Vec<CompatFilter> = a.filter.clone().into_iter().collect();
                 groups.push(CompatFilter { label: "All files".into(), extensions: vec![] });
-                Picker::compatibility(a.mode, &dir, a.suggested.as_deref(), &format!("{action} for {}", a.app), groups, 0, "", false, cx)
+                Picker::compatibility(a.mode, &dir, a.suggested.as_deref(), &format!("{action} for {}", a.app), groups, 0, "", a.multiple, cx)
             } else { Picker::open_filtered(None, self.title, self.label, self.extensions, cx) });
             cx.invalidate();
         }
@@ -114,4 +122,16 @@ impl App for Browser {
     fn text(&mut self,v:&str,cx:&mut Cx){if let Some(p)=&mut self.picker{p.text(v,cx);}}
     fn wheel(&mut self,_:Option<Id>,_:f32,dy:f32,_:Mods,cx:&mut Cx){if let Some(p)=&mut self.picker{p.wheel(dy,cx);}}
     fn wake(&mut self,cx:&mut Cx){if let Some(p)=&mut self.picker{p.poll(cx);}}
+}
+
+#[cfg(test)]
+#[test]
+fn several_files_only_when_the_caller_takes_them() {
+    let file = std::env::current_exe().unwrap();
+    let two = [file.clone(), file.clone()];
+    assert!(acceptable(&two[..1], false));
+    assert!(!acceptable(&two, false));
+    assert!(acceptable(&two, true));
+    assert!(!acceptable(&[], true));
+    assert!(!acceptable(&[file, PathBuf::from(r"C:\wr-missing-file")], true));
 }

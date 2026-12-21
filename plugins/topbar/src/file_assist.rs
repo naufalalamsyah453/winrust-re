@@ -1,12 +1,14 @@
 //! Optional companion for standard Open/Save dialogs. Never submits the host
-//! dialog. The normal-user helper reads only the file name and file type boxes,
-//! and sends back one path.
-use std::{path::PathBuf, sync::atomic::{AtomicBool, Ordering::Relaxed}};
+//! dialog. The normal-user helper reads only the file name box, the file type
+//! box and whether the file view takes several files, and sends back the chosen
+//! path or paths.
+use std::{ffi::{OsStr,OsString}, os::windows::ffi::OsStrExt, path::PathBuf, sync::atomic::{AtomicBool, Ordering::Relaxed}};
 use windows_sys::Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::*};
 use winrust_common::{reg, proc};
 use winrust_ui::widgets::{browse,picker::{Mode,Choice,CompatFilter}};
 
 const PREF:&str="AssistFileDialogs";
+const MAX_FIELD:usize=32_000;
 static ENABLED:AtomicBool=AtomicBool::new(false);
 static ACTIVE:AtomicBool=AtomicBool::new(false);
 thread_local! { static LAST:std::cell::Cell<Option<Target>>=const { std::cell::Cell::new(None) }; }
@@ -168,6 +170,55 @@ fn suggested_name(text:&str)->Option<PathBuf>{
         .then(||PathBuf::from(name))
 }
 
+/// Whether the dialog's file view takes several files. Anything that cannot be
+/// read means one file.
+fn allows_multiple(dialog:HWND)->bool{
+    use windows::Win32::{Foundation::HWND as ComHwnd,System::{Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_MULTITHREADED},Variant::VARIANT},UI::Accessibility::*};
+    use windows::core::BSTR;
+    let query=||->windows::core::Result<bool>{unsafe{
+        let automation:IUIAutomation=CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)?;
+        let root=automation.ElementFromHandle(ComHwnd(dialog as _))?;
+        let items=automation.CreatePropertyCondition(UIA_ClassNamePropertyId,&VARIANT::from(BSTR::from("UIItemsView")))?;
+        let view=root.FindFirst(TreeScope_Descendants,&items)?;
+        let selection:IUIAutomationSelectionPattern=view.GetCurrentPatternAs(UIA_SelectionPatternId)?;
+        Ok(selection.CurrentCanSelectMultiple()?.as_bool())
+    }};
+    unsafe{
+        if CoInitializeEx(None,COINIT_MULTITHREADED).is_err(){return false}
+        let answer=query().unwrap_or(false);
+        CoUninitialize();
+        answer
+    }
+}
+
+/// What goes into the file name box: one path as it is, several quoted, the way
+/// the Windows dialog writes its own multiple selection.
+fn field_text(paths:&[PathBuf])->Option<OsString>{
+    if paths.is_empty() || paths.iter().any(|p|!p.is_absolute()){return None}
+    if let [only]=paths{return Some(only.clone().into_os_string())}
+    let mut out=OsString::new();
+    for (n,path) in paths.iter().enumerate(){
+        if path.as_os_str().to_string_lossy().contains('"'){return None}
+        out.push(if n==0{"\""}else{" \""});
+        out.push(path);
+        out.push("\"");
+    }
+    (out.encode_wide().count()<MAX_FIELD).then_some(out)
+}
+
+/// Writes the box and, for a list, reads it back: a cut-off list must not pass
+/// for the whole selection.
+unsafe fn fill(field:HWND,text:&OsStr,several:bool)->bool{
+    let wide=winrust_common::wide_os(text);
+    let mut result=0usize;
+    if unsafe{SendMessageTimeoutW(field,WM_SETTEXT,0,wide.as_ptr() as isize,SMTO_ABORTIFHUNG|SMTO_BLOCK,750,&mut result)}==0 || result==0{return false}
+    if !several{return true}
+    let mut back=vec![0u16;wide.len()+1];
+    let mut n=0usize;
+    if unsafe{SendMessageTimeoutW(field,WM_GETTEXT,back.len(),back.as_mut_ptr() as isize,SMTO_ABORTIFHUNG|SMTO_BLOCK,750,&mut n)}==0{return false}
+    back.get(..n)==wide.get(..wide.len()-1)
+}
+
 pub fn tick(){
     if !enabled() || ACTIVE.load(Relaxed){return}
     let fg=unsafe{GetForegroundWindow()};
@@ -201,21 +252,28 @@ pub fn assist(){
     let suggested=(t.mode==Mode::Save).then(||unsafe{window_text(t.field as HWND)}).and_then(|text|suggested_name(&text));
     let mut rect:RECT=unsafe{std::mem::zeroed()};
     let over=(unsafe{GetWindowRect(dialog,&mut rect)}!=0).then_some([rect.left,rect.top,rect.right,rect.bottom]);
-    let path=match browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over}){
-        Choice::Open(mut paths) if t.mode==Mode::Open && paths.len()==1=>paths.remove(0),
-        Choice::Folder(path) if t.mode==Mode::Folder=>path,
-        Choice::Save(path) if t.mode==Mode::Save=>path,
+    let multiple=t.mode==Mode::Open && allows_multiple(dialog);
+    let paths=match browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over,multiple}){
+        Choice::Open(paths) if t.mode==Mode::Open && (multiple || paths.len()==1)=>paths,
+        Choice::Folder(path) if t.mode==Mode::Folder=>vec![path],
+        Choice::Save(path) if t.mode==Mode::Save=>vec![path],
         _=>return
     };
-    let wide=winrust_common::wide_os(&path);
-    if !path.is_absolute() || reg::get_dword(&key(),PREF)!=Some(1){return}
+    let Some(text)=field_text(&paths) else{
+        unsafe{notify(dialog,"The selection is too long for this dialog. Choose fewer files.")};
+        return
+    };
+    if reg::get_dword(&key(),PREF)!=Some(1){return}
     unsafe{
         if identify(dialog)!=Some(t){return}
-        let mut result=0usize;
-        if SendMessageTimeoutW(t.field as HWND,WM_SETTEXT,0,wide.as_ptr() as isize,SMTO_ABORTIFHUNG|SMTO_BLOCK,750,&mut result)==0 || result==0{
-            MessageBoxW(dialog,winrust_common::wide("This application did not accept the path. Use its original dialog.").as_ptr(),winrust_common::wide("WinRust Explorer").as_ptr(),MB_OK|MB_ICONINFORMATION);
+        if !fill(t.field as HWND,&text,paths.len()>1){
+            notify(dialog,"This application did not accept the selection. Use its original dialog.");
         }
     }
+}
+
+unsafe fn notify(dialog:HWND,message:&str){
+    unsafe{MessageBoxW(dialog,winrust_common::wide(message).as_ptr(),winrust_common::wide("WinRust Explorer").as_ptr(),MB_OK|MB_ICONINFORMATION)};
 }
 
 #[cfg(test)]
@@ -242,6 +300,16 @@ mod tests{
         assert_eq!(resolve_mode("Run",FieldKind::Open,false),None);
         assert_eq!(resolve_mode("Save As",FieldKind::Open,false),Some(Mode::Save));
     }
+    #[test]fn several_paths_are_quoted_and_bounded(){
+        let a=PathBuf::from(r"C:\d\a b.txt");
+        let b=PathBuf::from(r"C:\d\é.txt");
+        assert_eq!(field_text(std::slice::from_ref(&a)),Some(a.clone().into_os_string()));
+        assert_eq!(field_text(&[a.clone(),b]),Some(OsString::from(r#""C:\d\a b.txt" "C:\d\é.txt""#)));
+        assert_eq!(field_text(&[]),None);
+        assert_eq!(field_text(&[a.clone(),PathBuf::from("relative.txt")]),None);
+        let long=PathBuf::from(format!(r"C:\{}","x".repeat(MAX_FIELD)));
+        assert_eq!(field_text(&[a,long]),None);
+    }
     #[test]fn type_and_name_boxes_are_parsed_strictly(){
         assert_eq!(parse_filter("Images (*.PNG;*.jpg)").unwrap().extensions,["png","jpg"]);
         assert_eq!(parse_filter("All files (*.*)"),None);
@@ -261,8 +329,8 @@ mod windows_dialogs{
     use std::time::{Duration,Instant};
     use windows::core::{PCWSTR,w};
     use windows::Win32::{
-        System::Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_APARTMENTTHREADED},
-        UI::Shell::{Common::COMDLG_FILTERSPEC,FileOpenDialog,FileSaveDialog,IFileDialog},
+        System::Com::{CoCreateInstance,CoInitializeEx,CoTaskMemFree,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_APARTMENTTHREADED,COINIT_MULTITHREADED},
+        UI::Shell::{Common::COMDLG_FILTERSPEC,FileOpenDialog,FileSaveDialog,IFileDialog,IFileOpenDialog,FOS_ALLOWMULTISELECT,SIGDN_FILESYSPATH},
     };
 
     unsafe extern "system" fn find_dialog(h:HWND,data:isize)->i32{
@@ -323,6 +391,75 @@ mod windows_dialogs{
             assert!(name==Some(PathBuf::from("contoh.png"))||name==Some(PathBuf::from("contoh")),"name {name:?}\n{}",tree.1);
         }
         assert_eq!(parse_filter(&filter).map(|f|f.extensions),Some(vec!["png".into(),"jpg".into()]),"filter {filter:?}\n{}",tree.1);
+    }
+    /// Fills a real Open dialog with two files and presses Open, then asks
+    /// Windows what was picked.
+    fn pick_two(multiple:bool){
+        let dir=std::env::temp_dir().join(format!("wr-assist-{}-{multiple}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files=vec![dir.join("one file.txt"),dir.join("two.txt")];
+        for f in &files{std::fs::write(f,b"x").unwrap();}
+        let shown=std::thread::spawn(move||unsafe{
+            CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();
+            let picked={
+                let dialog:IFileOpenDialog=CoCreateInstance(&FileOpenDialog,None,CLSCTX_INPROC_SERVER).unwrap();
+                if multiple{
+                    let options=dialog.GetOptions().unwrap();
+                    dialog.SetOptions(options|FOS_ALLOWMULTISELECT).unwrap();
+                }
+                dialog.Show(None).ok().map(|()|{
+                    let items=dialog.GetResults().unwrap();
+                    (0..items.GetCount().unwrap()).map(|i|{
+                        let name=items.GetItemAt(i).unwrap().GetDisplayName(SIGDN_FILESYSPATH).unwrap();
+                        let path=name.to_string().unwrap();
+                        CoTaskMemFree(Some(name.0 as *const _));
+                        path
+                    }).collect::<Vec<_>>()
+                })
+            };
+            CoUninitialize();
+            picked
+        });
+        let start=Instant::now();
+        let mut dialog=0isize;
+        let mut field=None;
+        let mut answer=false;
+        while start.elapsed()<Duration::from_secs(30){
+            std::thread::sleep(Duration::from_millis(200));
+            dialog=0;
+            unsafe{EnumWindows(Some(find_dialog),&mut dialog as *mut isize as isize)};
+            if dialog==0{continue}
+            field=unsafe{identify_window(dialog as HWND)}.map(|f|f.0);
+            answer=allows_multiple(dialog as HWND);
+            // The file view is built a moment after the window appears.
+            if field.is_some() && (answer==multiple && multiple || start.elapsed()>Duration::from_secs(5)){break}
+        }
+        let filled=field.is_some_and(|f|unsafe{fill(f as HWND,&field_text(&files).unwrap(),true)});
+        let press=if multiple && answer && filled{IDOK}else{IDCANCEL};
+        unsafe{PostMessageW(dialog as HWND,WM_COMMAND,press as usize,0)};
+        let waited=Instant::now();
+        while !shown.is_finished(){
+            if waited.elapsed()>Duration::from_secs(10){unsafe{PostMessageW(dialog as HWND,WM_CLOSE,0,0)};}
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let picked=shown.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(answer,multiple,"selection mode");
+        if multiple{
+            assert!(filled,"the name box did not keep the list");
+            let mut names:Vec<_>=picked.expect("the dialog was cancelled").iter()
+                .map(|p|p.rsplit('\\').next().unwrap().to_owned()).collect();
+            names.sort();
+            assert_eq!(names,["one file.txt","two.txt"]);
+        }
+    }
+    #[test]
+    fn several_files_reach_only_a_multiselect_dialog(){
+        if std::env::var_os("GITHUB_ACTIONS").is_none(){return}
+        unsafe{CoInitializeEx(None,COINIT_MULTITHREADED).ok().unwrap()};
+        pick_two(false);
+        pick_two(true);
+        unsafe{CoUninitialize()};
     }
     #[test]
     fn open_and_save_are_recognized_without_a_known_title(){
