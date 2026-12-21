@@ -21,12 +21,14 @@ SUDAH ADA DI PR #4
 - Administration → Firewall menampilkan profil Domain, Private dan Public. Perubahan memerlukan administrator dan konfirmasi. Jika status lokal dan efektif berbeda, gunakan konsol Windows. Tes CI menyimulasikan penyedia firewall.
 - Firewall → New port rule / Edit port rule untuk aturan lokal nonaktif dengan hingga 16 port atau rentang TCP/UDP, pilihan beberapa profil dan satu program .exe melalui picker WinRust atau semua program. Alamat lokal dan remote mendukung hingga delapan IPv4/IPv6 atau subnet per sisi, LocalSubnet, atau Any. Isi layanan dengan nama pendek terpasang atau Any. Tinjau sebelum menyimpan. Aktivasi terpisah. Aturan kompleks tetap lewat konsol Windows.
 
+- v0.8.38 melengkapi P2 dengan editor tugas harian WinRust nonaktif, editor kredensial generik pengguna saat ini, serta laju disk dan jaringan per proses di Resources dengan hak administrator. Lihat README untuk batas fitur. Cek rilis dan CI main sebelum menyebutnya terbit.
+
 Tes dialog CI memakai proses terpisah untuk Open, Save dan pemilihan tunggal/jamak. Batas per skenario 60 detik. Perbaikan tes multiselect lolos pada 18b0521. Periksa hasil CI HEAD sebelum menghitung progres.
 
 KERJAKAN BERIKUTNYA (urut)
-1. P2: membuat dan mengedit scheduled task dan credential; network dan disk per proses.
+1. Setelah v0.8.38 terbit, mulai P3 dari main. Periksa CI dan tag sebelum memilih versi berikutnya.
 2. Sisa P1: aplikasi elevated, dialog non-Windows, lokasi jaringan dan virtual.
-3. P3: plugin API dan theme engine; media dan arsip; font viewer dan editor gambar ringan.
+3. Rincian P3: plugin API dan theme engine; media dan arsip; font viewer dan editor gambar ringan.
 Untuk aksi yang mengubah sistem: tampilkan target dan dampak, minta konfirmasi, baca ulang hasilnya, jangan simpan atau catat rahasia, dan pertahankan jalan ke konsol Windows.
 
 ATURAN
@@ -46,7 +48,7 @@ CEK KOMPILASI DI LINUX (opsional, bukan pengganti CI)
   __CARGO_TESTS_ONLY_SRC_ROOT=/tmp/rustlib RUSTC_BOOTSTRAP=1 cargo check --workspace --exclude plugin-launcher --all-targets --target x86_64-pc-windows-msvc -Zbuild-std -Zbuild-std-features=panic-unwind --ignore-rust-version
 ```
 
-## Batch terbaru di PR #4 (21 Desember 2026, setelah 7638c0d)
+## Arsip perkembangan PR #4 (21 Desember 2026, setelah 7638c0d)
 
 Bagian ini menggantikan catatan di bawah bila berbeda.
 

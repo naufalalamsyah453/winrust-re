@@ -1,5 +1,6 @@
 //! Live, read-only sampling for the Resources and Performance views. Native
 //! counters only: no child process, so a two second refresh stays cheap.
+mod trace;
 use std::{collections::{HashMap, VecDeque}, mem::{size_of, zeroed}, time::Instant};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME},
@@ -38,7 +39,7 @@ impl PerformanceLog {
 #[derive(Clone, Copy, Default)]
 struct Usage { created: u64, cpu: u64, io: u64 }
 
-pub struct Process { pub pid: u32, pub name: String, pub cpu: Option<f64>, pub memory: u64, pub io: Option<f64> }
+pub struct Process { pub pid: u32, pub name: String, pub cpu: Option<f64>, pub memory: u64, pub io: Option<f64>, pub disk: Option<f64>, pub net: Option<f64> }
 
 #[derive(Clone, Copy, Default)]
 pub struct Totals {
@@ -57,6 +58,7 @@ pub struct Totals {
 #[derive(Default)]
 pub struct Monitor {
     pub log: PerformanceLog,
+    session: Option<trace::Session>,
     previous: HashMap<u32, Usage>,
     system: Option<(u64, u64)>,
     network: Option<(u64, u64)>,
@@ -132,6 +134,11 @@ impl Monitor {
         *self = Self { log, ..Self::default() };
     }
 
+    pub fn stop_trace(&mut self) { self.session=None; }
+    pub fn start_trace(&mut self)->bool {
+        self.session=trace::Session::start();
+        self.session.is_some()
+    }
     pub fn sample(&mut self) {
         let seconds = self.at.map_or(0.0, |t| t.elapsed().as_secs_f64());
         self.at = Some(Instant::now());
@@ -148,9 +155,10 @@ impl Monitor {
         };
         self.system = system;
 
+        let rates=self.session.as_mut().and_then(trace::Session::sample);
         let mut next = HashMap::new();
         self.processes = winrust_common::proc::list().into_iter().map(|(pid, name)| {
-            let mut row = Process { pid, name, cpu: None, memory: 0, io: None };
+            let mut row = Process { pid, name, cpu: None, memory: 0, io: None, disk: None, net: None };
             if let Some((usage, memory)) = process_usage(pid) {
                 row.memory = memory;
                 // A reused process id has another creation time: no rate for it yet.
@@ -158,6 +166,10 @@ impl Monitor {
                     if elapsed > 0 {
                         row.cpu = Some(percent(usage.cpu.saturating_sub(before.cpu), elapsed));
                         row.io = Some(rate(usage.io, before.io, seconds));
+                        if let Some((disk,network))=&rates {
+                            row.disk=disk.as_ref().map(|m|rate(m.get(&pid).copied().unwrap_or(0),0,seconds));
+                            row.net=Some(rate(network.get(&pid).copied().unwrap_or(0),0,seconds));
+                        }
                     }
                 }
                 next.insert(pid, usage);

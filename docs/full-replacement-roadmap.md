@@ -1366,7 +1366,7 @@ Run one CI at a time; preserve the acceptance matrix below.
 - [ ] Still not covered: elevated applications, custom non-Windows dialogs, network and virtual locations. The original dialog keeps the final confirmation.
 - [ ] Desktop checks after release. Try Win+R with and without Search installed, run dxdiag from Start, request an export with /t, and compare with a same-named executable outside Windows. Confirm that DxDiag needs Settings. Try Firefox file upload, Save Image As, Chrome, Edge and a classic Win32 Open dialog. In Rust Explorer (List and Icons) and in a multiselect picker, drag a box over files, past the top and bottom edges, with Ctrl and Shift, and cancel with Escape; dragging a file by its name must still move it. Select several files in a multiple upload and confirm that all arrive; check that a single-file upload still allows only one. Test cancellation, switching tabs, closing the original window and turning assistance off. Custom dialogs, elevated targets, virtual locations and unsupported languages may keep the native workflow. No universal replacement claim.
 
-## P2 — administration (in development)
+## P2 — administration (v0.8.38)
 
 Settings → About → Administration, or `rust-settings.exe --administration [tab 0–6]`. Lists are local queries on a worker with filter, paging, copy and F5. Click a row for its properties. A change needs an action button and then a second confirm button; the object is read again afterwards. Selected names reach PowerShell only through an environment variable and must match exactly one object. When not elevated, Services, Tasks and Firewall offer a relaunch through Windows UAC.
 
@@ -1380,7 +1380,12 @@ Settings → About → Administration, or `rust-settings.exe --administration [t
 - [x] Performance exports up to 1,800 recent aggregate samples from both live tabs to a new local CSV via the WinRust picker. No process names or persistent background recording. Unavailable network rates are blank.
 - [x] Firewall profile switches for Domain, Private and Public. Review one local change as administrator, reject mismatched or stale state and verify local and effective settings. CI uses a simulated provider.
 - [x] Create and edit disabled local TCP/UDP rules with up to 16 non-overlapping ports or ranges and one or more profiles. Select one executable with the WinRust picker or apply to any program. Limit traffic to an installed service by short name. Each side accepts Any, LocalSubnet or up to eight IPv4/IPv6 addresses or networks. Other Windows address keywords and address ranges stay in the Windows console. Review before saving, verify the local result and enable separately. The CI provider is simulated.
-- [ ] Creating or editing tasks and credentials, per process network and disk.
+- [x] Create and edit disabled WinRust daily tasks for the signed-in account. One local .exe, local HH:mm, limited interactive token, no arguments. Check owner, action, trigger and previous values before editing. Use Windows for other schedules.
+- [x] Create or edit current-user generic credentials. A replacement password is required for an edit. Target collisions and changed revisions are rejected. The secret stays out of command lines, display strings, logs and list copies. Domain and certificate changes stay in Windows.
+- [x] Resources uses a real-time system trace in elevated sessions for disk read/write and TCP/UDP send/receive rates per process. Disk attribution uses issuing thread IDs stable across two samples. Missing threads, lost events and delayed delivery can affect estimates. Pausing or leaving Resources stops tracing.
+
+Desktop acceptance is tracked separately from the CI completion criteria.
+
 - [ ] Desktop checks: standard user and administrator, refused UAC, localized Windows, denied access, mixed DPI, keyboard, install and uninstall with Settings.
 
 ## P3 — ecosystem (after v0.8.36)

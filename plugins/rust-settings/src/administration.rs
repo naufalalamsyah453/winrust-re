@@ -10,6 +10,8 @@ use winrust_ui::widgets::picker::{Picker, Choice};
 use winrust_common::guarded_save::SaveTarget;
 
 mod firewall;
+mod records;
+const RECORD: Id = 16;
 const RULE: Id = 15;
 const STARTUP: Id = 13;
 const EXPORT: Id = 14;
@@ -33,7 +35,7 @@ const ROW_FIRST: Id = 200;
 
 /// What a worker brings back: a list, or one object's properties after a
 /// change (its error, if the change failed).
-enum Reply { Rule(Result<Entry, String>), Startup(Result<StartupReview, String>), Saved(Result<(), String>), List(Snapshot), Detail(Option<String>, Snapshot) }
+enum Reply { Written(Result<Entry, String>), Startup(Result<StartupReview, String>), Saved(Result<(), String>), List(Snapshot), Detail(Option<String>, Snapshot) }
 
 #[derive(Default)]
 struct Detail { key: String, name: String, rows: Vec<Entry>, page: usize, confirm: Option<Action>, startup: Option<StartupReview> }
@@ -49,6 +51,7 @@ struct Admin {
     picker: Option<Picker>,
     saving: bool,
     editor: Option<firewall::Editor>,
+    form: Option<records::Form>,
     monitor: Monitor,
     paused: bool,
     hwnd: isize,
@@ -67,8 +70,9 @@ fn live_rows(tab: Tab, m: &Monitor) -> Vec<Entry> {
     if tab == Tab::Resources {
         return m.processes.iter().map(|p| row(
             format!("{} ({})", p.name, p.pid),
-            format!("{} · {:.1} MiB", p.cpu.map_or("—".into(), |c| format!("{c:.1}%")), mib(p.memory)),
-            p.io.map_or("—".into(), bytes_rate),
+            format!("{} · {:.1} MiB · {}",p.cpu.map_or("—".into(),|c|format!("{c:.1}%")),
+                mib(p.memory),p.io.map_or("—".into(),bytes_rate)),
+            format!("{} / {}",p.disk.map_or("—".into(),bytes_rate),p.net.map_or("—".into(),bytes_rate)),
         )).collect();
     }
     let t = &m.totals;
@@ -110,7 +114,7 @@ fn open_elevated(tab: Tab) -> bool {
 impl Admin {
     fn new(tab: Tab) -> Self {
         Self { tab, page: 0, data: vec![], query: String::new(), status: String::new(), rx: None, detail: None,
-            picker: None, saving: false, editor: None, monitor: Monitor::default(), paused: false, hwnd: 0, elevated: false }
+            picker: None, saving: false, editor: None, form: None, monitor: Monitor::default(), paused: false, hwnd: 0, elevated: false }
     }
     /// Start a worker. A newer one simply replaces the receiver, so a late
     /// answer of an abandoned page is dropped.
@@ -125,6 +129,17 @@ impl Admin {
             Err(_) => self.status = "Unable to start the request.".into(),
         }
     }
+    fn start_live(&mut self,cx:&mut Cx) {
+        self.monitor.restart();
+        self.status=if self.tab==Tab::Resources {
+            if !self.elevated { "Run as administrator for disk and network rates. A dash means unavailable." }
+            else if self.monitor.start_trace() { "Disk and network totals per second. Short-lived threads may be missed." }
+            else { "Windows tracing unavailable. Disk and network rates are hidden." }
+        } else { "Live: updates every 2 seconds." }.into();
+        self.monitor.sample();
+        self.data=live_rows(self.tab,&self.monitor);
+        cx.wake_in(INTERVAL);
+    }
     fn refresh(&mut self, cx: &mut Cx) {
         self.page = 0;
         self.detail = None;
@@ -132,11 +147,7 @@ impl Admin {
         if tab.live() {
             self.rx = None;
             self.paused = false;
-            self.monitor.restart();
-            self.monitor.sample();
-            self.data = live_rows(tab, &self.monitor);
-            self.status = "Live: updates every 2 seconds.".into();
-            cx.wake_in(INTERVAL);
+            self.start_live(cx);
             return;
         }
         self.data.clear();
@@ -146,6 +157,7 @@ impl Admin {
     fn switch(&mut self, tab: Tab, cx: &mut Cx) {
         // A change in flight must report its outcome before the page moves on.
         if self.detail.is_some() && self.rx.is_some() { return }
+        self.monitor.stop_trace();
         self.tab = tab;
         self.query.clear();
         self.refresh(cx);
@@ -189,6 +201,14 @@ impl Admin {
         self.work(move || Reply::Startup(review_startup(&key, &name)));
     }
     fn picker_choice(&mut self, choice: Choice, cx: &mut Cx) {
+        if let Some(form) = &mut self.form {
+            if let Choice::Open(paths) = choice {
+                if !form.choose(&paths) { cx.toast("Choose a local .exe file.",None); return }
+            }
+            self.picker=None;
+            cx.invalidate();
+            return
+        }
         if let Some(editor) = &mut self.editor {
             if let Choice::Open(paths) = choice {
                 if let Err(e) = editor.choose_program(&paths) { cx.toast(e, None); return }
@@ -245,7 +265,7 @@ impl Admin {
     }
     fn finish(&mut self, reply: Reply) {
         match reply {
-            Reply::Rule(result) => {
+            Reply::Written(result) => {
                 self.saving = false;
                 match result {
                     Err(e) => {
@@ -254,8 +274,9 @@ impl Admin {
                     }
                     Ok([_, name, _, key]) => {
                         self.detail = Some(Detail { key: key.clone(), name, ..Detail::default() });
-                        self.status = "Saved disabled. Reading effective settings…".into();
-                        self.work(move || Reply::Detail(Some(String::new()), ops::detail(Tab::Firewall, &key)));
+                        self.status = "Saved. Reading current properties…".into();
+                        let tab = self.tab;
+                        self.work(move || Reply::Detail(Some(String::new()), ops::detail(tab, &key)));
                     }
                 }
             }
@@ -273,7 +294,7 @@ impl Admin {
             }
             Reply::List(Ok(rows)) => {
                 self.status = match self.tab {
-                    Tab::Credentials => "Names only. WinRust does not read passwords.".into(),
+                    Tab::Credentials => "Existing passwords stay hidden. Use New credential to add a generic entry.".into(),
                     _ if rows.len() >= 4096 => "First 4,096 entries. Use Windows for the complete list.".into(),
                     Tab::Performance | Tab::Resources => String::new(),
                     _ => "Snapshot. Click a row to open it, F5 to refresh.".into(),
@@ -393,6 +414,7 @@ impl App for Admin {
             p.draw(c, f, Rect::new(12.0, 46.0, w - 24.0, h - 58.0));
             return
         }
+        if let Some(form) = &self.form { form.draw(c,f); return }
         if let Some(editor) = &self.editor { editor.draw(c, f); return }
         let tw = (w - 40.0) / Tab::ALL.len() as f32;
         for (i, t) in Tab::ALL.iter().enumerate() {
@@ -442,6 +464,10 @@ impl App for Admin {
                     button(c, f, ACTION_FIRST + i as Id, Rect::new(x, foot, 110.0, 32.0), a.label(), Kind::Quiet);
                     x += 118.0;
                 }
+                if self.tab == Tab::Tasks || self.tab == Tab::Credentials {
+                    button(c,f,RECORD,Rect::new(x,foot,125.,32.),"Edit",Kind::Quiet);
+                    x += 130.;
+                }
                 if self.tab == Tab::Firewall && self.elevated && d.key.starts_with("rule:") {
                     button(c, f, RULE, Rect::new(x, foot, 145., 32.), "Edit port rule", Kind::Quiet);
                 }
@@ -470,7 +496,8 @@ impl App for Admin {
             self.graph(c, graph);
             table = Rect::new(20.0, 280.0, w - 40.0, h - 381.0);
         }
-        self.table(c, f, table, self.tab.columns(), [0.47, 0.25, 0.28], &rows, self.page, true);
+        let widths=if self.tab==Tab::Resources {[0.35,0.37,0.28]} else {[0.47,0.25,0.28]};
+        self.table(c, f, table, self.tab.columns(), widths, &rows, self.page, true);
         button(c, f, REFRESH, Rect::new(20.0, foot, 100.0, 32.0), "Refresh", Kind::Quiet);
         if !rows.is_empty() { button(c, f, COPY, Rect::new(128.0, foot, 126.0, 32.0), "Copy filtered", Kind::Quiet); }
         if self.page > 0 { button(c, f, PREV, Rect::new(270.0, foot, 92.0, 32.0), "Previous", Kind::Quiet); }
@@ -480,9 +507,15 @@ impl App for Admin {
             c.text_fit(&format!("{} / {}", self.page + 1, rows.len().div_ceil(PAGE).max(1)), Rect::new(370.0, foot, 90.0, 32.0), look::BODY, look::T2, Align::Center);
         }
         if (self.page + 1) * PAGE < rows.len() { button(c, f, NEXT, Rect::new(465.0, foot, 76.0, 32.0), "Next", Kind::Quiet); }
+        if matches!(self.tab,Tab::Tasks|Tab::Credentials) && self.rx.is_none() {
+            button(c,f,RECORD,Rect::new(550.,foot,170.,32.),if self.tab==Tab::Tasks {"New daily task"} else {"New credential"},Kind::Quiet);
+        }
         if self.tab == Tab::Firewall && self.rx.is_none() {
             button(c, f, if self.elevated { RULE } else { ELEVATE }, Rect::new(550., foot, 166., 32.),
                 if self.elevated { "New port rule" } else { "Run as administrator" }, Kind::Quiet);
+        }
+        if self.tab==Tab::Resources && !self.elevated {
+            button(c,f,ELEVATE,Rect::new(646.,foot,145.,32.),"Administrator",Kind::Quiet);
         }
         if self.tab.live() { button(c, f, PAUSE, Rect::new(549.0, foot, 92.0, 32.0), if self.paused { "Resume" } else { "Pause" }, Kind::Quiet); }
         button(c, f, CONSOLE, Rect::new(w - 208.0, foot, 188.0, 32.0), "Open in Windows", Kind::Accent);
@@ -493,6 +526,17 @@ impl App for Admin {
             return
         }
         if b != Button::Left || self.saving { return }
+        if let Some(form)=&mut self.form {
+            if id==CANCEL { self.form=None; }
+            else if form.click(id,cx,&mut self.picker) {
+                let request=self.form.take().unwrap();
+                self.status="Saving and verifying…".into();
+                self.work(move|| Reply::Written(request.save()));
+                self.saving=self.rx.is_some();
+            }
+            cx.invalidate();
+            return
+        }
         if let Some(editor) = &mut self.editor {
             if id == CANCEL { self.editor = None; }
             else if id == firewall::PROGRAM && editor.can_browse() {
@@ -502,7 +546,7 @@ impl App for Admin {
             else if let Some(data) = editor.click(id, cx) {
                 self.editor = None;
                 self.status = "Saving disabled rule…".into();
-                self.work(move || Reply::Rule(firewall::write(data)));
+                self.work(move || Reply::Written(firewall::write(data)));
                 self.saving = self.rx.is_some();
             }
             cx.invalidate();
@@ -511,6 +555,12 @@ impl App for Admin {
         if self.detail.as_ref().is_some_and(|d| d.confirm.is_some() || d.startup.is_some())
             && !matches!(id, CONFIRM | CANCEL) { return }
         match id {
+            RECORD if matches!(self.tab, Tab::Tasks|Tab::Credentials) && self.rx.is_none() => {
+                match records::Form::new(self.tab,self.detail.as_ref()) {
+                    Ok(form)=>self.form=Some(form),
+                    Err(e)=>{self.status=e.into(); cx.toast(e,None);}
+                }
+            }
             RULE if self.tab == Tab::Firewall && self.elevated && self.rx.is_none() => {
                 self.editor = match &self.detail {
                     Some(d) => firewall::Editor::load(&d.key, &d.rows),
@@ -554,13 +604,8 @@ impl App for Admin {
             NEXT => self.advance(true),
             PAUSE => {
                 self.paused = !self.paused;
-                if self.paused { self.status = "Paused.".into(); }
-                else {
-                    self.monitor.restart();
-                    self.monitor.sample();
-                    self.status = "Live: updates every 2 seconds.".into();
-                    cx.wake_in(INTERVAL);
-                }
+                if self.paused { self.monitor.stop_trace(); self.status = "Paused.".into(); }
+                else { self.start_live(cx); }
             }
             ELEVATE => if !open_elevated(self.tab) { cx.toast("Not started. The prompt was cancelled or refused.", None); },
             CONSOLE => if !open_console(self.tab) { cx.toast("Windows could not open this console.", None); },
@@ -571,6 +616,7 @@ impl App for Admin {
     }
     fn text(&mut self, v: &str, cx: &mut Cx) {
         if let Some(p) = &mut self.picker { p.text(v, cx); return }
+        if let Some(form)=&mut self.form {form.text(v);cx.invalidate();return}
         if let Some(editor) = &mut self.editor { editor.text(v); cx.invalidate(); return }
         if self.detail.is_some() || self.saving { return }
         self.query.extend(v.chars().filter(|c| !c.is_control()).take(100usize.saturating_sub(self.query.chars().count())));
@@ -584,6 +630,11 @@ impl App for Admin {
             return used
         }
         if self.saving { return true }
+        if let Some(form)=&mut self.form {
+            if form.key(vk) {self.form=None;}
+            cx.invalidate();
+            return true
+        }
         if let Some(editor) = &mut self.editor {
             if editor.key(vk) { self.editor = None; }
             cx.invalidate();
@@ -610,10 +661,11 @@ impl App for Admin {
     fn release(&mut self,id:Id,_:&mut Cx){if let Some(p)=&mut self.picker{p.release(id);}}
     fn close(&mut self, cx: &mut Cx) -> bool {
         if self.picker.is_some() { self.picker_choice(Choice::Cancel, cx); return false }
-        if self.editor.take().is_some() { cx.invalidate(); return false }
+        if self.form.take().is_some() || self.editor.take().is_some() { cx.invalidate(); return false }
+        self.monitor.stop_trace();
         !(self.saving || (self.detail.is_some() && self.rx.is_some()))
     }
-    fn wheel(&mut self, _: Option<Id>, _: f32, dy: f32, _: Mods, cx: &mut Cx) { if let Some(p) = &mut self.picker { p.wheel(dy, cx); return } if self.editor.is_some() { return } self.advance(dy < 0.0); cx.invalidate(); }
+    fn wheel(&mut self, _: Option<Id>, _: f32, dy: f32, _: Mods, cx: &mut Cx) { if let Some(p) = &mut self.picker { p.wheel(dy, cx); return } if self.form.is_some() || self.editor.is_some() { return } self.advance(dy < 0.0); cx.invalidate(); }
 }
 
 impl Admin {

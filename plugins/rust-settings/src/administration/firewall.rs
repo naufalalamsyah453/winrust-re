@@ -28,7 +28,7 @@ pub(super) struct Editor {
     review: bool,
 }
 
-fn valid_program(path: &str) -> bool {
+pub(super) fn valid_program(path: &str) -> bool {
     let b = path.as_bytes();
     b.len() >= 8 && b.len() <= 500 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\"
         && path[3..].split('\\').all(|part| !part.is_empty() && !part.ends_with([' ', '.'])

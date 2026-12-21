@@ -37,7 +37,7 @@ impl Tab {
         match self {
             Self::Services => ["Service", "State", "Startup"],
             Self::Tasks => ["Scheduled task", "State", "Folder"],
-            Self::Resources => ["Process (PID)", "CPU / Memory", "Process I/O"],
+            Self::Resources => ["Process (PID)", "CPU / RAM / I/O", "Disk / Network"],
             Self::Performance => ["Counter", "Value", "Unit"],
             Self::Computer => ["Tool or device", "Category", "Details"],
             Self::Firewall => ["Profile or rule", "Enabled", "Defaults or action"],
@@ -81,7 +81,7 @@ impl Tab {
     fn detail_script(self) -> &'static str {
         match self {
             Self::Services => r#"$s=one @(Get-CimInstance Win32_Service | Where-Object Name -eq $env:WR_KEY); row 'Name' $s.Name '' ''; row 'State' $s.State '' ''; row 'Startup' $s.StartMode '' ''; row 'Account' $s.StartName '' ''; row 'Process ID' $s.ProcessId '' ''; row 'Path' $s.PathName '' ''; row 'Description' $s.Description '' ''; $c=one @(Get-Service | Where-Object Name -eq $env:WR_KEY); row 'Depends on' (($c.ServicesDependedOn | ForEach-Object Name) -join ', ') '' ''; row 'Needed by' (($c.DependentServices | ForEach-Object Name) -join ', ') '' ''"#,
-            Self::Tasks => r#"$t=one @(Get-ScheduledTask | Where-Object { ($_.TaskPath+$_.TaskName) -eq $env:WR_KEY }); $i=$t | Get-ScheduledTaskInfo; row 'Task' ($t.TaskPath+$t.TaskName) '' ''; row 'State' $t.State '' ''; row 'Author' $t.Author '' ''; row 'Run as' $t.Principal.UserId '' ''; row 'Run level' $t.Principal.RunLevel '' ''; row 'Last run' $i.LastRunTime '' ''; row 'Last result' ('0x{0:X}' -f $i.LastTaskResult) '' ''; row 'Next run' $i.NextRunTime '' ''; $t.Actions | ForEach-Object { row 'Action' (([string]$_.Execute+' '+[string]$_.Arguments).Trim()) '' '' }; $t.Triggers | ForEach-Object { row 'Trigger' (($_.CimClass.CimClassName -replace '^MSFT_Task','' -replace 'Trigger$','')+' '+$_.StartBoundary) '' '' }; row 'Description' $t.Description '' ''"#,
+            Self::Tasks => r#"$t=one @(Get-ScheduledTask | Where-Object { ($_.TaskPath+$_.TaskName) -eq $env:WR_KEY }); $i=$t | Get-ScheduledTaskInfo; row 'Task' ($t.TaskPath+$t.TaskName) '' ''; row 'State' $t.State '' ''; row 'Author' $t.Author '' ''; row 'Run as' $t.Principal.UserId '' ''; row 'Run level' $t.Principal.RunLevel '' ''; row 'Last run' $i.LastRunTime '' ''; row 'Last result' ('0x{0:X}' -f $i.LastTaskResult) '' ''; row 'Next run' $i.NextRunTime '' ''; $t.Actions | ForEach-Object { row 'Action' (([string]$_.Execute+' '+[string]$_.Arguments).Trim()) '' '' }; $t.Triggers | ForEach-Object { row 'Trigger' (($_.CimClass.CimClassName -replace '^MSFT_Task','' -replace 'Trigger$','')+' '+$_.StartBoundary) '' '' }; row 'Description' $t.Description '' ''; if($t.Description -eq 'WinRust daily application v1' -and $t.Triggers.Count -eq 1){row 'Daily time' (([datetime]$t.Triggers[0].StartBoundary).ToString('HH:mm')) '' ''}"#,
             Self::Firewall => r#"$r=one @(Get-NetFirewallRule -PolicyStore ActiveStore | Where-Object Name -eq $env:WR_KEY); row 'Rule' $r.DisplayName '' ''; row 'Enabled' $r.Enabled '' ''; row 'Direction' $r.Direction '' ''; row 'Action' $r.Action '' ''; row 'Profiles' $r.Profile '' ''; row 'Source' $r.PolicyStoreSourceType '' ''; $p=$r | Get-NetFirewallPortFilter; row 'Protocol' $p.Protocol '' ''; row 'Local port' ($p.LocalPort -join ', ') '' ''; row 'Remote port' ($p.RemotePort -join ', ') '' ''; row 'Program' ($r | Get-NetFirewallApplicationFilter).Program '' ''; row 'Service' ($r | Get-NetFirewallServiceFilter).Service '' ''; $addr=$r | Get-NetFirewallAddressFilter; row 'Local addresses' ($addr.LocalAddress -join ', ') '' ''; row 'Remote addresses' ($addr.RemoteAddress -join ', ') '' ''; row 'Description' $r.Description '' ''"#,
             _ => "",
         }
@@ -192,7 +192,15 @@ unsafe fn text(p: *const u16) -> String {
 }
 
 /// Names only. The secrets Windows hands over are wiped before anything else.
-fn credentials() -> Snapshot {
+pub(crate) fn revision(c:&CREDENTIALW)->String {
+    format!("{:08x}{:08x}",c.LastWritten.dwHighDateTime,c.LastWritten.dwLowDateTime)
+}
+pub(crate) unsafe fn wipe_blob(c:&mut CREDENTIALW) {
+    if !c.CredentialBlob.is_null() {
+        for i in 0..c.CredentialBlobSize as usize { unsafe { std::ptr::write_volatile(c.CredentialBlob.add(i),0); } }
+    }
+}
+fn credentials_with_revision() -> Result<Vec<(Entry,String)>,String> {
     unsafe {
         let mut count = 0u32;
         let mut list: *mut *mut CREDENTIALW = std::ptr::null_mut();
@@ -204,15 +212,13 @@ fn credentials() -> Snapshot {
         let mut entries = Vec::new();
         for &item in std::slice::from_raw_parts(list, count as usize) {
             let c = &mut *item;
-            if !c.CredentialBlob.is_null() {
-                for i in 0..c.CredentialBlobSize as usize { std::ptr::write_volatile(c.CredentialBlob.add(i), 0) }
-            }
+            wipe_blob(c);
             let target = text(c.TargetName);
             let key = format!("{}|{target}", c.Type);
-            entries.push([clean(&target), credential_kind(c.Type).into(), clean(&text(c.UserName)), key]);
+            entries.push(([clean(&target), credential_kind(c.Type).into(), clean(&text(c.UserName)), key],revision(c)));
         }
         CredFree(list.cast());
-        entries.sort_by_cached_key(|e| e[0].to_lowercase());
+        entries.sort_by_cached_key(|(e,_)| e[0].to_lowercase());
         Ok(entries)
     }
 }
@@ -228,7 +234,7 @@ fn delete_credential(key: &str) -> Result<(), String> {
 
 pub fn list(tab: Tab) -> Snapshot {
     match tab {
-        Tab::Credentials => credentials(),
+        Tab::Credentials => Ok(credentials_with_revision()?.into_iter().map(|(e,_)|e).collect()),
         Tab::Resources | Tab::Performance => Ok(vec![]),
         _ => {
             let mut rows = parse(&powershell(tab.list_script(), "")?)?;
@@ -310,8 +316,8 @@ fn apply_profile(name: &str, action: Action) -> Result<(), String> {
 /// Properties of one object, as (name, value) rows.
 pub fn detail(tab: Tab, key: &str) -> Snapshot {
     if tab == Tab::Credentials {
-        return credentials()?.into_iter().find(|e| e[3] == key).map(|[target, kind, user, _]| {
-            [("Target", target), ("Type", kind), ("User", user), ("Password", "Not read by WinRust".into())]
+        return credentials_with_revision()?.into_iter().find(|(e,_)| e[3] == key).map(|([target, kind, user, _],rev)| {
+            [("Target", target), ("Type", kind), ("User", user), ("Password", "Hidden".into()), ("Revision",rev)]
                 .map(|(a, b)| [a.into(), b, String::new(), String::new()]).to_vec()
         }).ok_or_else(|| "This credential no longer exists.".into());
     }

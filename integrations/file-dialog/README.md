@@ -1,6 +1,6 @@
 # WinRust file dialogs for other applications
 
-Install Settings with WinRust REfork 0.8.37. Run the client as a normal user. Each request runs in its own process. The application retains responsibility for opening or writing the selected path.
+Install Settings with WinRust REfork 0.8.38. Run the client as a normal user. Each request runs in its own process. The application retains responsibility for opening or writing the selected path.
 
 ## Cross-application assistance (development branch)
 

@@ -44,13 +44,28 @@
 
 ## Development status
 
-**Continuing development?** Read the [handoff and copy-ready prompt in Indonesian](docs/HANDOFF.md) before editing. The active work is on [PR #4](https://github.com/naufalalamsyah453/winrust-refork/pull/4) in `fix/winrust-dialog-routing`. Check its current status before choosing a branch.
+**Continuing development?** Read the [handoff and copy-ready prompt in Indonesian](docs/HANDOFF.md) before editing. Check [PR #4](https://github.com/naufalalamsyah453/winrust-refork/pull/4) and start from main after it lands.
 
-| Milestone | Verified scope as of 21 December 2026 |
+| Milestone | Scope as of 22 December 2026 |
 | --- | --- |
 | [v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) | Published from [PR #3](https://github.com/naufalalamsyah453/winrust-refork/pull/3). P0 baseline and the P1 features below. |
-| [PR #4](https://github.com/naufalalamsyah453/winrust-refork/pull/4) · development only | DxDiag routing corrections, assistance for standard file dialogs (recognized by structure, keeping the proposed name and file type, with multiselect where the original dialog allows it), and Administration with live monitoring and reviewed changes. Desktop acceptance remains open. |
-| Next | Desktop checks of the picker across applications and of the Administration changes. P3. Third-party notifications remain deferred. |
+| [v0.8.38](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.38) | Administration, interactive DxDiag routing, standard file dialog assistance and multiselect. |
+| Next | P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.38
+
+Open **Settings → About → Administration**. Review each change and confirm it explicitly. The Windows console remains available for unsupported settings.
+
+| View | What you can do |
+| --- | --- |
+| Tasks | Pick an executable and local time for a daily task. WinRust tasks run as the signed-in user, start disabled and can be edited while disabled. Enable them separately. |
+| Credentials | Add a generic credential to the current account or replace its username and password. Existing passwords stay hidden. Use Windows for domain and certificate edits. |
+| Resources and Performance | Run Resources as administrator for per-process disk and TCP/UDP rates. Short-lived threads can be missed. A dash means unavailable. Export up to 1,800 aggregate samples to a new CSV. |
+| Services and Firewall | Review eligible service startup changes, toggle firewall profiles and create or edit disabled local port rules with program, service and IP filters. |
+
+**File dialogs.** Turn on Bar settings → Integration → WinRust file dialogs for recognized standard dialogs. Users confirm the selection in the requesting application. Custom and elevated dialogs may stay native. Drag-select multiple items in Explorer and compatible pickers.
+
+**DxDiag.** Install Settings and use WinRust Start, Run, search, Explorer or Task Manager for interactive diagnostics. Save the report with the WinRust picker. Explicit Windows diagnostic export switches and launches outside WinRust still use Windows.
 
 ### Features in v0.8.37
 
