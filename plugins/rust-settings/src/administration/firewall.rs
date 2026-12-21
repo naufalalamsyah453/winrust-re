@@ -417,34 +417,34 @@ mod tests {
     fn simulated_provider_checks_creation_edit_and_stale_state() {
         if std::env::var_os("GITHUB_ACTIONS").is_none() { return }
         let mock = r#"
-$script:port = '8080'
-$script:program = 'Any'
-$script:localIps = 'Any'
-$script:remoteIps = 'Any'
-$script:svc = 'Any'
+$script:mock_port = '8080'
+$script:mock_program = 'Any'
+$script:mock_localIps = 'Any'
+$script:mock_remoteIps = 'Any'
+$script:mock_svc = 'Any'
 function Get-Service($Name) { [pscustomobject]@{Name='Spooler'} }
 function Get-NetFirewallRule($Name,$PolicyStore) {
     [pscustomobject]@{Name=$Name;Enabled='False';DisplayName='Example';Direction='Inbound';Action='Block';Profile='Private'}
 }
-function Get-NetFirewallPortFilter { [pscustomobject]@{LocalPort=$script:port;RemotePort='Any';Protocol='TCP'} }
-function Get-NetFirewallApplicationFilter { [pscustomobject]@{Program=$script:program} }
-function Get-NetFirewallServiceFilter { [pscustomobject]@{Service=$script:svc} }
-function Get-NetFirewallAddressFilter { [pscustomobject]@{LocalAddress=$script:localIps;RemoteAddress=$script:remoteIps} }
+function Get-NetFirewallPortFilter { [pscustomobject]@{LocalPort=$script:mock_port;RemotePort='Any';Protocol='TCP'} }
+function Get-NetFirewallApplicationFilter { [pscustomobject]@{Program=$script:mock_program} }
+function Get-NetFirewallServiceFilter { [pscustomobject]@{Service=$script:mock_svc} }
+function Get-NetFirewallAddressFilter { [pscustomobject]@{LocalAddress=$script:mock_localIps;RemoteAddress=$script:mock_remoteIps} }
 function New-NetFirewallRule($Name,$DisplayName,$Enabled,$LocalPort,$PolicyStore,$Program,$LocalAddress,$RemoteAddress,$Service) {
     if ($Enabled -ne 'False' -or $Name -notlike 'WinRust-*' -or $PolicyStore -ne 'PersistentStore') { throw 'unsafe create' }
-    $script:port = $LocalPort
-    $script:program = $Program
-    $script:localIps = $LocalAddress
-    $script:remoteIps = $RemoteAddress
-    $script:svc = $Service
+    $script:mock_port = $LocalPort
+    $script:mock_program = $Program
+    $script:mock_localIps = $LocalAddress
+    $script:mock_remoteIps = $RemoteAddress
+    $script:mock_svc = $Service
 }
 function Set-NetFirewallRule($Name,$NewDisplayName,$LocalPort,$PolicyStore,$Program,$LocalAddress,$RemoteAddress,$Service) {
     if ($Name -ne 'Example' -or $PolicyStore -ne 'PersistentStore') { throw 'wrong target' }
-    $script:port = $LocalPort
-    $script:program = $Program
-    $script:localIps = $LocalAddress
-    $script:remoteIps = $RemoteAddress
-    $script:svc = $Service
+    $script:mock_port = $LocalPort
+    $script:mock_program = $Program
+    $script:mock_localIps = $LocalAddress
+    $script:mock_remoteIps = $RemoteAddress
+    $script:mock_svc = $Service
 }
 "#;
         let run = |data: &str| ops::powershell(&format!("{mock}{SCRIPT}"),data);
