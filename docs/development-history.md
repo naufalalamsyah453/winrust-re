@@ -1,4 +1,4 @@
-# WinRust Refork development archive
+# WinRust REfork development archive
 
 These notes record decisions at the time of each build. For current status see the [project overview](../README.md#development-status).
 
@@ -35,7 +35,7 @@ The owner requests one final P0 commit and one release CI run, not a series of i
 
 ### Developer handover — resume here (19 Dec 2026)
 
-This is the continuation checkpoint for WinRust Refork, including when switching ChatGPT/Codex accounts. **For v0.8.36 and later, resume from the latest verified `main` release commit; the historic development checkpoint below describes how the P0 foundation was built.** The repository and roadmap are the source of truth; no previous chat transcript is required.
+This is the continuation checkpoint for WinRust REfork, including when switching ChatGPT/Codex accounts. **For v0.8.36 and later, resume from the latest verified `main` release commit; the historic development checkpoint below describes how the P0 foundation was built.** The repository and roadmap are the source of truth; no previous chat transcript is required.
 
 | Checkpoint | State |
 |---|---|
@@ -123,7 +123,7 @@ The workflow additionally runs `--selftest restore-ab` / `--selftest restore-app
 
 #### Copy/paste to a new AI assistant conversation (Claude, ChatGPT/Codex)
 
-> Lanjutkan pengembangan WinRust Refork di repository https://github.com/naufalalamsyah453/winrust-refork, branch `dev-full-roadmap` (PR #1 sudah merged untuk v0.8.35; lanjut lewat draft PR #2 untuk v0.8.36). Mulai dengan membaca README bagian “Developer handover — resume here”, termasuk “What to do next”, dan docs/full-replacement-roadmap.md dari branch tersebut. Cek HEAD dan status CI terbaru dengan `gh run list` sebelum mengubah apa pun. Lanjutkan pekerjaan P0 secara bertahap sesuai urutan “What to do next”: satu increment kecil, tes regresi, update README dan roadmap dengan bukti nyata, lalu push ke `dev-full-roadmap` saja.
+> Lanjutkan pengembangan WinRust REfork di repository https://github.com/naufalalamsyah453/winrust-refork, branch `dev-full-roadmap` (PR #1 sudah merged untuk v0.8.35; lanjut lewat draft PR #2 untuk v0.8.36). Mulai dengan membaca README bagian “Developer handover — resume here”, termasuk “What to do next”, dan docs/full-replacement-roadmap.md dari branch tersebut. Cek HEAD dan status CI terbaru dengan `gh run list` sebelum mengubah apa pun. Lanjutkan pekerjaan P0 secara bertahap sesuai urutan “What to do next”: satu increment kecil, tes regresi, update README dan roadmap dengan bukti nyata, lalu push ke `dev-full-roadmap` saja.
 >
 > Aturan wajib: (1) Jangan merge ke main, mengganti versi, atau merilis v0.8.36 sebelum implementasi P0, CI otomatis, dan review keterbatasan selesai. Sesuai arahan pemilik 20 Des 2026, pengujian Windows manual/VM/perangkat/jaringan dilakukan pemilik setelah rilis dan bukan penghalang rilis; jangan dianggap lulus otomatis. (2) Jalankan GitHub Actions paling banyak satu run pada satu waktu; jangan push atau memicu ulang saat ada run aktif, gabungkan perubahan, dan jangan memicu run hanya untuk dokumentasi bila bisa digabung. Akunku berisiko disuspend jika berlebihan. (3) Jangan menambahkan asisten AI sebagai author, co-author (`Co-Authored-By`) atau contributor di commit, PR, atau CONTRIBUTORS.md; gunakan identitas git `naufalalamsyah453 <naufalalamsyah453@gmail.com>`. (4) Pertahankan UAC native Windows; jangan bypass keamanan, auto-elevate, mengubah ACL diam-diam, atau menimpa file pengguna. (5) Jangan mengklaim tes manual, perangkat fisik, atau fitur selesai bila belum diverifikasi; CI hijau bukan akseptansi Windows nyata. (6) Gunakan gaya WinRust yang mudah dipahami. (7) Sandbox tidak bisa mengompilasi target Windows, jadi periksa nama field/API `windows-sys` di registry cargo sebelum push dan jika CI gagal, baca log gagalnya, perbaiki, lalu push satu kali.
 

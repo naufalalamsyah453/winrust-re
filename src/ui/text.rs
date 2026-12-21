@@ -28,7 +28,7 @@ pub fn t(l: Lang) -> &'static T {
 }
 
 strings! {
-    window: ["WinRust Refork Setup", "Установка WinRust Refork", "WinRust Refork セットアップ", "Instalação da WinRust Refork", "WinRust Refork 安装程序"],
+    window: ["WinRust REfork Setup", "Установка WinRust REfork", "WinRust REfork セットアップ", "Instalação da WinRust REfork", "WinRust REfork 安装程序"],
     tagline: ["A Windows shell written in Rust", "Оболочка Windows на Rust", "Rust 製の Windows シェル", "Um shell do Windows escrito em Rust", "用 Rust 编写的 Windows 外壳"],
     close: ["Close", "Закрыть", "閉じる", "Fechar", "关闭"],
     update: ["Update", "Обновить", "更新", "Atualizar", "更新"],

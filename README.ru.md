@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="assets/logo.svg" alt="Логотип WinRust Refork" width="80" valign="middle"> WinRust Refork
+  <img src="assets/logo.svg" alt="Логотип WinRust REfork" width="80" valign="middle"> WinRust REfork
 </h1>
 
 <p align="center">
@@ -21,21 +21,21 @@
   Панель задач, «Пуск», Проводник, Параметры, Диспетчер задач и поиск Windows — заново, в виде маленьких нативных программ, которые рисует видеокарта, и в придачу свой терминал. Никакого .NET и WebView: любое окно открывается за десятки миллисекунд, у всех один дизайн, светлый или тёмный, а всё, что изменил установщик, возвращается одной кнопкой.
 </p>
 
-<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>Скачать WinRust Refork</ins></a> &nbsp;·&nbsp; <a href="#установка"><ins>Установка</ins></a> &nbsp;·&nbsp; <a href="#возможности"><ins>Обзор →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>Скачать WinRust REfork</ins></a> &nbsp;·&nbsp; <a href="#установка"><ins>Установка</ins></a> &nbsp;·&nbsp; <a href="#возможности"><ins>Обзор →</ins></a></h3>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp">
-    <img src="docs/screenshots/hero.webp" width="960" alt="«Пуск» WinRust Refork на весь экран: сверху три рабочих стола, под ними поле поиска, вкладки приложений, сетка приложений с папками, недавние файлы и панель внизу">
+    <img src="docs/screenshots/hero.webp" width="960" alt="«Пуск» WinRust REfork на весь экран: сверху три рабочих стола, под ними поле поиска, вкладки приложений, сетка приложений с папками, недавние файлы и панель внизу">
   </picture>
 </p>
 
 <p align="center"><sub>Все картинки на этой странице нарисованы самими программами, без окна, по их демо-данным (<a href="scripts/readme-shots.py">scripts/readme-shots.py</a>), и подстраиваются под тему GitHub.</sub></p>
 
 > [!WARNING]
-> WinRust Refork отключает поиск Windows, прячет панель задач и может заменить Проводник в роли оболочки. Exe не подписан, поэтому SmartScreen будет предупреждать. Перед установкой создаётся точка восстановления, если включена защита системы, а при удалении всё откатывается, но сначала попробуйте на запасном компьютере или в виртуальной машине.
+> WinRust REfork отключает поиск Windows, прячет панель задач и может заменить Проводник в роли оболочки. Exe не подписан, поэтому SmartScreen будет предупреждать. Перед установкой создаётся точка восстановления, если включена защита системы, а при удалении всё откатывается, но сначала попробуйте на запасном компьютере или в виртуальной машине.
 >
-> **Скачивайте только из [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases).** Сайта у WinRust Refork нет: `winrust.com` не наш.
+> **Скачивайте только из [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases).** Сайта у WinRust REfork нет: `winrust.com` не наш.
 
 ## Возможности
 
@@ -306,7 +306,7 @@ flowchart LR
 
 Один компьютер (Windows 11, ноутбук на Ryzen, NTFS на SSD); порядок величин, а не лабораторные замеры.
 
-| Что | Windows | WinRust Refork | |
+| Что | Windows | WinRust REfork | |
 |---|---|---|---|
 | Найти файл на всём C: (rust-search против `dir /s` по одной папке) | 8 340 мс | 45 мс | **в 185 раз быстрее** |
 | Скопировать 5 000 мелких файлов, ~160 МБ (свой копировщик против IFileOperation) | 16,3 с | 2,3 с | **в 7 раз быстрее** |
@@ -366,7 +366,7 @@ plugin-launcher autoupdate                    (одна проверка обн�
 
 ## Благодарности
 
-WinRust Refork — форк [WinRust от Lemxy](https://github.com/Lemxy/WinRust). Основа установщика, rust-search, копировщик файлов и большая часть системной работы пришли из этого проекта и от его [участников](CONTRIBUTORS.md). Ошибки и идеи для WinRust Refork — в [наши issues](https://github.com/naufalalamsyah453/winrust-refork/issues).
+WinRust REfork — форк [WinRust от Lemxy](https://github.com/Lemxy/WinRust). Основа установщика, rust-search, копировщик файлов и большая часть системной работы пришли из этого проекта и от его [участников](CONTRIBUTORS.md). Ошибки и идеи для WinRust REfork — в [наши issues](https://github.com/naufalalamsyah453/winrust-refork/issues).
 
 ## Лицензия
 

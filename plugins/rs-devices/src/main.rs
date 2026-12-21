@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! rs-devices [C:\Windows\System32\mmc.exe C:\Windows\system32\devmgmt.msc [/s]]   The Device Manager of WinRust Refork, a window of
+//! rs-devices [C:\Windows\System32\mmc.exe C:\Windows\system32\devmgmt.msc [/s]]   The Device Manager of WinRust REfork, a window of
 //! `winrust-ui` in the Obsidian design. rs-mmc, mmc.exe's stand-in, starts it for devmgmt.msc with mmc's own arguments, which it ignores.
 //! rs-devices --version                  prints the version and ends (the installer's smoke start)
 //!

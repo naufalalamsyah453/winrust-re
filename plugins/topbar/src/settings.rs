@@ -135,7 +135,7 @@ fn act(a: Act) {
             Act::AltSpace(on) => {
                 set_alt_space(on);
                 say(if on {
-                    t!("Alt+Space открывает поиск WinRust Refork", "Alt+Space opens WinRust Refork search", ja: "Alt+Space で WinRust Refork 検索を開きます", pt: "Alt+Space abre a busca do WinRust Refork", zh: "Alt+Space 打开 WinRust Refork 搜索")
+                    t!("Alt+Space открывает поиск WinRust REfork", "Alt+Space opens WinRust REfork search", ja: "Alt+Space で WinRust REfork 検索を開きます", pt: "Alt+Space abre a busca do WinRust REfork", zh: "Alt+Space 打开 WinRust REfork 搜索")
                 } else {
                     t!("Alt+Space оставлен программам", "Alt+Space is left to other programs", ja: "Alt+Space は他のプログラムに任せます", pt: "Alt+Space fica para outros programas", zh: "Alt+Space 交给其他程序")
                 });

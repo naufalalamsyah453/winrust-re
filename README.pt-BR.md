@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="assets/logo.svg" alt="Logo do WinRust Refork" width="80" valign="middle"> WinRust Refork
+  <img src="assets/logo.svg" alt="Logo do WinRust REfork" width="80" valign="middle"> WinRust REfork
 </h1>
 
 <p align="center">
@@ -21,21 +21,21 @@
   A barra de tarefas, o Iniciar, o Explorador de Arquivos, as Configurações, o Gerenciador de Tarefas e a Pesquisa do Windows, refeitos como pequenos programas nativos desenhados na GPU, e mais um terminal nosso. Sem .NET, sem WebView: toda janela abre em dezenas de milissegundos, todas seguem o mesmo design, claro ou escuro, e tudo o que o instalador muda volta com um botão.
 </p>
 
-<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>Baixar o WinRust Refork</ins></a> &nbsp;·&nbsp; <a href="#instalação"><ins>Instalação</ins></a> &nbsp;·&nbsp; <a href="#recursos"><ins>Fazer o tour →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>Baixar o WinRust REfork</ins></a> &nbsp;·&nbsp; <a href="#instalação"><ins>Instalação</ins></a> &nbsp;·&nbsp; <a href="#recursos"><ins>Fazer o tour →</ins></a></h3>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp">
-    <img src="docs/screenshots/hero.webp" width="960" alt="O Iniciar do WinRust Refork cobrindo a tela: três áreas de trabalho no topo, o campo de busca, abas de apps, uma grade de apps com pastas, os arquivos abertos por último e a barra embaixo">
+    <img src="docs/screenshots/hero.webp" width="960" alt="O Iniciar do WinRust REfork cobrindo a tela: três áreas de trabalho no topo, o campo de busca, abas de apps, uma grade de apps com pastas, os arquivos abertos por último e a barra embaixo">
   </picture>
 </p>
 
 <p align="center"><sub>Todas as imagens desta página são desenhadas pelos próprios programas, sem janela, a partir dos dados de demonstração (<a href="scripts/readme-shots.py">scripts/readme-shots.py</a>), e seguem o tema do seu GitHub.</sub></p>
 
 > [!WARNING]
-> O WinRust Refork desliga a Pesquisa do Windows, esconde a barra de tarefas e pode substituir o Explorer como shell. O exe não tem assinatura de código, então o SmartScreen vai avisar. Um ponto de restauração é criado antes da instalação se a Proteção do Sistema estiver ativa, e toda mudança é desfeita na desinstalação, mas teste primeiro num PC reserva ou numa VM.
+> O WinRust REfork desliga a Pesquisa do Windows, esconde a barra de tarefas e pode substituir o Explorer como shell. O exe não tem assinatura de código, então o SmartScreen vai avisar. Um ponto de restauração é criado antes da instalação se a Proteção do Sistema estiver ativa, e toda mudança é desfeita na desinstalação, mas teste primeiro num PC reserva ou numa VM.
 >
-> **Baixe somente pelo [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases).** O WinRust Refork não tem site: `winrust.com` não é nosso.
+> **Baixe somente pelo [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases).** O WinRust REfork não tem site: `winrust.com` não é nosso.
 
 ## Recursos
 
@@ -306,7 +306,7 @@ flowchart LR
 
 Uma máquina (Windows 11, notebook Ryzen, SSD NTFS); ordens de grandeza, não resultados de laboratório.
 
-| O quê | Windows | WinRust Refork | |
+| O quê | Windows | WinRust REfork | |
 |---|---|---|---|
 | Achar um arquivo em todo o C: (rust-search vs `dir /s` em uma pasta) | 8.340 ms | 45 ms | **185× mais rápido** |
 | Copiar 5.000 arquivos pequenos, ~160 MB (copiador próprio vs IFileOperation) | 16,3 s | 2,3 s | **7× mais rápido** |
@@ -366,7 +366,7 @@ Para adicionar um plugin: um crate em `plugins/`, uma linha em `payload.txt`, um
 
 ## Créditos
 
-O WinRust Refork é um fork do [WinRust, de Lemxy](https://github.com/Lemxy/WinRust). A base do instalador, o rust-search, o copiador de arquivos e boa parte do trabalho de sistema vêm desse projeto e dos seus [colaboradores](CONTRIBUTORS.md). Bugs e ideias para o WinRust Refork vão para as [nossas issues](https://github.com/naufalalamsyah453/winrust-refork/issues).
+O WinRust REfork é um fork do [WinRust, de Lemxy](https://github.com/Lemxy/WinRust). A base do instalador, o rust-search, o copiador de arquivos e boa parte do trabalho de sistema vêm desse projeto e dos seus [colaboradores](CONTRIBUTORS.md). Bugs e ideias para o WinRust REfork vão para as [nossas issues](https://github.com/naufalalamsyah453/winrust-refork/issues).
 
 ## Licença
 

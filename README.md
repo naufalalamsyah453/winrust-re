@@ -1,5 +1,5 @@
-<p align="center"><img src="assets/logo.svg" alt="WinRust Refork logo" width="112"></p>
-<h1 align="center">WinRust Refork</h1>
+<p align="center"><img src="assets/logo.svg" alt="WinRust REfork logo" width="112"></p>
+<h1 align="center">WinRust REfork</h1>
 <p align="center"><strong>A modular desktop shell for Windows 10 and 11, built in Rust.</strong></p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><strong>Download WinRust Refork</strong></a>
+  <a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><strong>Download WinRust REfork</strong></a>
   · <a href="#install">Install and remove</a>
   · <a href="#features">Features</a>
   · <a href="#development-status">Development</a>
@@ -31,16 +31,16 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp">
-    <img src="docs/screenshots/hero.webp" width="960" alt="The WinRust Refork Start launcher covering the screen: three desktops in a row at the top, the search field, tabs of apps, a grid of apps with folders among them, the files opened last, and the bar along the bottom">
+    <img src="docs/screenshots/hero.webp" width="960" alt="The WinRust REfork Start launcher covering the screen: three desktops in a row at the top, the search field, tabs of apps, a grid of apps with folders among them, the files opened last, and the bar along the bottom">
   </picture>
 </p>
 
 <p align="center"><sub>Every picture on this page is drawn by the programs themselves, headless, from their demo data (<a href="scripts/readme-shots.py">scripts/readme-shots.py</a>), and follows your GitHub theme.</sub></p>
 
 > [!WARNING]
-> WinRust Refork turns off Windows Search, hides the taskbar and can take Explorer's place as the shell. The exe is not code-signed, so SmartScreen will warn you. A restore point is made before install if System Protection is on, and every change is undone on uninstall, but try it on a spare machine or a VM first.
+> WinRust REfork turns off Windows Search, hides the taskbar and can take Explorer's place as the shell. The exe is not code-signed, so SmartScreen will warn you. A restore point is made before install if System Protection is on, and every change is undone on uninstall, but try it on a spare machine or a VM first.
 >
-> **Download only from [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases).** WinRust Refork has no website: `winrust.com` is not ours.
+> **Download only from [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases).** WinRust REfork has no website: `winrust.com` is not ours.
 
 ## Development status
 
@@ -326,7 +326,7 @@ flowchart LR
 
 One machine (Windows 11, Ryzen laptop, NTFS SSD); orders of magnitude, not lab results.
 
-| What | Windows | WinRust Refork | |
+| What | Windows | WinRust REfork | |
 |---|---|---|---|
 | Find a file anywhere on C: (rust-search vs `dir /s` over one folder) | 8,340 ms | 45 ms | **185× faster** |
 | Copy 5,000 small files, ~160 MB (own copier vs IFileOperation) | 16.3 s | 2.3 s | **7× faster** |
@@ -394,7 +394,7 @@ Adding a plugin: a crate in `plugins/`, a line in `payload.txt`, an install/unin
 
 ## Credits
 
-WinRust Refork builds on [WinRust RE by limeflash](https://github.com/limeflash/winrust-re) and [WinRust by Lemxy](https://github.com/Lemxy/WinRust). The installer's foundations, rust-search, the file copier and much of the system work come from that project and its [contributors](CONTRIBUTORS.md). Bugs and ideas for WinRust Refork go to [our issues](https://github.com/naufalalamsyah453/winrust-refork/issues).
+WinRust REfork builds on [WinRust RE by limeflash](https://github.com/limeflash/winrust-re) and [WinRust by Lemxy](https://github.com/Lemxy/WinRust). The installer's foundations, rust-search, the file copier and much of the system work come from that project and its [contributors](CONTRIBUTORS.md). Bugs and ideas for WinRust REfork go to [our issues](https://github.com/naufalalamsyah453/winrust-refork/issues).
 
 ## License
 

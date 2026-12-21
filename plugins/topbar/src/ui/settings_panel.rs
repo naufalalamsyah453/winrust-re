@@ -797,7 +797,7 @@ impl SettingsPanel {
     }
 
     fn lang_page(&self, b: &mut B, m: Measure<'_>) -> f32 {
-        let mut y = self.head(b, m, t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), t!("Язык всех программ WinRust Refork", "The language of every WinRust Refork program", ja: "すべての WinRust Refork プログラムの言語", pt: "O idioma de todos os programas da WinRust Refork", zh: "所有 WinRust Refork 程序的语言"));
+        let mut y = self.head(b, m, t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), t!("Язык всех программ WinRust REfork", "The language of every WinRust REfork program", ja: "すべての WinRust REfork プログラムの言語", pt: "O idioma de todos os programas da WinRust REfork", zh: "所有 WinRust REfork 程序的语言"));
         let cur = lang();
         for (i, (l, code)) in [(Lang::En, "EN"), (Lang::Ru, "RU"), (Lang::Ja, "JA"), (Lang::Pt, "PT"), (Lang::Zh, "ZH")].into_iter().enumerate() {
             b.put(LANG + i as i32, Rect::new(PAD, y, CW, 44.0), K::LangRow { code, name: l.name(), on: l == cur });
@@ -992,13 +992,13 @@ impl SettingsPanel {
             icon: KEYS,
             short: t!("Клавиши", "Shortcuts", ja: "ショートカット", pt: "Atalhos", zh: "快捷键"),
             title: t!("Горячие клавиши", "Keyboard shortcuts", ja: "ショートカット キー", pt: "Atalhos de teclado", zh: "键盘快捷键"),
-            sub: t!("Какие сочетания WinRust Refork берёт на себя", "Which shortcuts WinRust Refork takes over", ja: "WinRust Refork が受け持つショートカット", pt: "Quais atalhos o WinRust Refork assume", zh: "WinRust Refork 接管哪些快捷键"),
+            sub: t!("Какие сочетания WinRust REfork берёт на себя", "Which shortcuts WinRust REfork takes over", ja: "WinRust REfork が受け持つショートカット", pt: "Quais atalhos o WinRust REfork assume", zh: "WinRust REfork 接管哪些快捷键"),
             sum: tf!("{} из 4 вкл.", "{} of 4 on", ja: "{} / 4 オン", pt: "{} de 4 ativos", zh: "{} / 4 已开启", on),
             groups: vec![Grp {
                 title: "",
                 rows: vec![
-                    R::Sw { id: ALT_SPACE, label: t!("Поиск WinRust Refork", "WinRust Refork search", ja: "WinRust Refork 検索", pt: "Pesquisa do WinRust Refork", zh: "WinRust Refork 搜索"), sub: "", kbd: &["Alt", "Space"], on: s.search_key },
-                    R::Sw { id: 0, label: t!("Диспетчер задач WinRust Refork", "WinRust Refork Task Manager", ja: "WinRust Refork タスク マネージャー", pt: "Gerenciador de Tarefas do WinRust Refork", zh: "WinRust Refork 任务管理器"), sub: "", kbd: &["Ctrl", "Shift", "Esc"], on: s.taskmgr_key },
+                    R::Sw { id: ALT_SPACE, label: t!("Поиск WinRust REfork", "WinRust REfork search", ja: "WinRust REfork 検索", pt: "Pesquisa do WinRust REfork", zh: "WinRust REfork 搜索"), sub: "", kbd: &["Alt", "Space"], on: s.search_key },
+                    R::Sw { id: 0, label: t!("Диспетчер задач WinRust REfork", "WinRust REfork Task Manager", ja: "WinRust REfork タスク マネージャー", pt: "Gerenciador de Tarefas do WinRust REfork", zh: "WinRust REfork 任务管理器"), sub: "", kbd: &["Ctrl", "Shift", "Esc"], on: s.taskmgr_key },
                     R::Sw {
                         id: 0,
                         label: t!("История буфера обмена", "Clipboard history", ja: "クリップボードの履歴", pt: "Histórico da área de transferência", zh: "剪贴板历史记录"),
@@ -1024,13 +1024,13 @@ impl SettingsPanel {
             icon: SYSTEM,
             short: t!("Интеграция", "Integration", ja: "統合", pt: "Integração", zh: "集成"),
             title: t!("Интеграция с Windows", "Windows integration", ja: "Windows との統合", pt: "Integração com o Windows", zh: "与 Windows 集成"),
-            sub: t!("Что WinRust Refork заменяет в системе", "What WinRust Refork replaces in the system", ja: "WinRust Refork が置き換えるもの", pt: "O que o WinRust Refork substitui", zh: "WinRust Refork 在系统中替换的内容"),
+            sub: t!("Что WinRust REfork заменяет в системе", "What WinRust REfork replaces in the system", ja: "WinRust REfork が置き換えるもの", pt: "O que o WinRust REfork substitui", zh: "WinRust REfork 在系统中替换的内容"),
             sum: t!("Оболочка и поиск", "Shell and search", ja: "シェルと検索", pt: "Shell e pesquisa", zh: "外壳和搜索").to_string(),
             groups: vec![
                 Grp {
                     title: t!("Оболочка", "Shell", ja: "シェル", pt: "Shell", zh: "外壳"),
                     rows: vec![
-                        sw(0, t!("WinRust Refork вместо Проводника как оболочка", "WinRust Refork replaces Explorer as the shell", ja: "エクスプローラーの代わりに WinRust Refork をシェルにする", pt: "WinRust Refork substitui o Explorer como shell", zh: "WinRust Refork 代替资源管理器作为外壳"), t!("Применится после повторного входа", "Applies after you sign in again", ja: "次回のサインイン後に適用", pt: "Vale após entrar novamente", zh: "重新登录后生效"), s.shell),
+                        sw(0, t!("WinRust REfork вместо Проводника как оболочка", "WinRust REfork replaces Explorer as the shell", ja: "エクスプローラーの代わりに WinRust REfork をシェルにする", pt: "WinRust REfork substitui o Explorer como shell", zh: "WinRust REfork 代替资源管理器作为外壳"), t!("Применится после повторного входа", "Applies after you sign in again", ja: "次回のサインイン後に適用", pt: "Vale após entrar novamente", zh: "重新登录后生效"), s.shell),
                         sw(0, t!("Диспетчер задач остаётся в трее при закрытии", "Task Manager stays in the tray when closed", ja: "タスク マネージャーを閉じてもトレイに残す", pt: "O Gerenciador de Tarefas fica na bandeja ao fechar", zh: "关闭任务管理器时保留在托盘"), "", s.tray.unwrap_or(false)),
                     ],
                 },

@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! photoview [picture or folder]   The photo viewer of WinRust Refork, a window of `winrust-ui` in the Obsidian design.
+//! photoview [picture or folder]   The photo viewer of WinRust REfork, a window of `winrust-ui` in the Obsidian design.
 //!
 //! Left / Right, Space, Backspace, PgUp / PgDn: previous / next    Home / End: first / last    wheel: zoom    drag: pan    double click,
 //! F: fit <-> 100%    1: 100%    + / -: zoom    R / Shift+R: turn    I: details    Del: to the Recycle Bin (Undo for 4 s)    Ctrl+C: copy

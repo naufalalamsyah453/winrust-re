@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="assets/logo.svg" alt="WinRust Refork のロゴ" width="80" valign="middle"> WinRust Refork
+  <img src="assets/logo.svg" alt="WinRust REfork のロゴ" width="80" valign="middle"> WinRust REfork
 </h1>
 
 <p align="center">
@@ -21,21 +21,21 @@
   タスク バー、スタート、エクスプローラー、設定、タスク マネージャー、Windows Search を、GPU で描く小さなネイティブ プログラムとして作り直し、独自のターミナルも加えました。.NET も WebView も使いません。どのウィンドウも数十ミリ秒で開き、ライトでもダークでも同じデザインでそろい、インストーラーが変えたものはボタンひとつで元に戻ります。
 </p>
 
-<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>WinRust Refork をダウンロード</ins></a> &nbsp;·&nbsp; <a href="#インストール"><ins>インストール</ins></a> &nbsp;·&nbsp; <a href="#機能"><ins>ツアー →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>WinRust REfork をダウンロード</ins></a> &nbsp;·&nbsp; <a href="#インストール"><ins>インストール</ins></a> &nbsp;·&nbsp; <a href="#機能"><ins>ツアー →</ins></a></h3>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp">
-    <img src="docs/screenshots/hero.webp" width="960" alt="画面全体を覆う WinRust Refork のスタート。上に 3 つのデスクトップ、その下に検索欄、アプリのタブ、フォルダーを含むアプリのグリッド、最近使ったファイル、下端にバー">
+    <img src="docs/screenshots/hero.webp" width="960" alt="画面全体を覆う WinRust REfork のスタート。上に 3 つのデスクトップ、その下に検索欄、アプリのタブ、フォルダーを含むアプリのグリッド、最近使ったファイル、下端にバー">
   </picture>
 </p>
 
 <p align="center"><sub>このページの画像はすべて、プログラム自身がウィンドウを出さずにデモ データから描いたものです（<a href="scripts/readme-shots.py">scripts/readme-shots.py</a>）。GitHub のテーマに合わせて切り替わります。</sub></p>
 
 > [!WARNING]
-> WinRust Refork は Windows Search を無効にし、タスク バーを隠し、エクスプローラーに代わってシェルになることもできます。exe はコード署名されていないため、SmartScreen の警告が出ます。システムの保護が有効なら、インストール前に復元ポイントが作られ、アンインストールですべての変更が元に戻りますが、まずは予備の PC か仮想マシンで試してください。
+> WinRust REfork は Windows Search を無効にし、タスク バーを隠し、エクスプローラーに代わってシェルになることもできます。exe はコード署名されていないため、SmartScreen の警告が出ます。システムの保護が有効なら、インストール前に復元ポイントが作られ、アンインストールですべての変更が元に戻りますが、まずは予備の PC か仮想マシンで試してください。
 >
-> **ダウンロードは [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases) からのみ。** WinRust Refork に公式サイトはありません。`winrust.com` は当プロジェクトとは無関係です。
+> **ダウンロードは [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases) からのみ。** WinRust REfork に公式サイトはありません。`winrust.com` は当プロジェクトとは無関係です。
 
 ## 機能
 
@@ -306,7 +306,7 @@ flowchart LR
 
 1 台のマシン（Windows 11、Ryzen ノート、NTFS の SSD）での計測です。桁の目安であり、厳密な実験値ではありません。
 
-| 項目 | Windows | WinRust Refork | |
+| 項目 | Windows | WinRust REfork | |
 |---|---|---|---|
 | C: 全体からファイルを探す（rust-search と、1 フォルダーへの `dir /s`） | 8,340 ms | 45 ms | **185 倍速い** |
 | 小さなファイル 5,000 個、約 160 MB のコピー（独自のコピー機能と IFileOperation） | 16.3 秒 | 2.3 秒 | **7 倍速い** |
@@ -366,7 +366,7 @@ plugin-launcher autoupdate                    (今すぐ更新を 1 回確認)
 
 ## クレジット
 
-WinRust Refork は [Lemxy による WinRust](https://github.com/Lemxy/WinRust) のフォークです。インストーラーの土台、rust-search、ファイルのコピー機能、システム周りの作業の多くは、そのプロジェクトと[コントリビューター](CONTRIBUTORS.md)によるものです。WinRust Refork へのバグ報告やアイデアは[こちらの issues](https://github.com/naufalalamsyah453/winrust-refork/issues) へ。
+WinRust REfork は [Lemxy による WinRust](https://github.com/Lemxy/WinRust) のフォークです。インストーラーの土台、rust-search、ファイルのコピー機能、システム周りの作業の多くは、そのプロジェクトと[コントリビューター](CONTRIBUTORS.md)によるものです。WinRust REfork へのバグ報告やアイデアは[こちらの issues](https://github.com/naufalalamsyah453/winrust-refork/issues) へ。
 
 ## ライセンス
 

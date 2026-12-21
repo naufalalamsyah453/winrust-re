@@ -42,7 +42,7 @@ openssl pkeyutl -verify -pubin -inkey "$tmp/public.pem" -rawin -in "$tmp/manifes
 rm -f "$tmp/key.der"
 # Publish the numeric release first: the signed manifest points at this immutable asset.
 if ! gh release view "$version" >/dev/null 2>&1; then
-  gh release create "$version" "$tmp/WinRust.exe" "$tmp/manifest.txt" "$tmp/manifest.sig" --target "$GITHUB_SHA" --title "WinRust Refork $version" --latest=false --notes "Tested fork build $version. Signed Ed25519 update manifest and SHA-256 verification."
+  gh release create "$version" "$tmp/WinRust.exe" "$tmp/manifest.txt" "$tmp/manifest.sig" --target "$GITHUB_SHA" --title "WinRust REfork $version" --latest=false --notes "Tested fork build $version. Signed Ed25519 update manifest and SHA-256 verification."
 else
   mkdir "$tmp/existing"
   gh release download "$version" -p WinRust.exe -p manifest.txt -p manifest.sig -D "$tmp/existing"
@@ -55,8 +55,8 @@ cp "$tmp/WinRust.exe" "$tmp/plugin-launcher.exe"
 if gh release view latest >/dev/null 2>&1; then
   gh release upload latest "$tmp/plugin-launcher.exe" "$tmp/WinRust.exe" "$tmp/manifest.txt" "$tmp/manifest.sig" --clobber
   gh api --method PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true >/dev/null
-  gh release edit latest --title "WinRust Refork Latest ($version)" --latest --notes "Signed fork build $version ($GITHUB_SHA). Stable download: plugin-launcher.exe. Existing upstream-channel installations must run this installer once to migrate."
+  gh release edit latest --title "WinRust REfork Latest ($version)" --latest --notes "Signed fork build $version ($GITHUB_SHA). Stable download: plugin-launcher.exe. Existing upstream-channel installations must run this installer once to migrate."
 else
-  gh release create latest "$tmp/plugin-launcher.exe" "$tmp/WinRust.exe" "$tmp/manifest.txt" "$tmp/manifest.sig" --target "$GITHUB_SHA" --title "WinRust Refork Latest ($version)" --latest --notes "Signed fork build $version ($GITHUB_SHA)."
+  gh release create latest "$tmp/plugin-launcher.exe" "$tmp/WinRust.exe" "$tmp/manifest.txt" "$tmp/manifest.sig" --target "$GITHUB_SHA" --title "WinRust REfork Latest ($version)" --latest --notes "Signed fork build $version ($GITHUB_SHA)."
 fi
 echo "Published $version as latest."

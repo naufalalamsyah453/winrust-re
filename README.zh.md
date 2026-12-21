@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="assets/logo.svg" alt="WinRust Refork 标志" width="80" valign="middle"> WinRust Refork
+  <img src="assets/logo.svg" alt="WinRust REfork 标志" width="80" valign="middle"> WinRust REfork
 </h1>
 
 <p align="center">
@@ -21,21 +21,21 @@
   任务栏、开始菜单、文件资源管理器、设置、任务管理器和 Windows 搜索，全部重做成由 GPU 绘制的小型原生程序，另外还有我们自己的终端。不用 .NET，也不用 WebView：每个窗口都在几十毫秒内打开，浅色深色都是同一套设计，安装程序改动的一切都能一键还原。
 </p>
 
-<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>下载 WinRust Refork</ins></a> &nbsp;·&nbsp; <a href="#安装"><ins>安装</ins></a> &nbsp;·&nbsp; <a href="#功能"><ins>浏览功能 →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/naufalalamsyah453/winrust-refork/releases/latest"><ins>下载 WinRust REfork</ins></a> &nbsp;·&nbsp; <a href="#安装"><ins>安装</ins></a> &nbsp;·&nbsp; <a href="#功能"><ins>浏览功能 →</ins></a></h3>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.webp">
-    <img src="docs/screenshots/hero.webp" width="960" alt="铺满屏幕的 WinRust Refork 开始菜单：顶部一排三个桌面，下面是搜索框、应用标签、带文件夹的应用网格、最近打开的文件，底部是任务栏">
+    <img src="docs/screenshots/hero.webp" width="960" alt="铺满屏幕的 WinRust REfork 开始菜单：顶部一排三个桌面，下面是搜索框、应用标签、带文件夹的应用网格、最近打开的文件，底部是任务栏">
   </picture>
 </p>
 
 <p align="center"><sub>本页所有图片都由程序自己在无窗口模式下用演示数据绘制（<a href="scripts/readme-shots.py">scripts/readme-shots.py</a>），并跟随你的 GitHub 主题切换。</sub></p>
 
 > [!WARNING]
-> WinRust Refork 会关闭 Windows 搜索、隐藏任务栏，还可以代替资源管理器成为外壳。exe 没有代码签名，所以 SmartScreen 会发出警告。如果已开启系统保护，安装前会创建还原点，卸载时会撤销所有改动，但请先在备用电脑或虚拟机上试用。
+> WinRust REfork 会关闭 Windows 搜索、隐藏任务栏，还可以代替资源管理器成为外壳。exe 没有代码签名，所以 SmartScreen 会发出警告。如果已开启系统保护，安装前会创建还原点，卸载时会撤销所有改动，但请先在备用电脑或虚拟机上试用。
 >
-> **请只从 [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases) 下载。** WinRust Refork 没有官方网站：`winrust.com` 与本项目无关。
+> **请只从 [GitHub Releases](https://github.com/naufalalamsyah453/winrust-refork/releases) 下载。** WinRust REfork 没有官方网站：`winrust.com` 与本项目无关。
 
 ## 功能
 
@@ -306,7 +306,7 @@ flowchart LR
 
 一台机器（Windows 11，Ryzen 笔记本，NTFS SSD）；只代表数量级，不是实验室结果。
 
-| 项目 | Windows | WinRust Refork | |
+| 项目 | Windows | WinRust REfork | |
 |---|---|---|---|
 | 在整个 C: 中查找文件（rust-search 对比在一个文件夹上运行 `dir /s`） | 8,340 ms | 45 ms | **快 185 倍** |
 | 复制 5,000 个小文件，约 160 MB（自研复制器对比 IFileOperation） | 16.3 s | 2.3 s | **快 7 倍** |
@@ -366,7 +366,7 @@ plugin-launcher autoupdate                    (立即检查一次更新)
 
 ## 致谢
 
-WinRust Refork 是 [Lemxy 的 WinRust](https://github.com/Lemxy/WinRust) 的分支。安装程序的基础、rust-search、文件复制器以及大部分系统层面的工作来自该项目及其[贡献者](CONTRIBUTORS.md)。WinRust Refork 的问题和想法请提交到[我们的 issues](https://github.com/naufalalamsyah453/winrust-refork/issues)。
+WinRust REfork 是 [Lemxy 的 WinRust](https://github.com/Lemxy/WinRust) 的分支。安装程序的基础、rust-search、文件复制器以及大部分系统层面的工作来自该项目及其[贡献者](CONTRIBUTORS.md)。WinRust REfork 的问题和想法请提交到[我们的 issues](https://github.com/naufalalamsyah453/winrust-refork/issues)。
 
 ## 许可证
 
