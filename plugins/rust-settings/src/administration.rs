@@ -9,6 +9,8 @@ use crate::system_configuration::{review_startup, StartupReview};
 use winrust_ui::widgets::picker::{Picker, Choice};
 use winrust_common::guarded_save::SaveTarget;
 
+mod firewall;
+const RULE: Id = 15;
 const STARTUP: Id = 13;
 const EXPORT: Id = 14;
 const READY: u32 = 0x8041;
@@ -31,7 +33,7 @@ const ROW_FIRST: Id = 200;
 
 /// What a worker brings back: a list, or one object's properties after a
 /// change (its error, if the change failed).
-enum Reply { Startup(Result<StartupReview, String>), Saved(Result<(), String>), List(Snapshot), Detail(Option<String>, Snapshot) }
+enum Reply { Rule(Result<Entry, String>), Startup(Result<StartupReview, String>), Saved(Result<(), String>), List(Snapshot), Detail(Option<String>, Snapshot) }
 
 #[derive(Default)]
 struct Detail { key: String, name: String, rows: Vec<Entry>, page: usize, confirm: Option<Action>, startup: Option<StartupReview> }
@@ -46,6 +48,7 @@ struct Admin {
     detail: Option<Detail>,
     picker: Option<Picker>,
     saving: bool,
+    editor: Option<firewall::Editor>,
     monitor: Monitor,
     paused: bool,
     hwnd: isize,
@@ -107,7 +110,7 @@ fn open_elevated(tab: Tab) -> bool {
 impl Admin {
     fn new(tab: Tab) -> Self {
         Self { tab, page: 0, data: vec![], query: String::new(), status: String::new(), rx: None, detail: None,
-            picker: None, saving: false, monitor: Monitor::default(), paused: false, hwnd: 0, elevated: false }
+            picker: None, saving: false, editor: None, monitor: Monitor::default(), paused: false, hwnd: 0, elevated: false }
     }
     /// Start a worker. A newer one simply replaces the receiver, so a late
     /// answer of an abandoned page is dropped.
@@ -234,6 +237,20 @@ impl Admin {
     }
     fn finish(&mut self, reply: Reply) {
         match reply {
+            Reply::Rule(result) => {
+                self.saving = false;
+                match result {
+                    Err(e) => {
+                        self.status = e;
+                        if let Some(d) = &mut self.detail { d.rows.clear(); }
+                    }
+                    Ok([_, name, _, key]) => {
+                        self.detail = Some(Detail { key: key.clone(), name, ..Detail::default() });
+                        self.status = "Saved disabled. Reading effective settings…".into();
+                        self.work(move || Reply::Detail(Some(String::new()), ops::detail(Tab::Firewall, &key)));
+                    }
+                }
+            }
             Reply::Saved(result) => {
                 self.saving = false;
                 self.status = match result {
@@ -368,6 +385,7 @@ impl App for Admin {
             p.draw(c, f, Rect::new(12.0, 46.0, w - 24.0, h - 58.0));
             return
         }
+        if let Some(editor) = &self.editor { editor.draw(c, f); return }
         let tw = (w - 40.0) / Tab::ALL.len() as f32;
         for (i, t) in Tab::ALL.iter().enumerate() {
             button(c, f, TAB_FIRST + i as Id, Rect::new(20.0 + i as f32 * tw, 52.0, tw - 4.0, 34.0), t.title(),
@@ -416,6 +434,9 @@ impl App for Admin {
                     button(c, f, ACTION_FIRST + i as Id, Rect::new(x, foot, 110.0, 32.0), a.label(), Kind::Quiet);
                     x += 118.0;
                 }
+                if self.tab == Tab::Firewall && self.elevated && d.key.starts_with("rule:") {
+                    button(c, f, RULE, Rect::new(x, foot, 145., 32.), "Edit port rule", Kind::Quiet);
+                }
                 if self.tab == Tab::Services && self.elevated && !ops::critical(&d.key) {
                     button(c, f, STARTUP, Rect::new(x, foot, 145.0, 32.0), "Startup type", Kind::Quiet);
                 }
@@ -451,6 +472,10 @@ impl App for Admin {
             c.text_fit(&format!("{} / {}", self.page + 1, rows.len().div_ceil(PAGE).max(1)), Rect::new(370.0, foot, 90.0, 32.0), look::BODY, look::T2, Align::Center);
         }
         if (self.page + 1) * PAGE < rows.len() { button(c, f, NEXT, Rect::new(465.0, foot, 76.0, 32.0), "Next", Kind::Quiet); }
+        if self.tab == Tab::Firewall && self.rx.is_none() {
+            button(c, f, if self.elevated { RULE } else { ELEVATE }, Rect::new(550., foot, 166., 32.),
+                if self.elevated { "New port rule" } else { "Run as administrator" }, Kind::Quiet);
+        }
         if self.tab.live() { button(c, f, PAUSE, Rect::new(549.0, foot, 92.0, 32.0), if self.paused { "Resume" } else { "Pause" }, Kind::Quiet); }
         button(c, f, CONSOLE, Rect::new(w - 208.0, foot, 188.0, 32.0), "Open in Windows", Kind::Accent);
     }
@@ -460,9 +485,29 @@ impl App for Admin {
             return
         }
         if b != Button::Left || self.saving { return }
+        if let Some(editor) = &mut self.editor {
+            if id == CANCEL { self.editor = None; }
+            else if let Some(data) = editor.click(id, cx) {
+                self.editor = None;
+                self.status = "Saving disabled rule…".into();
+                self.work(move || Reply::Rule(firewall::write(data)));
+                self.saving = self.rx.is_some();
+            }
+            cx.invalidate();
+            return
+        }
         if self.detail.as_ref().is_some_and(|d| d.confirm.is_some() || d.startup.is_some())
             && !matches!(id, CONFIRM | CANCEL) { return }
         match id {
+            RULE if self.tab == Tab::Firewall && self.elevated && self.rx.is_none() => {
+                self.editor = match &self.detail {
+                    Some(d) => firewall::Editor::load(&d.key, &d.rows),
+                    None => Some(firewall::Editor::new()),
+                };
+                if self.editor.is_none() {
+                    self.status = "Edit disabled local TCP/UDP rules with one port and one profile. Use Windows for other rules.".into();
+                }
+            }
             STARTUP => { self.preview_startup(); cx.focus(CANCEL); }
             EXPORT if self.tab == Tab::Performance && self.rx.is_none() => {
                 if self.monitor.log.is_empty() { cx.toast("Wait for a performance sample first.", None); }
@@ -514,7 +559,8 @@ impl App for Admin {
     }
     fn text(&mut self, v: &str, cx: &mut Cx) {
         if let Some(p) = &mut self.picker { p.text(v, cx); return }
-        if self.detail.is_some() { return }
+        if let Some(editor) = &mut self.editor { editor.text(v); cx.invalidate(); return }
+        if self.detail.is_some() || self.saving { return }
         self.query.extend(v.chars().filter(|c| !c.is_control()).take(100usize.saturating_sub(self.query.chars().count())));
         self.page = 0;
         cx.invalidate();
@@ -526,6 +572,11 @@ impl App for Admin {
             return used
         }
         if self.saving { return true }
+        if let Some(editor) = &mut self.editor {
+            if editor.key(vk) { self.editor = None; }
+            cx.invalidate();
+            return true
+        }
         match vk {
             8 if self.detail.is_none() => { self.query.pop(); self.page = 0; }
             27 => {
@@ -547,9 +598,10 @@ impl App for Admin {
     fn release(&mut self,id:Id,_:&mut Cx){if let Some(p)=&mut self.picker{p.release(id);}}
     fn close(&mut self, cx: &mut Cx) -> bool {
         if self.picker.is_some() { self.export_choice(Choice::Cancel, cx); return false }
+        if self.editor.take().is_some() { cx.invalidate(); return false }
         !(self.saving || (self.detail.is_some() && self.rx.is_some()))
     }
-    fn wheel(&mut self, _: Option<Id>, _: f32, dy: f32, _: Mods, cx: &mut Cx) { if let Some(p) = &mut self.picker { p.wheel(dy, cx); return } self.advance(dy < 0.0); cx.invalidate(); }
+    fn wheel(&mut self, _: Option<Id>, _: f32, dy: f32, _: Mods, cx: &mut Cx) { if let Some(p) = &mut self.picker { p.wheel(dy, cx); return } if self.editor.is_some() { return } self.advance(dy < 0.0); cx.invalidate(); }
 }
 
 impl Admin {
