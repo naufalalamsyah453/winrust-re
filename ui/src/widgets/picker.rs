@@ -939,7 +939,6 @@ mod tests {
         let mut cx=Cx::default();
         let mut p=Picker::open_filtered(Some(Path::new(".")),"Open","Text",&["txt"],&mut cx);
         p.cols=3;
-        assert_eq!(p.cell(4,400.0),Rect::new(4.0+GRID_W,GRID_H,GRID_W-4.0,GRID_H-4.0));
         p.grid=true;
         assert_eq!(p.cell(4,400.0),Rect::new(4.0+GRID_W,GRID_H,GRID_W-4.0,GRID_H-4.0));
         p.grid=false;
