@@ -14,6 +14,8 @@ pub(super) struct Shared {
     pub(super) round: ID2D1StrokeStyle1,
     /// The built-in Inter, when the system can use it.
     pub(super) inter: Option<(IDWriteFactory6, IDWriteFontCollection2)>,
+    /// The built-in Noto Color Emoji (Android's emoji), for text set in [`EMOJI_FAMILY`].
+    pub(super) emoji: Option<IDWriteFontCollection2>,
     pub(super) face: &'static str,
 }
 
@@ -66,7 +68,8 @@ pub(super) fn shared() -> Result<Rc<Shared>> {
             None,
         )?;
         let (inter, face) = (inter(&dwrite), pick_face(&dwrite));
-        Rc::new(Shared { factory, dwrite, wic, round, inter, face })
+        let emoji = emoji(&dwrite);
+        Rc::new(Shared { factory, dwrite, wic, round, inter, emoji, face })
     };
     SHARED.set(Some(s.clone()));
     Ok(s)

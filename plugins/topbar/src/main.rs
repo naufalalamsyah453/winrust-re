@@ -39,6 +39,7 @@ mod qs;
 mod settings;
 mod start_icon;
 mod emoji;
+mod emoji_data;
 mod focus;
 mod file_assist;
 mod menus;

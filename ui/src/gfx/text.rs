@@ -64,6 +64,12 @@ impl Font {
 static INTER: &[u8] = include_bytes!("../../fonts/InterVariable.ttf");
 const INTER_FAMILY: &str = "Inter Variable";
 
+/// Android's emoji, built in: the emoji of Unicode 15.1 from Noto Color Emoji (SIL OFL 1.1, `fonts/NotoColorEmoji-LICENSE.txt`), without
+/// the skin-tone variants. Text set in this family (see [`Font::family`]) is drawn with it, in colour.
+static EMOJI: &[u8] = include_bytes!("../../fonts/NotoColorEmoji.ttf");
+/// The family name of the built-in emoji font.
+pub const EMOJI_FAMILY: &str = "Noto Color Emoji";
+
 /// Fallbacks when the system cannot load a variable font from memory (DirectWrite before Windows 10 1709).
 const FACES: [&str; 3] = ["Inter", "Segoe UI Variable Text", "Segoe UI"];
 
@@ -156,6 +162,13 @@ impl Gfx {
         // SAFETY: plain DirectWrite object creation.
         let t: IDWriteTextFormat = unsafe {
             match (&self.inter, f.family) {
+                (_, Some(EMOJI_FAMILY)) => {
+                    let coll = self.emoji.as_ref().and_then(|c| c.cast::<windows::Win32::Graphics::DirectWrite::IDWriteFontCollection>().ok());
+                    let fam = if coll.is_some() { EMOJI_FAMILY } else { "Segoe UI Emoji" };
+                    self.dwrite
+                        .CreateTextFormat(&HSTRING::from(fam), coll.as_ref(), DWRITE_FONT_WEIGHT(400), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, f.size, w!("en-us"))
+                        .ok()?
+                }
                 (_, Some(fam)) => self
                     .dwrite
                     .CreateTextFormat(&HSTRING::from(fam), None, DWRITE_FONT_WEIGHT(i32::from(f.weight)), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, f.size, w!("en-us"))
@@ -207,6 +220,23 @@ pub(super) fn inter(dw: &IDWriteFactory) -> Option<(IDWriteFactory6, IDWriteFont
         let set = builder.CreateFontSet().ok()?;
         let coll = f6.CreateFontCollectionFromFontSet(&set, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC).ok()?;
         Some((f6, coll))
+    }
+}
+
+/// The built-in emoji font as a font collection of its own; `None` where DirectWrite cannot load a font from memory (Windows before 10
+/// 1703), and the system's own emoji font is used then.
+pub(super) fn emoji(dw: &IDWriteFactory) -> Option<IDWriteFontCollection2> {
+    // SAFETY: the font data is 'static, so the in-memory file reference never outlives it.
+    unsafe {
+        let f6 = dw.cast::<IDWriteFactory6>().ok()?;
+        let loader = f6.CreateInMemoryFontFileLoader().ok()?;
+        f6.RegisterFontFileLoader(&loader).ok()?;
+        let file = loader.CreateInMemoryFontFileReference(&f6, EMOJI.as_ptr().cast(), EMOJI.len() as u32, None::<&IUnknown>).ok()?;
+        let builder = f6.CreateFontSetBuilder().ok()?;
+        let from_memory: &IDWriteFontSetBuilder1 = &builder;
+        from_memory.AddFontFile(&file).ok()?;
+        let set = builder.CreateFontSet().ok()?;
+        f6.CreateFontCollectionFromFontSet(&set, windows::Win32::Graphics::DirectWrite::DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE).ok()
     }
 }
 
@@ -322,5 +352,24 @@ impl Canvas<'_> {
         let (rt, b) = (self.rt(), self.brush(c));
         // SAFETY: drawing inside BeginDraw/EndDraw.
         unsafe { rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &lay, &b, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+    }
+}
+
+#[cfg(test)]
+mod emoji_font_tests {
+    use super::*;
+    #[test]
+    fn the_built_in_emoji_font_loads_and_names_its_family() {
+        // SAFETY: a DirectWrite factory of this test's own.
+        unsafe {
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let Some(coll) = emoji(&dw) else {
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "the CI runner loads fonts from memory");
+                return; // an older Windows uses the system emoji font
+            };
+            let (mut idx, mut found) = (0u32, windows::core::BOOL(0));
+            coll.FindFamilyName(&HSTRING::from(EMOJI_FAMILY), &mut idx, &mut found).unwrap();
+            assert!(found.as_bool(), "the family {EMOJI_FAMILY} is in the built-in collection");
+        }
     }
 }
