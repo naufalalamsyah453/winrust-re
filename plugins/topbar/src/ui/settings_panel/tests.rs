@@ -231,3 +231,14 @@ fn arrangement_rows_are_searchable_and_escape_cancels_shortcut_edit() {
     assert!(p.key(0x1b,&mut cx));
     assert!(!p.choosing_key);
 }
+
+#[test]
+fn the_update_line_names_the_phase_the_file_and_the_bytes() {
+    use winrust_common::update_progress::Progress;
+    let p = |phase: &str| Progress { phase: phase.into(), index: 2, total: 5, name: "topbar.exe".into(), got: 3 << 20, size: 6 << 20, msg: "0.8.44".into(), ..Default::default() };
+    let d = super::progress_label(&p("download"));
+    assert!(d.contains("2 / 5") && d.contains("topbar.exe") && d.contains("3.0 MB / 6.0 MB"), "{d}");
+    let i = super::progress_label(&p("install"));
+    assert!(i.contains("2 / 5") && i.contains("topbar.exe") && !i.contains("MB"), "{i}");
+    assert!(super::progress_label(&p("done")).contains("0.8.44"));
+}

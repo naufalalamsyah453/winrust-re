@@ -500,6 +500,11 @@ pub struct SettingsPanel {
     /// The emoji picker's shortcut is being recorded.
     choosing_emoji: bool,
     upd: Upd,
+    /// What the updater says it is doing (`winrust_common::update_progress`), read while a check runs and kept for its result.
+    prog: Option<winrust_common::update_progress::Progress>,
+    prog_read: u64,
+    /// When "Check now" was pressed (Unix milliseconds): a progress file from before it is an earlier run's.
+    click_unix: u64,
     /// What is typed in the search field of the main page.
     query: String,
     items: Vec<Item>,
@@ -531,6 +536,9 @@ impl SettingsPanel {
             choosing_key: false,
             choosing_emoji: false,
             upd: Upd::Idle,
+            prog: None,
+            prog_read: 0,
+            click_unix: 0,
             query: String::new(),
             items: Vec::new(),
             size: (W, MAIN_H),
@@ -547,6 +555,7 @@ impl SettingsPanel {
         self.dir = dir;
         self.open = open;
         self.upd = upd;
+        if upd == Upd::Idle { self.prog = None; }
         self.tiled = tiled;
         self.del = del;
     }
@@ -1222,9 +1231,10 @@ impl SettingsPanel {
         let back = t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "返回");
         b.put(BACK, Rect::new(PAD, PAD, 6.0 + 16.0 + 8.0 + m(back, BODY).ceil() + 10.0, 36.0), K::Back);
         // the hero: padding 20 18 18, the logo row 56, the check row 34 after 16
-        b.put(0, Rect::new(10.0, 48.0, 372.0, 144.0), K::Hero { when: self.when_text() });
+        let hero_h = if self.prog.is_some() || matches!(self.upd, Upd::Busy(_)) { 170.0 } else { 144.0 };
+        b.put(0, Rect::new(10.0, 48.0, 372.0, hero_h), K::Hero { when: self.when_text() });
         b.put(CHECK_NOW, Rect::new(10.0 + 372.0 - 18.0 - 118.5, 140.0, 118.5, 34.0), K::Hit);
-        let mut y = 200.0;
+        let mut y = 56.0 + hero_h;
         // the card of switches: the updater and the signatures
         let auto = (self.info.auto)();
         let t1 = t!("Обновлять автоматически", "Install updates automatically");
@@ -1261,7 +1271,14 @@ impl SettingsPanel {
         y + PAD
     }
 
+    /// The updater's file, when it is of the run that "Check now" started.
+    fn read_progress(&self) -> Option<winrust_common::update_progress::Progress> {
+        let dir = winrust_common::installed(r"WinRust\WinRust.exe")?.parent()?.to_path_buf();
+        winrust_common::update_progress::read(&dir).filter(|p| p.at + 2000 >= self.click_unix)
+    }
+
     fn when_text(&self) -> String {
+        if let Some(p) = &self.prog { return progress_label(p); }
         match self.upd {
             Upd::Busy(_) => t!("Связываюсь с GitHub…", "Contacting GitHub…").to_string(),
             Upd::Done(_) => t!("Проверка запущена", "The check was started").to_string(),
@@ -1404,10 +1421,19 @@ impl Content for SettingsPanel {
         let open_at = *self.open_at.get_or_insert(now);
         match self.upd {
             Upd::Busy(None) => self.upd = Upd::Busy(Some(now)),
-            Upd::Busy(Some(at)) if now.saturating_sub(at) >= 1600 => self.upd = Upd::Done(now),
+            Upd::Busy(Some(at)) => {
+                if now.saturating_sub(self.prog_read) >= 250 {
+                    self.prog_read = now;
+                    self.prog = self.read_progress();
+                }
+                // done when the updater says so; when it says nothing at all (the task did not start) the check ends after 30 s
+                if self.prog.as_ref().is_some_and(|p| p.finished()) || (self.prog.is_none() && now.saturating_sub(at) >= 30_000) {
+                    self.upd = Upd::Done(now);
+                }
+            }
             _ => {}
         }
-        let d = Dc { walls: self.walls.as_ref(), accent: Rgba::colorref(pal().accent), now, open_at, upd: self.upd, version: self.info.version.clone(), themes: self.themes.clone() };
+        let d = Dc { prog: self.prog.clone(), walls: self.walls.as_ref(), accent: Rgba::colorref(pal().accent), now, open_at, upd: self.upd, version: self.info.version.clone(), themes: self.themes.clone() };
         let leave = f.fade_out(100);
         // the page arrives: pgF / pgB, .3 s
         let (po, pdx) = match self.dir {
@@ -1742,6 +1768,8 @@ impl Content for SettingsPanel {
             CHECK_NOW => {
                 if !matches!(self.upd, Upd::Busy(_)) {
                     self.upd = Upd::Busy(None);
+                    self.prog = None;
+                    self.click_unix = winrust_common::update_progress::now();
                     cx.run(move || act(Act::CheckUpdate));
                 }
             }
@@ -1860,3 +1888,24 @@ impl SettingsPanel {
 
 #[cfg(test)]
 mod tests;
+
+/// Bytes as "3.2 MB".
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1 << 20 { format!("{:.1} MB", bytes as f64 / f64::from(1u32 << 20)) } else { format!("{} KB", bytes.div_ceil(1024)) }
+}
+
+/// What the updater is doing, in a line: the phase, the file in hand of how many, and for a download how much of it is in.
+pub(super) fn progress_label(p: &winrust_common::update_progress::Progress) -> String {
+    match p.phase.as_str() {
+        "check" => t!("Связываюсь с GitHub…", "Contacting GitHub…").to_string(),
+        "download" => {
+            let bytes = if p.size > 0 { format!(" \u{b7} {} / {}", size_text(p.got), size_text(p.size)) } else if p.got > 0 { format!(" \u{b7} {}", size_text(p.got)) } else { String::new() };
+            format!("{} {} / {} \u{b7} {}{}", t!("Загрузка", "Downloading"), p.index, p.total, p.name, bytes)
+        }
+        "install" => format!("{} {} / {} \u{b7} {}", t!("Установка", "Installing"), p.index, p.total, p.name),
+        "done" => format!("{} {}", t!("Обновлено до", "Updated to"), p.msg),
+        "uptodate" => format!("{} ({})", t!("Установлена последняя версия", "Already up to date"), p.msg),
+        "off" => t!("Автообновление выключено: включите его ниже", "Automatic updates are off: turn them on below").to_string(),
+        _ => format!("{}: {}", t!("Не удалось обновить", "The update failed"), p.msg.chars().take(70).collect::<String>()),
+    }
+}

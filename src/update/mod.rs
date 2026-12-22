@@ -6,6 +6,7 @@
 //! A running exe cannot be overwritten but can be renamed: the old one becomes `<name>.exe.old` (deleted on the next run)
 //! and the new one is used from the program's next start (sign-in, reboot, or when rs-shell restarts it).
 use crate::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 mod manifest;
 mod swap;
 pub(crate) use manifest::{is_not_found, sha256_hex, ver}; // also the terminal's download (install/terminal.rs)
@@ -53,6 +54,51 @@ pub(crate) fn targets(name: &str) -> Vec<PathBuf> {
 fn fetch(url: &str, dst: &Path) -> Result<(), String> {
     let curl = PathBuf::from(env::var("SystemRoot").unwrap_or(r"C:\Windows".into())).join(r"System32\curl.exe");
     run(&curl.to_string_lossy(), &["-fsSL", "--retry", "2", "--max-time", "600", "-o", &dst.to_string_lossy(), url])
+}
+
+/// A run of the updater told to the settings panel (`winrust_common::update_progress`): the phase, the file in hand and how far the
+/// whole update is.
+#[allow(clippy::too_many_arguments)] // one record of the file: every field of it
+fn report(phase: &str, index: usize, total: usize, name: &str, got: u64, size: u64, pct: f32, msg: &str) {
+    use winrust_common::update_progress::{Progress, now, write};
+    write(&home(), &Progress { at: now(), phase: phase.into(), index, total, name: name.into(), got, size, pct, msg: msg.into() });
+}
+
+/// Something was swapped in during this run (the end of it says "updated" and not "up to date").
+static SWAPPED: AtomicBool = AtomicBool::new(false);
+/// The version of the release this run looked at.
+static SEEN: Mutex<String> = Mutex::new(String::new());
+
+/// The size of a release file, asked of the server before it is downloaded (the download then has a length to be a bar of).
+fn remote_size(url: &str) -> u64 {
+    let curl = PathBuf::from(env::var("SystemRoot").unwrap_or(r"C:\Windows".into())).join(r"System32\curl.exe");
+    let Ok(out) = std::process::Command::new(curl).args(["-sIL", "--max-time", "20", url]).creation_flags(0x0800_0000).output() else { return 0 };
+    content_length(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The last `Content-Length` of the headers of a request that was redirected (GitHub sends a download to its storage).
+fn content_length(headers: &str) -> u64 {
+    headers.lines().filter_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok())).last().unwrap_or(0)
+}
+
+/// [`fetch`] that says how many bytes are in (the size of the file being written) while curl works.
+fn fetch_counting(url: &str, dst: &Path, mut got: impl FnMut(u64)) -> Result<(), String> {
+    let curl = PathBuf::from(env::var("SystemRoot").unwrap_or(r"C:\Windows".into())).join(r"System32\curl.exe");
+    let mut child = std::process::Command::new(curl)
+        .args(["-fsSL", "--retry", "2", "--max-time", "600", "-o", &dst.to_string_lossy(), url])
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return if st.success() { Ok(()) } else { Err(format!("curl: {st}")) },
+            Ok(None) => {
+                got(fs::metadata(dst).map_or(0, |m| m.len()));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// Leftovers of earlier swaps whose program has exited since.
@@ -116,6 +162,7 @@ impl Drop for OneAtATime {
 pub(crate) fn autoupdate() -> Result<String, String> {
     // the one switch (`autoupdate off`): while it is off nothing runs, whoever started it (the task, a manual run, the respawn below)
     if !autoupdate_enabled() {
+        report("off", 0, 0, "", 0, 0, 0.0, "");
         return Ok(t!("автообновление отключено", "autoupdate: disabled", ja: "自動更新: 無効", pt: "autoupdate: desativado", zh: "自动更新：已禁用").into());
     }
     // One at a time: the daily task, a manual run and the respawn below would delete each other's download folder and interleave
@@ -126,8 +173,18 @@ pub(crate) fn autoupdate() -> Result<String, String> {
     let work = home().join("update"); // under Program Files: a normal user cannot swap a file between check and copy
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    SWAPPED.store(false, Ordering::Relaxed);
+    report("check", 0, 0, "", 0, 0, 2.0, "");
     let r = check(&work);
     let own = from_self(&work);
+    {
+        let seen = SEEN.lock().unwrap().clone();
+        match r.as_ref().err().or(own.as_ref().err()) {
+            Some(e) => report("error", 0, 0, "", 0, 0, 100.0, e),
+            None if SWAPPED.load(Ordering::Relaxed) => report("done", 0, 0, "", 0, 0, 100.0, &seen),
+            None => report("uptodate", 0, 0, "", 0, 0, 100.0, &seen),
+        }
+    }
     let _ = fs::remove_dir_all(&work);
     let term = term_refresh(); // its own release, in its own repository (install/terminal.rs)
     for r in [&r, &own, &term] {
@@ -205,6 +262,8 @@ fn from_self(work: &Path) -> Result<String, String> {
             Err(e) => errs.push(e),
         }
     }
+    let waiting = PAYLOAD.iter().filter(|(name, bytes)| !stale_targets(name, &sha256_hex(bytes)).0.is_empty()).count();
+    let mut at = 0;
     for (name, bytes) in PAYLOAD.iter() {
         if *name == "rs-launcher.exe" {
             if let Err(e) = add_run_helper(&bar_dir(), bytes) {
@@ -218,8 +277,13 @@ fn from_self(work: &Path) -> Result<String, String> {
             continue;
         }
         let tmp = work.join(name);
+        at += 1;
+        report("install", at, waiting, name, 0, 0, winrust_common::update_progress::percent("install", at, waiting, 0, 0, 0), &SEEN.lock().unwrap().clone());
         match fs::write(&tmp, bytes).map_err(|e| format!("{name}: {e}")).and_then(|_| swap_all(&tmp, &stale)) {
-            Ok(()) => done.push(*name),
+            Ok(()) => {
+                SWAPPED.store(true, Ordering::Relaxed);
+                done.push(*name)
+            }
             Err(e) => errs.push(e),
         }
     }
@@ -281,22 +345,44 @@ fn check(work: &Path) -> Result<String, String> {
     if recorded.as_ref() == Some(&new_v) && ver(own_version()).as_ref() == Some(&new_v) {
         return Ok(tf!("{}: всё актуально", "{}: up to date", ja: "{}: 最新です", pt: "{}: atualizado", zh: "{}：已是最新", m.version));
     }
+    *SEEN.lock().unwrap() = m.version.clone();
     let (mut done, mut errs) = (vec![], vec![]);
+    let mut todo = vec![];
     for (sha, name) in &m.files {
         let (stale, unreadable) = stale_targets(name, sha);
         errs.extend(unreadable);
-        if stale.is_empty() {
-            continue; // not installed, or already this version
+        if !stale.is_empty() {
+            todo.push((sha, name, stale)); // else: not installed, or already this version
         }
+    }
+    // everything is downloaded (and checked against the manifest) first, then everything is put in: two phases the panel shows
+    let url = |name: &str| format!("{BASE}/download/{}/{}", m.version, name.replace(' ', ".")); // the signed numeric release, never the latest alias; GitHub turns spaces in asset names into dots
+    let sizes: Vec<u64> = todo.iter().map(|(_, name, _)| remote_size(&url(name))).collect();
+    let all: u64 = if sizes.iter().all(|&n| n > 0) { sizes.iter().sum() } else { 0 };
+    let n = todo.len();
+    let (mut ready, mut before) = (vec![], 0u64);
+    for (k, (sha, name, stale)) in todo.into_iter().enumerate() {
+        use winrust_common::update_progress::percent;
+        report("download", k + 1, n, name, 0, sizes[k], percent("download", k + 1, n, before, 0, all), &m.version);
         let tmp = work.join(name);
-        // Download from the signed numeric release, never the mutable latest alias.
-        // GitHub turns spaces in asset names into dots.
-        let got = fetch(&format!("{BASE}/download/{}/{}", m.version, name.replace(' ', ".")), &tmp).and_then(|_| {
+        let got = fetch_counting(&url(name), &tmp, |b| report("download", k + 1, n, name, b, sizes[k], percent("download", k + 1, n, before, b, all), &m.version)).and_then(|_| {
             let b = fs::read(&tmp).map_err(|e| e.to_string())?;
             if sha256_hex(&b) == *sha { Ok(()) } else { Err(tf!("{name}: хеш не совпадает с манифестом", "{name}: hash does not match the manifest", ja: "{name}: ハッシュがマニフェストと一致しません", pt: "{name}: o hash não corresponde ao manifesto", zh: "{name}：哈希与清单不匹配")) }
         });
-        match got.and_then(|_| swap_all(&tmp, &stale)) {
-            Ok(()) => done.push(name.as_str()),
+        before += sizes[k];
+        match got {
+            Ok(()) => ready.push((name, tmp, stale)),
+            Err(e) => errs.push(e),
+        }
+    }
+    let n = ready.len();
+    for (k, (name, tmp, stale)) in ready.into_iter().enumerate() {
+        report("install", k + 1, n, name, 0, 0, winrust_common::update_progress::percent("install", k + 1, n, 0, 0, 0), &m.version);
+        match swap_all(&tmp, &stale) {
+            Ok(()) => {
+                SWAPPED.store(true, Ordering::Relaxed);
+                done.push(name.as_str());
+            }
             Err(e) => errs.push(e),
         }
     }
@@ -401,6 +487,13 @@ mod tests {
         for (name, _) in PAYLOAD {
             assert!(!targets(name).is_empty(), "{name} is in payload.txt but the updater would never replace an installed copy");
         }
+    }
+
+    #[test]
+    fn the_size_of_a_download_is_the_last_content_length_after_the_redirects() {
+        let headers = "HTTP/2 302\r\ncontent-length: 0\r\nlocation: https://objects.example/x\r\n\r\nHTTP/2 200\r\nContent-Length: 4721664\r\n\r\n";
+        assert_eq!(content_length(headers), 4_721_664);
+        assert_eq!(content_length("HTTP/2 404\r\n"), 0);
     }
 
     #[test]
