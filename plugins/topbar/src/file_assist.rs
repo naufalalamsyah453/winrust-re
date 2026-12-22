@@ -13,7 +13,9 @@ static ENABLED:AtomicBool=AtomicBool::new(false);
 static ACTIVE:AtomicBool=AtomicBool::new(false);
 thread_local! { static LAST:std::cell::Cell<Option<Target>>=const { std::cell::Cell::new(None) }; }
 fn key()->String{reg::user_path(r"HKCU\Software\WinRust\Topbar")}
-pub fn init(){ENABLED.store(reg::get_dword(&key(),PREF)==Some(1),Relaxed);}
+/// On unless the user turned it off: a missing value means on.
+fn pref_on()->bool{reg::get_dword(&key(),PREF)!=Some(0)}
+pub fn init(){ENABLED.store(pref_on(),Relaxed);}
 pub fn enabled()->bool{ENABLED.load(Relaxed)}
 pub fn toggle()->bool{
     let on=!enabled();
@@ -246,7 +248,7 @@ pub fn tick(){
 }
 
 pub fn assist(){
-    if proc::elevated() || reg::get_dword(&key(),PREF)!=Some(1){return}
+    if proc::elevated() || !pref_on(){return}
     let dialog=unsafe{GetForegroundWindow()};
     let Some(t)=(unsafe{identify(dialog)}) else{return};
     if std::env::args().nth(2)!=Some(t.dialog.to_string()) || std::env::args().nth(3)!=Some(t.pid.to_string()){return}
@@ -267,7 +269,7 @@ pub fn assist(){
         unsafe{notify(dialog,"The selection is too long for this dialog. Choose fewer files.")};
         return
     };
-    if reg::get_dword(&key(),PREF)!=Some(1){return}
+    if !pref_on(){return}
     unsafe{
         if identify(dialog)!=Some(t){return}
         if !fill(t.field as HWND,&text,paths.len()>1){
