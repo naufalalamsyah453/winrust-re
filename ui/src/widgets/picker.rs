@@ -154,6 +154,16 @@ struct Listing { dir: PathBuf, entries: Vec<Entry>, truncated: bool }
 
 /// Only normal drive paths are handled in the native browser. UNC, device
 /// namespaces and drive-relative paths stay in the explicit system fallback.
+/// A file type label as the button shows it: "Videos (*.mp4;*.mov)" becomes "Videos" when the list does not fit, and a name that is
+/// still too long ends in an ellipsis, so the text never runs out of the button into the box beside it.
+fn filter_caption(label:&str,max:usize)->String{
+    let max=max.max(4);
+    if label.chars().count()<=max{return label.to_owned()}
+    let name=label.split(" (").next().unwrap_or(label).trim();
+    if name.chars().count()<=max{return name.to_owned()}
+    name.chars().take(max-1).collect::<String>()+"…"
+}
+
 fn drive_path(path: &Path) -> bool {
     path.is_absolute() && matches!(path.components().next(),
         Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
@@ -833,7 +843,8 @@ impl Picker {
         if self.mode != Mode::Folder {
             let filter_width = (w*0.32).clamp(100.0,245.0);
             field::field(c,f,NAME,Rect::new(x+12.0,foot+5.0,w-30.0-filter_width,30.0),&mut self.name,"File name");
-            button(c,f,FILTER,Rect::new(x+w-12.0-filter_width,foot+5.0,filter_width,30.0),if self.txt || self.compat_groups.is_some() {self.filter_name.as_str()}else{"All files"},Kind::Quiet);
+            let caption=filter_caption(if self.txt || self.compat_groups.is_some() {self.filter_name.as_str()}else{"All files"},((filter_width-24.0)/7.5) as usize);
+            button(c,f,FILTER,Rect::new(x+w-12.0-filter_width,foot+5.0,filter_width,30.0),&caption,Kind::Quiet);
         } else {
             c.text_fit(&self.dir.to_string_lossy(),Rect::new(x+12.0,foot+5.0,w-24.0,30.0),look::BODY,look::T2,Align::Start);
         }
@@ -896,6 +907,12 @@ mod tests {
         assert!(list.entries.iter().any(|e| e.name=="日本語.txt"));
         assert!(text_file(std::ffi::OsStr::new("example.TXT")));
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_long_type_label_is_shortened_to_fit_its_button(){
+        assert_eq!(filter_caption("Text (*.txt)",20),"Text (*.txt)");
+        assert_eq!(filter_caption("All Supported Types (*.mp4;*.mov;*.mpv;*.vob;*.asf;*.wtv)",24),"All Supported Types");
+        assert_eq!(filter_caption("An extremely long name of a type (*.x)",10),"An extrem…");
     }
     #[test]
     fn image_open_filters_supported_extensions_and_stays_single_selection() {

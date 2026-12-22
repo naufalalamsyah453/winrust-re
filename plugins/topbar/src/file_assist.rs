@@ -1,7 +1,9 @@
-//! Optional companion for standard Open/Save dialogs. Never submits the host
-//! dialog. The normal-user helper reads only the file name box, the file type
-//! box and whether the file view takes several files, and sends back the chosen
-//! path or paths.
+//! Companion for standard Open/Save dialogs. The normal-user helper reads only
+//! the file name box, the file type box and whether the file view takes several
+//! files. While the WinRust picker is up the original dialog is hidden; the
+//! chosen path or paths go into its file name box and its default button (Open,
+//! Save or Select folder) is pressed, so the application receives the choice.
+//! A cancelled picker shows the original dialog again, untouched.
 use std::{ffi::{OsStr,OsString}, os::windows::ffi::OsStrExt, path::PathBuf, sync::atomic::{AtomicBool, Ordering::Relaxed}};
 use windows_sys::Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::*};
 use winrust_common::{reg, proc};
@@ -259,7 +261,11 @@ pub fn assist(){
     let mut rect:RECT=unsafe{std::mem::zeroed()};
     let over=(unsafe{GetWindowRect(dialog,&mut rect)}!=0).then_some([rect.left,rect.top,rect.right,rect.bottom]);
     let multiple=t.mode==Mode::Open && allows_multiple(dialog);
-    let paths=match browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over,multiple}){
+    // the original dialog steps aside while the WinRust one is up, and comes back if nothing is chosen
+    unsafe{show_dialog(dialog,false)};
+    let choice=browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over,multiple});
+    unsafe{show_dialog(dialog,true)};
+    let paths=match choice{
         Choice::Open(paths) if t.mode==Mode::Open && accepts_count(multiple,paths.len())=>paths,
         Choice::Folder(path) if t.mode==Mode::Folder=>vec![path],
         Choice::Save(path) if t.mode==Mode::Save=>vec![path],
@@ -274,8 +280,18 @@ pub fn assist(){
         if identify(dialog)!=Some(t){return}
         if !fill(t.field as HWND,&text,paths.len()>1){
             notify(dialog,"This application did not accept the selection. Use its original dialog.");
+        }else{
+            // the choice is made: confirm the dialog (Open, Save or Select folder) so the application receives it
+            PostMessageW(dialog,WM_COMMAND,IDOK as usize,0);
         }
     }
+}
+
+/// Hides or shows the other application's dialog without taking the focus from the picker.
+unsafe fn show_dialog(dialog:HWND,visible:bool){
+    if unsafe{IsWindow(dialog)}==0{return}
+    let flags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|if visible{SWP_SHOWWINDOW}else{SWP_HIDEWINDOW};
+    unsafe{SetWindowPos(dialog,std::ptr::null_mut(),0,0,0,0,flags)};
 }
 
 unsafe fn notify(dialog:HWND,message:&str){

@@ -110,7 +110,7 @@ impl App for Browser {
         let cap = Rect::new(0.0,0.0,w,36.0);
         c.fill(cap,0.0,explorer::BAR);
         let right = caption::window_buttons(c,f,cap);
-        c.text_fit(if self.assist.is_some() { "WinRust Explorer  ·  Confirm in the original app" } else { "WinRust Explorer" },Rect::new(14.0,0.0,right-24.0,36.0),
+        c.text_fit(if self.assist.is_some() { "WinRust Explorer  ·  The choice goes to the app" } else { "WinRust Explorer" },Rect::new(14.0,0.0,right-24.0,36.0),
                    explorer::BODY_M,explorer::T1,Align::Start);
         if let Some(p) = &mut self.picker { p.draw(c,f,Rect::new(0.0,36.0,w,h-36.0)); }
     }
