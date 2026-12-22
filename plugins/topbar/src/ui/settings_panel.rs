@@ -111,6 +111,8 @@ const GO_BUTTONS: i32 = 43;
 const START_ICON: i32 = 44;
 const EMOJI_GIF: i32 = 45;
 const FILE_ASSIST: i32 = 46;
+const EMOJI_KEY: i32 = 47;
+const EMOJI_CLICK: i32 = 48;
 const COLOR_ROW: i32 = 100; // + row
 const CHIP: i32 = 2000; // + row * 20 + chip (12 is "as in the theme")
 const OPACITY: i32 = 300;
@@ -210,6 +212,10 @@ impl Page {
 pub enum Act {
     StartIcon,
     EmojiGif,
+    /// The emoji picker's new shortcut, `modifiers << 8 | virtual key`.
+    EmojiKey(u32),
+    /// The emoji picker on a click in a text field, on or off.
+    EmojiClick,
     FileAssist,
     /// The bar's look, size or side changed: repaint, move, and bring the panel along.
     Relook,
@@ -491,6 +497,8 @@ pub struct SettingsPanel {
     follow: style::Follow,
     tiled: bool,
     choosing_key: bool,
+    /// The emoji picker's shortcut is being recorded.
+    choosing_emoji: bool,
     upd: Upd,
     /// What is typed in the search field of the main page.
     query: String,
@@ -521,6 +529,7 @@ impl SettingsPanel {
             follow: style::follow(),
             tiled: false,
             choosing_key: false,
+            choosing_emoji: false,
             upd: Upd::Idle,
             query: String::new(),
             items: Vec::new(),
@@ -1011,7 +1020,13 @@ impl SettingsPanel {
                         on: s.clipboard,
                     },
                     R::Sw { id: BEHAVIOR + 7, label: t!("Снимок выделенной области", "Capture a region", ja: "範囲を選択してキャプチャ", pt: "Capturar uma região", zh: "截取所选区域"), sub: t!("Вместо снимка всего экрана", "Instead of the whole screen", ja: "全画面の代わりに", pt: "Em vez da tela inteira", zh: "代替全屏截图"), kbd: &["PrtSc"], on: prt },
-                    R::Link(EMOJI_GIF, Row::new(KEYS, "Emoji and GIFs · Ctrl+Alt+.").chevron()),
+                    R::Link(EMOJI_KEY, Row {
+                        val: Val::Text(if self.choosing_emoji { "Press the shortcut".into() } else { crate::emoji::label(crate::emoji::shortcut()) }),
+                        sub: if self.choosing_emoji { "Hold Ctrl, Alt or Win and press a key · Esc cancels" } else { "Opens only at a text field you are typing in" },
+                        ..Row::new(KEYS, "Emoji picker shortcut")
+                    }),
+                    sw(EMOJI_CLICK, "Emoji picker on click", "Pops up at a text field when you click it, and types the emoji for you", crate::emoji::on_click()),
+                    R::Link(EMOJI_GIF, Row::new(KEYS, "Emoji and GIFs window").chevron()),
                 ],
             }, Grp { title: "Screenshot", rows: vec![
                 R::Seg { base: SHOT_COPY, label: "Copy selection shortcut", opts: vec!["Ctrl+C", "Ctrl+Shift+C", "Alt+C"], cur: usize::from(capture.copy_key) },
@@ -1458,6 +1473,21 @@ impl Content for SettingsPanel {
     }
 
     fn key(&mut self, vk: u32, _cx: &mut Cx) -> bool {
+        if self.choosing_emoji {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+            let act = self.info.act;
+            if vk == 0x1b { self.choosing_emoji = false; return true }
+            if matches!(vk, 0x10..=0x12 | 0x5b | 0x5c | 0xa0..=0xa5) { return true } // a modifier alone: wait for the key
+            // SAFETY: a query of the keyboard state.
+            let held = |k: i32| unsafe { GetAsyncKeyState(k) } < 0;
+            let mods = u32::from(held(0x12)) | u32::from(held(0x11)) << 1 | u32::from(held(0x10)) << 2 | u32::from(held(0x5b) || held(0x5c)) << 3;
+            let packed = mods << 8 | vk;
+            if crate::emoji::shortcut_ok(packed) {
+                self.choosing_emoji = false;
+                _cx.run(move || act(Act::EmojiKey(packed)));
+            } else { _cx.run(move || act(Act::Say("Use Ctrl, Alt or Win together with a key."))); }
+            return true;
+        }
         if self.choosing_key {
             let act = self.info.act;
             match vk {
@@ -1484,6 +1514,7 @@ impl Content for SettingsPanel {
         }
         let act = self.info.act;
         if id != TILE_KEY { self.choosing_key = false; }
+        if id != EMOJI_KEY { self.choosing_emoji = false; }
         match id {
             EDGE_SNAP | ASSIST => {
                 if !crate::arrange::toggle(if id == EDGE_SNAP { crate::arrange::NO_EDGES } else { crate::arrange::ASSIST }) {
@@ -1525,6 +1556,8 @@ impl Content for SettingsPanel {
             GO_BUTTONS => self.go(Page::Buttons, true),
             START_ICON => cx.run(move || act(Act::StartIcon)),
             EMOJI_GIF => cx.run(move || act(Act::EmojiGif)),
+            EMOJI_KEY => self.choosing_emoji = !self.choosing_emoji,
+            EMOJI_CLICK => cx.run(move || act(Act::EmojiClick)),
             FILE_ASSIST => cx.run(move || act(Act::FileAssist)),
             GO_WIDGETS => self.go(Page::Widgets, true),
             GO_WINDOWS => self.go(Page::Windows, true),

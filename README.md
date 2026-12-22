@@ -75,7 +75,7 @@ Open **Settings → About → Administration**. Review each change and confirm i
 | Snap Assist | Bar settings → Windows → Arranging. Enable suggestions for the other half of the screen after a side snap. |
 | Window tiling | Choose Auto, Columns, Rows or Grid. Each display arranges its own windows. Change the default Ctrl+Alt+W shortcut in Arranging. |
 | Compact file dialogs | Open, Save As and folder pickers share Explorer’s icons, pinned locations and drive list. [Application integration](integrations/file-dialog/README.md) is on by default and can be switched off. |
-| Emoji and GIFs | Ctrl+Alt+period opens a local picker. Select an emoji or GIF, then paste with Ctrl+V. GIFs paste as file attachments in compatible apps. |
+| Emoji and GIFs | A colour emoji popup opens at the caret when you click a text field (Bar settings can turn this off) or press the shortcut (Ctrl+Alt+period by default, changeable in Bar settings → Shortcuts), only while a text field of another app has the focus. Clicking an emoji types it into the field; clicking outside closes the popup. Password and read-only fields, and elevated apps, are skipped; if typing is not possible the emoji goes to the clipboard. GIFs still copy for pasting with Ctrl+V. |
 | Input | Settings → Keyboard & mouse offers accessibility controls and Precision Touchpad gestures on supported Windows 11 24H2+ devices. |
 | Accounts | Settings → Privacy shows the signed-in identity and local accounts, read-only. |
 | Default apps | Search for an extension or a protocol such as tel, sms, ftp, magnet or webcal. Windows association protections still apply. |

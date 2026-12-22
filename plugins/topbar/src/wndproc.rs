@@ -548,7 +548,8 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             bars::sync();
         }
         TILE_WINDOWS => run::ctrl_alt(wp),
-        WM_HOTKEY if wp == 902 => emoji::show(),
+        WM_HOTKEY if wp == 902 => emoji::hotkey(),
+        emoji::REKEY => { emoji::register(hwnd); }
         DESK_KEY => desks_win::key(wp),
         desks_wall::WALL_READY => desks_wall::ready(),
         crate::start_icon::CHANGED => bars::invalidate_all(),
