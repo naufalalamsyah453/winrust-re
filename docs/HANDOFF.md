@@ -72,6 +72,10 @@ Font viewer (`rust-settings/src/fonts.rs`, `--fonts`) dan `Font::family` di gfx.
 
 Updater (jalan sebagai SYSTEM) menulis fase, file, dan byte ke `update-progress.txt` (`common/src/update_progress.rs`); Bar settings → Updates membacanya dan menampilkan fase, progress bar, dan persen. Alur update tidak berubah (manifest bertanda tangan, hash, swap). Belum diuji dengan rilis nyata di desktop: unduhan lambat, update gagal di tengah, dan beberapa pengguna sekaligus perlu dilihat.
 
+## File picker tanpa blink (23 Desember 2026)
+
+Penyebab blink: dialog asli baru diambil alih oleh timer 100 ms (`file_assist::tick`), jadi sempat tampil beberapa frame. Kini hook WinEvent yang sudah ada (`refresh::win_event`, EVENT_OBJECT_SHOW) memanggil `file_assist::shown` seketika: dialog `#32770` milik proses lain dibuat transparan (layered, alpha 0) sebelum dianalisis, lalu dipindah keluar layar bila dialog file, atau dikembalikan opak bila bukan. Timer tetap sebagai cadangan. Batas: dari luar proses tidak mungkin menjamin nol frame; satu frame DWM yang sudah tergambar sebelum hook jalan masih mungkin. Belum diuji di desktop (aplikasi elevated tidak bisa dibuat transparan oleh UIPI).
+
 ## Titik awal yang sudah diverifikasi
 
 - [Rilis v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) dan tag latest saat serah terima menunjuk [1a326f3](https://github.com/naufalalamsyah453/winrust-refork/commit/1a326f363901141509a57f6d2241bfedf3a9eeba). [Workflow publikasi](https://github.com/naufalalamsyah453/winrust-refork/actions/runs/50737209669) memverifikasi tanda tangan manifest pembaruan. EXE tidak memiliki tanda tangan Authenticode.

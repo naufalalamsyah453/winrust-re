@@ -242,6 +242,54 @@ pub fn tick(){
         else{LAST.set(None)}
     }
     let Some(t)=(unsafe{identify(fg)}) else{return};
+    begin(t);
+}
+
+/// A window of another program was just shown (the bar's window-event hook tells it, in microseconds, instead of the next tick): a
+/// dialog that may be a file dialog is made see-through first, so not one frame of it is drawn while it is looked at, then either
+/// taken over (put out of sight) or, when it is some other dialog, made opaque again at once.
+pub fn shown(w:HWND){
+    if !enabled() || ACTIVE.load(Relaxed) || w.is_null(){return}
+    unsafe{
+        if class(w)!="#32770" || GetAncestor(w,GA_PARENT)!=GetDesktopWindow(){return}
+        let mut pid=0;
+        if GetWindowThreadProcessId(w,&mut pid)==0 || pid==std::process::id(){return}
+        let veiled=veil(w);
+        match identify(w){
+            Some(t)=>{ if LAST.get()!=Some(t){begin(t)} }
+            None=>{}
+        }
+        if veiled{unveil(w)}
+    }
+}
+
+/// Makes `w` fully transparent (a layered window at alpha 0); false when it is layered already (then it is left alone).
+unsafe fn veil(w:HWND)->bool{
+    unsafe{
+        let ex=GetWindowLongPtrW(w,GWL_EXSTYLE);
+        if ex&(WS_EX_LAYERED as isize)!=0{return false}
+        SetWindowLongPtrW(w,GWL_EXSTYLE,ex|WS_EX_LAYERED as isize);
+        if SetLayeredWindowAttributes(w,0,0,LWA_ALPHA)==0{
+            SetWindowLongPtrW(w,GWL_EXSTYLE,ex);
+            return false
+        }
+        true
+    }
+}
+
+/// Undoes [`veil`]: opaque again, and not layered.
+unsafe fn unveil(w:HWND){
+    unsafe{
+        if IsWindow(w)==0{return}
+        SetLayeredWindowAttributes(w,0,255,LWA_ALPHA);
+        let ex=GetWindowLongPtrW(w,GWL_EXSTYLE);
+        SetWindowLongPtrW(w,GWL_EXSTYLE,ex&!(WS_EX_LAYERED as isize));
+        windows_sys::Win32::Graphics::Gdi::RedrawWindow(w,std::ptr::null(),std::ptr::null_mut(),windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE|windows_sys::Win32::Graphics::Gdi::RDW_FRAME|windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN);
+    }
+}
+
+/// Takes a recognized dialog over: parks it and starts the helper that shows the WinRust picker.
+fn begin(t:Target){
     LAST.set(Some(t));
     ACTIVE.store(true,Relaxed);
     let home=unsafe{park(t.dialog as HWND)}; // out of sight before it is drawn on the screen
@@ -367,6 +415,21 @@ unsafe fn notify(dialog:HWND,message:&str){
 
 #[cfg(test)]
 mod tests{
+    #[test]fn a_veiled_window_is_transparent_and_comes_back_plain(){
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        let w=unsafe{CreateWindowExW(0,winrust_common::wide("STATIC").as_ptr(),winrust_common::wide("veil").as_ptr(),WS_POPUP,0,0,10,10,std::ptr::null_mut(),std::ptr::null_mut(),GetModuleHandleW(std::ptr::null()),std::ptr::null())};
+        assert!(!w.is_null());
+        let ex=||unsafe{GetWindowLongPtrW(w,GWL_EXSTYLE)} as u32;
+        assert_eq!(ex()&WS_EX_LAYERED,0);
+        unsafe{
+            assert!(veil(w));
+            assert_ne!(ex()&WS_EX_LAYERED,0);
+            assert!(!veil(w),"already layered: left alone");
+            unveil(w);
+        }
+        assert_eq!(ex()&WS_EX_LAYERED,0);
+        unsafe{DestroyWindow(w)};
+    }
     use super::*;
     #[test]fn only_recognized_file_titles(){
         assert_eq!(mode("File Upload"),Some(Mode::Open));

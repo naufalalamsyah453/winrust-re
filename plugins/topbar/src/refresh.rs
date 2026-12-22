@@ -318,6 +318,7 @@ pub(crate) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
     if id != 0 || child != 0 || w.is_null() {
         return; // only whole windows (not carets, cursors, parts of controls)
     }
+    if ev == 0x8002 { crate::file_assist::shown(w); } // a file dialog is put away before its first frame
     if ev == 0x8001 && restore_pending(w) { cancel_pending_restore(); }
     if ev == 0x8001 || ev == 0x0017 { window_motion::forget(w); }
     if ev == 0x0003 { window_motion::foreground(w); }
