@@ -8,6 +8,7 @@ pub(super) struct Dc<'a> {
     pub(super) now: u64,
     pub(super) open_at: u64,
     pub(super) upd: Upd,
+    pub(super) prog: Option<winrust_common::update_progress::Progress>,
     pub(super) version: String,
     pub(super) themes: Vec<Theme>,
 }
@@ -514,16 +515,24 @@ fn draw_hero(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, when: &str, d: &Dc<
     c.text(&d.version, Rect::new(r.x + 88.0, r.y + 45.5, 150.0, 24.0), Font::new(24.0, 600).tracking(-0.02).tabular(), INK, Align::Start);
     // the status chip
     let busy = matches!(d.upd, Upd::Busy(_));
-    let chip_text = match d.upd {
-        Upd::Busy(_) => t!("Проверяю", "Checking"),
-        Upd::Done(_) => t!("Проверка запущена", "Check started"),
-        Upd::Idle => t!("Установлена", "Installed"),
+    let phase = d.prog.as_ref().map_or("", |p| p.phase.as_str());
+    let failed = phase == "error";
+    let chip_text = match (d.upd, phase) {
+        (Upd::Busy(_), "download") => t!("Загрузка", "Downloading"),
+        (Upd::Busy(_), "install") => t!("Установка", "Installing"),
+        (Upd::Busy(_), _) => t!("Проверяю", "Checking"),
+        (Upd::Done(_), "done") => t!("Обновлено", "Updated"),
+        (Upd::Done(_), "uptodate") => t!("Актуально", "Up to date"),
+        (Upd::Done(_), "off") => t!("Выключено", "Off"),
+        (Upd::Done(_), "error") => t!("Ошибка", "Failed"),
+        (Upd::Done(_), _) => t!("Проверка запущена", "Check started"),
+        (Upd::Idle, _) => t!("Установлена", "Installed"),
     };
     let tw = c.measure(chip_text, MEDIUM.with_size(12.0)).ceil();
     let cw = 10.0 + 12.0 + 6.0 + tw + 10.0;
     let chip = Rect::new(r.x + r.w - 18.0 - cw, r.y + 35.0, cw, 26.0);
     let pulse = if let Upd::Done(at) = d.upd { SNAP.ease((d.now.saturating_sub(at) as f32 / 350.0).clamp(0.0, 1.0)) } else { 1.0 };
-    let (bg, fg) = if busy { (Rgba::white(0.08), SOFT) } else { (GREEN.alpha(0.14), GREEN_INK) };
+    let (bg, fg) = if busy || failed || phase == "off" { (Rgba::white(0.08), SOFT) } else { (GREEN.alpha(0.14), GREEN_INK) };
     c.transformed(chip.cx(), chip.cy(), anim::lerp(0.9, 1.0, pulse), 0.0, 0.0, |c| {
         c.faded(anim::lerp(0.4, 1.0, pulse), |c| {
             c.fill(chip, 13.0, bg);
@@ -532,6 +541,8 @@ fn draw_hero(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, when: &str, d: &Dc<
                 c.ring(Rect::new(ic.0 - 4.5, ic.1 - 4.5, 9.0, 9.0), 4.5, 1.5, Rgba::white(0.18));
                 let turn = (d.now % 900) as f32 / 900.0 * 360.0;
                 c.icon(SPIN_ARC, ic, 12.0, 3.0, fg, turn);
+            } else if failed || phase == "off" {
+                c.ring(Rect::new(ic.0 - 4.5, ic.1 - 4.5, 9.0, 9.0), 4.5, 1.5, fg);
             } else {
                 c.icon(CHECK, ic, 12.0, 3.0, fg, 0.0);
             }
@@ -539,14 +550,27 @@ fn draw_hero(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, when: &str, d: &Dc<
         });
     });
     // the check row
-    c.text(when, Rect::new(r.x + 18.0, r.y + 101.5, 200.0, 15.0), SMALL, DIM, Align::Start);
+    if d.prog.is_some() {
+        // the bar of the whole update, and under it what the updater is doing
+        let p = d.prog.as_ref().map_or(0.0, |p| p.pct);
+        let track = Rect::new(r.x + 18.0, r.y + 140.0, r.w - 36.0, 6.0);
+        c.fill(track, 3.0, Rgba::white(0.1));
+        let share = if busy { p } else if failed { p } else { 100.0 };
+        c.fill(Rect::new(track.x, track.y, (track.w * (share / 100.0)).max(6.0).min(track.w), track.h), 3.0, if failed { RED } else { d.accent });
+        let label = format!("{}%", share.round() as u32);
+        let lw = c.measure(&label, SMALL).ceil() + 4.0;
+        c.text_fit(when, Rect::new(r.x + 18.0, r.y + 148.0, r.w - 36.0 - lw - 6.0, 16.0), SMALL, DIM, Align::Start);
+        c.text(&label, Rect::new(r.x + r.w - 18.0 - lw, r.y + 148.0, lw, 16.0), SMALL, DIM, Align::End);
+    } else {
+        c.text(when, Rect::new(r.x + 18.0, r.y + 101.5, 200.0, 15.0), SMALL, DIM, Align::Start);
+    }
     let btn = Rect::new(r.x + r.w - 18.0 - 118.5, r.y + 92.0, 118.5, 34.0);
     let hot = f.hover(CHECK_NOW, 160, EASE);
     c.fill(btn, 10.0, Rgba::white(0.1).mix(Rgba::white(0.16), hot));
     c.ring(btn, 10.0, 1.0, Rgba::white(0.08));
     let turn = if busy { (d.now % 900) as f32 / 900.0 * 360.0 } else { 0.0 };
     c.icon(REFRESH, (btn.x + 12.0 + 7.5, btn.cy()), 15.0, 2.2, INK, turn);
-    let label = if busy { t!("Проверяю…", "Checking…") } else { t!("Проверить", "Check now") };
+    let label = if !busy { t!("Проверить", "Check now") } else if matches!(phase, "download" | "install") { t!("Обновляю…", "Updating…") } else { t!("Проверяю…", "Checking…") };
     c.text(label, Rect::new(btn.x + 12.0 + 15.0 + 8.0, btn.y, 90.0, btn.h), MEDIUM, INK, Align::Start);
 }
 

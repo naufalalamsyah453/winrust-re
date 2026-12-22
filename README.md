@@ -50,7 +50,13 @@
 | --- | --- |
 | [v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) | Published from [PR #3](https://github.com/naufalalamsyah453/winrust-refork/pull/3). P0 baseline and the P1 features below. |
 | [v0.8.38](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.38) | Administration, interactive DxDiag routing, standard file dialog assistance and multiselect. |
+| [v0.8.39](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.39) – [v0.8.43](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.43) | DxDiag COM fix, emoji picker at the caret with colour emoji and a custom shortcut (1,898 emoji from 0.8.43), Font viewer, screenshot and file picker fixes. |
+| v0.8.44 | Update progress bar in Bar settings → Updates. |
 | Next | P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.44
+
+**Update progress.** Bar settings → Updates shows the running update: the phase (check, download, install), the file in hand out of the total, and a progress bar with the percent. The background updater writes its phase to a small file next to `WinRust.exe`; the panel only reads it. The update itself is unchanged: signed manifest, hash check, then swap. Not yet checked on a real desktop against a real release.
 
 ### Changes in v0.8.38
 
