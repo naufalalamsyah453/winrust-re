@@ -3,14 +3,14 @@
 //! opt-in destination pickers can explicitly review and create one folder.
 use std::{
     fs, io,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Component, Path, PathBuf, Prefix},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 use crate::{
     anim::now_ms,
     frame::{Button, Cx, Frame, Id, Mods},
-    gfx::{Align, Canvas, Font, Rect},
+    gfx::{Align, Canvas, Font, Picture, Rect},
     widgets::{band::Band, button::{button, Kind}, field, list_model::drag_threshold, field_model::{Ev, TextField}, look},
 };
 
@@ -94,6 +94,14 @@ const SORT_NAME: Id = 227;
 const SORT_SIZE: Id = 228;
 const SORT_MODIFIED: Id = 229;
 const FIRST: Id = 250;
+const VIEW: Id = 225;
+const CELL_W: f32 = 104.0;
+const CELL_H: f32 = 96.0;
+const THUMB_W: f32 = 80.0;
+const THUMB_H: f32 = 56.0;
+const THUMB_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const THUMBS_PER_FRAME: usize = 2;
+const GRID_PREF: &str = "PickerGrid";
 const MAX_HISTORY: usize = 32;
 const MAX_ENTRIES: usize = 8192;
 const MAX_SELECTION: usize = 64;
@@ -268,11 +276,41 @@ pub struct Picker {
     band: Option<Band>,
     /// The press became a rubber band: its release is no click.
     banded: bool,
+    /// Icons in a grid instead of one row per file.
+    grid: bool,
+    /// Files per line in the grid; 1 in the list.
+    cols: usize,
+    thumbs: HashMap<std::ffi::OsString, Option<Picture>>,
 }
+
+fn pref_key() -> String { winrust_common::reg::user_path(r"HKCU\Software\WinRust\Picker") }
+
+fn has_thumbnail(name: &std::ffi::OsStr) -> bool {
+    Path::new(name).extension().is_some_and(|e| ["jpg", "jpeg", "png", "gif", "bmp", "webp"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Small local pictures only: nothing that would download a cloud file or stall the window.
+fn may_decode(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // offline, recall on open, recall on data access
+    const REMOTE: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= THUMB_MAX_BYTES && m.file_attributes() & REMOTE == 0)
+}
+
+/// Where the `k`th entry of a page sits, relative to the list.
+fn cell(k: usize, cols: usize, grid: bool, width: f32) -> Rect {
+    if grid {
+        Rect::new(4.0 + (k % cols) as f32 * CELL_W, (k / cols) as f32 * CELL_H, CELL_W - 4.0, CELL_H - 4.0)
+    } else {
+        Rect::new(4.0, k as f32 * 26.0, width - 8.0, 25.0)
+    }
+}
+
 impl Picker {
     pub fn new(mode: Mode, near: Option<&Path>, suggested: Option<&Path>, cx: &mut Cx) -> Self {
         let dir = near.and_then(Path::parent).filter(|p| drive_path(p)).map(Path::to_owned).unwrap_or_else(home);
         let mut s = Self::blank(mode, dir.clone(), suggested);
+        s.grid = winrust_common::reg::get_dword(&pref_key(), GRID_PREF) == Some(1);
         s.navigate(dir, cx);
         cx.focus(if mode == Mode::Save { NAME } else { ADDRESS });
         s
@@ -284,7 +322,7 @@ impl Picker {
         Self { places: Vec::new(), side_page: 0, side_pages: 1, places_rx: None, mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
             filter_name: "Text (*.txt)".into(), title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }.into(), default_ext: "txt".into(), extensions: vec!["txt".into()], compat_groups: None, compat_index: 0, compat_extension: String::new(), multiple: true, max_selection: MAX_SELECTION,
-            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false,history:Vec::new(),going_back:false,sort:SortBy::Name,descending:false,list_area:Rect::new(0.0,0.0,0.0,0.0),band_edge:f32::MAX,band_from:None,band:None,banded:false }
+            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false,history:Vec::new(),going_back:false,sort:SortBy::Name,descending:false,list_area:Rect::new(0.0,0.0,0.0,0.0),band_edge:f32::MAX,band_from:None,band:None,banded:false,grid:false,cols:1,thumbs:HashMap::new() }
     }
     /// Deterministic, in-memory picture picker for renderers and demo models.
     /// Never starts a scan or checks files on the machine, even when navigating.
@@ -387,7 +425,7 @@ impl Picker {
         }
         self.address.set_text(&dir.to_string_lossy());
         self.ready = false;
-        self.chosen.clear(); self.entries.clear(); self.visible.clear(); self.page = 0; self.drop_band();
+        self.chosen.clear(); self.entries.clear(); self.visible.clear(); self.thumbs.clear(); self.page = 0; self.drop_band();
         self.error.clear(); self.truncated = false;
         if self.mode == Mode::Open { self.name.set_text(""); }
         let (tx, rx) = mpsc::channel();
@@ -553,7 +591,8 @@ impl Picker {
         let (Some(band), Some((_, _, ctrl, shift, before))) = (&self.band, &self.band_from) else { return };
         let page: Vec<usize> = self.visible.iter().skip(self.page * self.rows).take(self.rows).copied().collect();
         let width = self.list_area.w;
-        let covered = band.select(self.list_area, 0.0, page.len(), |k| Rect::new(4.0, k as f32 * 26.0, width - 8.0, 25.0));
+        let (cols, grid) = (self.cols, self.grid);
+        let covered = band.select(self.list_area, 0.0, page.len(), |k| cell(k, cols, grid, width));
         let mut chosen: Vec<usize> = if *ctrl || *shift { before.iter().copied().filter(|i| !page.contains(i)).collect() } else { Vec::new() };
         chosen.extend(covered.iter().map(|&k| page[k]).filter(|&i| !self.entries[i].dir));
         self.error = if chosen.len() > self.max_selection { format!("Select at most {} files.", self.max_selection) } else { String::new() };
@@ -629,6 +668,16 @@ impl Picker {
                     self.compat_index=(self.compat_index+1)%groups.len();
                     self.set_compat_filter();
                 }else{self.txt = !self.txt; self.refilter();}
+                None
+            }
+            VIEW => {
+                // keep the first file of this page in sight
+                let first = self.page * self.rows;
+                self.grid = !self.grid;
+                self.drop_band();
+                // demo pickers never touch the machine
+                if !self.preview { winrust_common::reg::set_dword(&pref_key(), GRID_PREF, self.grid as u32); }
+                self.page = first / self.rows.max(1);
                 None
             }
             PREV => { self.page = self.page.saturating_sub(1); None }
@@ -759,7 +808,8 @@ impl Picker {
         }
         c.fill(Rect::new(x,y,w,76.0),0.0,ex::BAR);
         let create=self.can_new_folder();
-        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{140.0}else{32.0},30.0), Font::new(15.0,600),look::T1,Align::Start);
+        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{212.0}else{104.0},30.0), Font::new(15.0,600),look::T1,Align::Start);
+        button(c,f,VIEW,Rect::new(x+w-if create{190.0}else{82.0},y+4.0,64.0,30.0),if self.grid{"List"}else{"Grid"},Kind::Quiet);
         if create{button(c,f,NEW_FOLDER,Rect::new(x+w-122.0,y+4.0,110.0,30.0),"New folder",Kind::Quiet);}
         let back = if self.history.is_empty() { 0.0 } else { 50.0 };
         if back > 0.0 { button(c,f,BACK,Rect::new(x+12.0,y+40.0,46.0,30.0),"Back",Kind::Quiet); }
@@ -798,7 +848,12 @@ impl Picker {
             }
             if details { c.text_fit("Type",Rect::new(type_x,y+76.0,62.0,header),ex::SMALL,ex::T2,Align::Start); }
         }
-        self.rows = (((foot-row_top-28.0)/26.0).floor().max(1.0) as usize).min(50);
+        let space = foot-row_top-28.0;
+        let grid = self.grid;
+        self.cols = if grid { (((width-8.0)/CELL_W).floor().max(1.0) as usize).min(50) } else { 1 };
+        // `rows` is the number of entries on a page; their ids stay below the sidebar's
+        self.rows = if grid { ((space/CELL_H).floor().max(1.0) as usize * self.cols).min(50) }
+            else { ((space/26.0).floor().max(1.0) as usize).min(50) };
         self.page = self.page.min(self.pages()-1);
         c.fill(Rect::new(x,foot,w,103.0),0.0,ex::BAR);
         if self.loading() || !self.ready || self.visible.is_empty() {
@@ -806,11 +861,15 @@ impl Picker {
             c.text_fit(message,Rect::new(left+12.0,row_top,width-24.0,26.0),look::BODY,look::T2,Align::Start);
         }
         self.list_area = Rect::new(left,row_top,width,(foot-27.0-row_top).max(0.0));
-        self.band_edge = if columns { modified_x } else if details { type_x } else { f32::MAX };
+        self.band_edge = if grid { f32::MAX } else if columns { modified_x } else if details { type_x } else { f32::MAX };
         if self.mode == Mode::Open && self.multiple { f.item(BACKDROP, self.list_area); }
+        let cols = self.cols;
+        let mut decoded = 0;
+        let mut waiting = false;
         for (n, &i) in self.visible.iter().skip(self.page*self.rows).take(self.rows).enumerate() {
             let e = &self.entries[i];
-            let r = Rect::new(left+4.0,row_top+n as f32*26.0,width-8.0,25.0);
+            let at = cell(n,cols,grid,width);
+            let r = Rect::new(left+at.x,row_top+at.y,at.w,at.h);
             let hot = f.focusable(FIRST+n as Id,r);
             f.hand();
             let selected = self.chosen.contains(&i);
@@ -818,6 +877,27 @@ impl Picker {
             if hot.focus || selected { c.ring(r,6.0,1.0,look::accent()); }
             let name = e.name.to_string_lossy();
             let icon = if e.dir { IconKind::Folder(None) } else { IconKind::File(ex::ext_of(&name)) };
+            if grid {
+                let frame = Rect::new(r.cx()-THUMB_W/2.0,r.y+6.0,THUMB_W,THUMB_H);
+                if !e.dir && !self.preview && has_thumbnail(&e.name) {
+                    if self.thumbs.get(&e.name).and_then(Option::as_ref).is_some_and(|p| c.picture_stale(p)) { self.thumbs.remove(&e.name); }
+                    if !self.thumbs.contains_key(&e.name) {
+                        if decoded < THUMBS_PER_FRAME {
+                            decoded += 1;
+                            let path = self.dir.join(&e.name);
+                            let picture = path.to_str().filter(|_| may_decode(&path)).and_then(|p| c.image(p,THUMB_W,THUMB_H));
+                            self.thumbs.insert(e.name.clone(),picture);
+                        } else { waiting = true; }
+                    }
+                }
+                match self.thumbs.get(&e.name).and_then(Option::as_ref) {
+                    Some(picture) => c.picture_cover(picture,frame,4.0,1.0),
+                    None => ex::icon(c,icon,(frame.cx(),frame.cy()),48.0,1.5,false),
+                }
+                f.tip(name.to_string());
+                c.text_fit(&name,Rect::new(r.x+4.0,r.y+66.0,r.w-8.0,22.0),ex::SMALL,ex::T1,Align::Center);
+                continue;
+            }
             ex::icon(c,icon,(r.x+16.0,r.cy()),18.0,1.5,false);
             f.tip(name.to_string());
             let reserve = if columns { 300.0 } else if details { 144.0 } else { 40.0 };
@@ -834,6 +914,8 @@ impl Picker {
                 if !e.dir { c.text_fit(&size_text(e.size),Rect::new(size_x,r.y,68.0,r.h),ex::SMALL,ex::T3,Align::Start); }
             }
         }
+        // the remaining thumbnails follow in the next frames
+        if waiting { f.due(now_ms()); }
         if let Some(band) = &self.band { band.draw(c, self.list_area, 0.0); }
         let py=foot-27.0;
         if self.page > 0 { button(c,f,PREV,Rect::new(left+6.0,py,74.0,24.0),"Previous",Kind::Quiet); }
@@ -880,6 +962,17 @@ fn demo_picture_picker_never_scans_the_filesystem() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grid_cells_wrap_and_never_overlap() {
+        let a = cell(0, 3, true, 400.0);
+        let b = cell(1, 3, true, 400.0);
+        let d = cell(3, 3, true, 400.0);
+        assert!(a.x + a.w <= b.x && a.y == b.y);
+        assert!(a.x == d.x && a.y + a.h <= d.y);
+        assert_eq!(cell(2, 1, false, 400.0).y, 52.0);
+        assert!(has_thumbnail(std::ffi::OsStr::new("a.JPEG")));
+        assert!(!has_thumbnail(std::ffi::OsStr::new("a.txt")));
+    }
     #[test]
     fn strict_paths_and_leaf_names() {
         assert!(drive_path(Path::new(r"C:\Users")));

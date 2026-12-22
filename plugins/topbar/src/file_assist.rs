@@ -3,9 +3,10 @@
 //! files. The bar moves the original dialog out of sight the moment it appears; the
 //! chosen path or paths go into its file name box and its default button (Open,
 //! Save or Select folder) is pressed, so the application receives the choice.
-//! A cancelled picker puts the original dialog back where it was, untouched.
+//! A cancelled picker cancels the original dialog too, and the application's
+//! window gets the focus back. The original only returns if the picker fails.
 use std::{ffi::{OsStr,OsString}, os::windows::ffi::OsStrExt, path::PathBuf, sync::atomic::{AtomicBool, Ordering::Relaxed}};
-use windows_sys::Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::*};
+use windows_sys::Win32::{Foundation::{HWND, RECT}, UI::{Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*}};
 use winrust_common::{reg, proc};
 use winrust_ui::widgets::{browse,picker::{Mode,Choice,CompatFilter}};
 
@@ -277,27 +278,59 @@ pub fn assist(){
     let over=home;
     let multiple=t.mode==Mode::Open && allows_multiple(dialog);
     let choice=browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over,multiple});
-    // the original dialog returns to its place and the front (nothing chosen: as it was; chosen: it hands the choice on and closes in place)
-    unsafe{bring_back(dialog,home)};
+    // the window the user was in before the dialog opened
+    let owner=unsafe{GetWindow(dialog,GW_OWNER)};
     let paths=match choice{
         Choice::Open(paths) if t.mode==Mode::Open && accepts_count(multiple,paths.len())=>paths,
         Choice::Folder(path) if t.mode==Mode::Folder=>vec![path],
         Choice::Save(path) if t.mode==Mode::Save=>vec![path],
-        _=>return
+        // closed or cancelled: cancel the original as well, while it is still out of sight
+        Choice::Cancel=>{unsafe{finish(dialog,owner,IDCANCEL,home)};return}
+        // the picker could not run: give the user the original dialog
+        _=>{unsafe{bring_back(dialog,home)};return}
     };
     let Some(text)=field_text(&paths) else{
-        unsafe{notify(dialog,"The selection is too long for this dialog. Choose fewer files.")};
+        unsafe{
+            bring_back(dialog,home);
+            notify(dialog,"The selection is too long for this dialog. Choose fewer files.")
+        };
         return
     };
-    if !pref_on(){return}
     unsafe{
-        if identify_target(dialog,true)!=Some(t){return}
+        if !pref_on() || identify_target(dialog,true)!=Some(t){bring_back(dialog,home);return}
         if !fill(t.field as HWND,&text,paths.len()>1){
+            bring_back(dialog,home);
             notify(dialog,"This application did not accept the selection. Use its original dialog.");
         }else{
             // the choice is made: confirm the dialog (Open, Save or Select folder) so the application receives it
-            PostMessageW(dialog,WM_COMMAND,IDOK as usize,0);
+            finish(dialog,owner,IDOK,home);
         }
+    }
+}
+
+/// Presses a button of the parked dialog and, once it has closed, returns the focus to the window that opened it. A dialog that
+/// stays (it asks to overwrite, or refuses the name) is brought back so the user can answer.
+unsafe fn finish(dialog:HWND,owner:HWND,button:i32,home:Option<[i32;4]>){
+    unsafe{
+        // the dialog is active when it closes, so Windows hands the activation to its owner
+        SetForegroundWindow(dialog);
+        if PostMessageW(dialog,WM_COMMAND,button as usize,0)==0{bring_back(dialog,home);return}
+        for _ in 0..150{
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if IsWindow(dialog)==0 || IsWindowVisible(dialog)==0{focus(owner);return}
+            // a question of its own is open on top of it
+            if IsWindowEnabled(dialog)==0{break}
+        }
+        bring_back(dialog,home);
+    }
+}
+
+/// Makes `window` the foreground window again, restoring it if it was minimised.
+unsafe fn focus(window:HWND){
+    unsafe{
+        if window.is_null() || IsWindow(window)==0 || IsWindowVisible(window)==0{return}
+        if IsIconic(window)!=0{ShowWindow(window,SW_RESTORE);}
+        SetForegroundWindow(window);
     }
 }
 
@@ -312,7 +345,7 @@ unsafe fn park(dialog:HWND)->Option<[i32;4]>{
 
 /// Puts the dialog back where it was and makes it the foreground window, so the focus returns to its application when it closes.
 unsafe fn bring_back(dialog:HWND,home:Option<[i32;4]>){
-    if unsafe{IsWindow(dialog)}==0{return}
+    if unsafe{IsWindow(dialog)}==0 || unsafe{IsWindowVisible(dialog)}==0{return}
     unsafe{
         if let Some(r)=home{SetWindowPos(dialog,std::ptr::null_mut(),r[0],r[1],0,0,SWP_NOSIZE|SWP_NOZORDER);}
         SetForegroundWindow(dialog);

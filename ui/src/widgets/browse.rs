@@ -21,7 +21,7 @@ fn center_over(hwnd: isize, [left, top, right, bottom]: [i32; 4]) {
 const READY: u32 = 0x8001;
 
 /// Call only on a fresh worker with its own message queue.
-/// Cancellation and host failure never launch a second dialog.
+/// Cancellation is `Choice::Cancel`; a host failure is `Choice::System`.
 pub fn open(title: &'static str, label: &'static str, extensions: &'static [&'static str]) -> Choice {
     display(title, label, extensions, None)
 }
@@ -52,7 +52,8 @@ fn display(title: &'static str, label: &'static str, extensions: &'static [&'sta
     let code = run(Box::new(dialog), Options {
         class: "WinRustCompactBrowse", size: (744.0, 540.0), icon: 0, place_file: None,
     });
-    if code != 0 { return Choice::Cancel; }
+    // A picker that never ran is not a cancel: an assisted caller then keeps its own dialog.
+    if code != 0 { return Choice::System; }
     recv.try_recv().unwrap_or(Choice::Cancel)
 }
 
