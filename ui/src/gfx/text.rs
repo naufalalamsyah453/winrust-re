@@ -17,12 +17,35 @@ pub struct Font {
     pub weight: u16,
     pub tracking: f32,
     pub tabular: bool,
+    /// An installed family to draw with instead of the built-in Inter (a font preview); see [`family_name`].
+    pub family: Option<&'static str>,
+}
+
+/// Interns a family name for [`Font::family`]. Each distinct name is kept for the life of the process, which is bounded by the
+/// number of installed families.
+#[must_use]
+pub fn family_name(name: &str) -> &'static str {
+    use std::sync::Mutex;
+    static NAMES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(n) = names.iter().find(|n| **n == name) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.push(n);
+    n
 }
 
 impl Font {
     #[must_use]
     pub const fn new(size: f32, weight: u16) -> Self {
-        Self { size, weight, tracking: 0.0, tabular: false }
+        Self { size, weight, tracking: 0.0, tabular: false, family: None }
+    }
+
+    /// The same style set in an installed family.
+    #[must_use]
+    pub const fn family(self, name: &'static str) -> Self {
+        Self { family: Some(name), ..self }
     }
 
     #[must_use]
@@ -87,7 +110,7 @@ impl Gfx {
 
     /// Lays out one line of text; `None` if the font could not be made.
     pub(super) fn layout(&mut self, s: &str, f: Font, w: f32, h: f32, align: Align, trim: bool) -> Option<IDWriteTextLayout1> {
-        let key = (s.to_owned(), f.size.to_bits(), f.weight, f.tracking.to_bits(), f.tabular, w.to_bits(), h.to_bits(), align as u8, trim);
+        let key = (s.to_owned(), f.family, f.size.to_bits(), f.weight, f.tracking.to_bits(), f.tabular, w.to_bits(), h.to_bits(), align as u8, trim);
         if let Some(layout) = self.layouts.get(&key) { return Some(layout.clone()); }
         if let Some(layout) = self.layouts_old.remove(&key) {
             self.remember(key, layout.clone());
@@ -126,23 +149,27 @@ impl Gfx {
     }
 
     fn format(&mut self, f: Font) -> Option<IDWriteTextFormat> {
-        let key = (f.size.to_bits(), f.weight);
+        let key = (f.family, f.size.to_bits(), f.weight);
         if let Some(t) = self.formats.get(&key) {
             return Some(t.clone());
         }
         // SAFETY: plain DirectWrite object creation.
         let t: IDWriteTextFormat = unsafe {
-            match &self.inter {
+            match (&self.inter, f.family) {
+                (_, Some(fam)) => self
+                    .dwrite
+                    .CreateTextFormat(&HSTRING::from(fam), None, DWRITE_FONT_WEIGHT(i32::from(f.weight)), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, f.size, w!("en-us"))
+                    .ok()?,
                 // the axes set by hand, as a browser does: the CSS weight, and the optical size following the text size
                 // (`font-optical-sizing: auto`; Inter's opsz axis spans 14..32)
-                Some((f6, coll)) => {
+                (Some((f6, coll)), None) => {
                     let axes = [
                         DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: f32::from(f.weight) },
                         DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, value: f.size.clamp(14.0, 32.0) },
                     ];
                     f6.CreateTextFormat(&HSTRING::from(INTER_FAMILY), coll, &axes, f.size, w!("en-us")).ok()?.cast().ok()?
                 }
-                None => self
+                (None, None) => self
                     .dwrite
                     .CreateTextFormat(
                         &HSTRING::from(self.face),

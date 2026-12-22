@@ -1389,9 +1389,11 @@ Desktop acceptance is tracked separately from the CI completion criteria.
 - [ ] Desktop checks: standard user and administrator, refused UAC, localized Windows, denied access, mixed DPI, keyboard, install and uninstall with Settings.
 
 ## P3 — ecosystem (after v0.8.36)
+
+Status 22 Dec 2026: only the Font viewer below has started. The plugin API, theme engine, media backend, archive work and image editor are not begun and must not be described as partly done.
 - [ ] Script/plugin API with capability isolation; shared theme engine.
 - [ ] Optional media backend, expanded archive handling.
-- [ ] Font viewer/settings, lightweight image editor.
+- [~] Font viewer: `rust-settings --fonts` (Settings, row "Font viewer") lists every installed family from GDI, filters by typing, pages, and sets a sample in the chosen family at several sizes, regular or bold, with Copy name. The gfx text path gained `Font::family` for it. Read-only: no font is installed or removed. Compiles and has unit tests (sorting, paging, family interning) that run in CI; not yet checked on a desktop (fonts without Latin glyphs, long family names, mixed DPI). Font *settings* (install, remove, default UI font) and the lightweight image editor are not started.
 
 ## Gates for v0.8.36 release (owner decision, 20 Dec 2026)
 The consolidated final main workflow gates publishing on the automated build and tests. Do not claim unchecked advanced parity or manual acceptance.

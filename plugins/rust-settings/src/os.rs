@@ -218,6 +218,7 @@ pub trait Os {
     fn quick_scan(&self, done: Ping);
     fn open_security(&self);
     fn administration(&self) -> bool { false }
+    fn fonts(&self) -> bool { false }
     fn layouts(&self) -> Vec<Layout>;
     /// The bar's clock as the formats say it now.
     fn clock_text(&self) -> String;
@@ -269,6 +270,9 @@ fn hw(owner: isize) -> HWND {
 }
 
 impl Os for Live {
+    fn fonts(&self)->bool {
+        std::env::current_exe().is_ok_and(|exe|winrust_common::proc::spawn_as_user(&exe,&["--fonts".into()]).is_ok())
+    }
     fn administration(&self)->bool {
         std::env::current_exe().is_ok_and(|exe|winrust_common::proc::spawn_as_user(&exe,&["--administration".into()]).is_ok())
     }

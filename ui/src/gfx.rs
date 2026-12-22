@@ -206,7 +206,7 @@ fn drop_icon(d: &mut Device, key: usize) {
 /// How many text layouts a generation of the cache holds (see `Gfx::layouts`).
 const LAYOUTS_PER_GENERATION: usize = 2048;
 
-type LayoutKey = (String, u32, u16, u32, bool, u32, u32, u8, bool);
+type LayoutKey = (String, Option<&'static str>, u32, u16, u32, bool, u32, u32, u8, bool);
 
 /// The renderer: factories, the device, and caches of geometry and text formats.
 pub struct Gfx {
@@ -216,7 +216,7 @@ pub struct Gfx {
     round: ID2D1StrokeStyle1,
     dev: Option<Device>,
     paths: HashMap<&'static str, Option<ID2D1PathGeometry>>,
-    formats: HashMap<(u32, u16), IDWriteTextFormat>,
+    formats: HashMap<(Option<&'static str>, u32, u16), IDWriteTextFormat>,
     /// Two generations of text layouts: when `layouts` fills up it becomes `layouts_old` and the older one is let go, so what a
     /// list scrolled past a moment ago is still there, and what is in use is never dropped all at once.
     layouts: HashMap<LayoutKey, IDWriteTextLayout1>,
