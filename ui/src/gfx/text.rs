@@ -236,7 +236,7 @@ impl Canvas<'_> {
         let Some(lay) = self.g.layout(s, f, r.w, r.h, align, trim) else { return };
         let (rt, b) = (self.rt(), self.brush(c));
         // SAFETY: drawing inside BeginDraw/EndDraw.
-        unsafe { rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &lay, &b, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+        unsafe { rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &lay, &b, D2D1_DRAW_TEXT_OPTIONS(4)) };
     }
 }
 

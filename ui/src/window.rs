@@ -291,6 +291,13 @@ fn dismiss_popup(hwnd: HWND) {
         unsafe { PostMessageW(hwnd, WM_POPUP_DISMISS, epoch, 0); }
     }
 }
+/// A popup that opens at `anchor`, kept wholly inside the work area.
+fn anchored_rect(work: RECT, size: (i32,i32), anchor: (i32,i32)) -> (i32,i32,i32,i32) {
+    let (_,_,w,h)=popup_rect(work,size);
+    let x=anchor.0.min(work.right-w).max(work.left);
+    let y=anchor.1.min(work.bottom-h).max(work.top);
+    (x,y,w,h)
+}
 fn popup_rect(work: RECT, size: (i32,i32)) -> (i32,i32,i32,i32) {
     let aw=(work.right-work.left).max(1);
     let ah=(work.bottom-work.top).max(1);
@@ -1805,6 +1812,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
         let dpi = GetDpiForSystem();
         let scale = dpi as f32 / 96.0;
         let popup = app.popup();
+        let anchor = app.popup_anchor();
         let ex = (if composed { WS_EX_NOREDIRECTIONBITMAP } else { 0 }) | if popup { WS_EX_TOOLWINDOW } else { 0 };
         let fr = if composed && !popup { frame_px(dpi) } else { 0 };
         let (cw, ch) = ((o.size.0 * scale).round() as i32, (o.size.1 * scale).round() as i32);
@@ -1821,10 +1829,11 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
         if popup {
             let mut point:POINT=std::mem::zeroed();
             GetCursorPos(&mut point);
+            if let Some((ax,ay))=anchor { point=POINT{x:ax,y:ay}; }
             let mut mi:MONITORINFO=std::mem::zeroed();
             mi.cbSize=size_of::<MONITORINFO>() as u32;
             if GetMonitorInfoW(MonitorFromPoint(point,MONITOR_DEFAULTTONEAREST),&mut mi)!=0 {
-                (x,y,w,h)=popup_rect(mi.rcWork,(cw,ch));
+                (x,y,w,h)=match anchor { Some(a)=>anchored_rect(mi.rcWork,(cw,ch),a), None=>popup_rect(mi.rcWork,(cw,ch)) };
             }
         }
         if let Some((ax, ay)) = at {
@@ -1914,7 +1923,8 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             if at.is_none() {
                 if let Some(work)=monitor_work(hwnd) {
                     let k=real.max(1) as f32/96.0;
-                    let (x,y,w,h)=popup_rect(work,((o.size.0*k).round() as i32,(o.size.1*k).round() as i32));
+                    let sz=((o.size.0*k).round() as i32,(o.size.1*k).round() as i32);
+                    let (x,y,w,h)=match anchor { Some(a)=>anchored_rect(work,sz,a), None=>popup_rect(work,sz) };
                     SetWindowPos(hwnd,null_mut(),x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
                 }
             }
@@ -2219,6 +2229,12 @@ mod popup_tests {
         let r=RECT{left:-1920,top:0,right:0,bottom:1100};
         assert_eq!(popup_rect(r,(1000,800)),(-1460,150,1000,800));
         assert_eq!(popup_rect(r,(4000,3000)),(-1908,12,1896,1076));
+    }
+    #[test] fn anchored_popup_opens_at_the_caret_and_is_pushed_back_inside() {
+        let r=RECT{left:-1920,top:0,right:0,bottom:1100};
+        assert_eq!(anchored_rect(r,(360,330),(-1500,200)),(-1500,200,360,330));
+        assert_eq!(anchored_rect(r,(360,330),(-100,1000)),(-360,770,360,330));
+        assert_eq!(anchored_rect(r,(360,330),(-5000,-40)),(-1920,0,360,330));
     }
 }
 

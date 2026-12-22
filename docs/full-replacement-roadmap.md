@@ -1341,7 +1341,7 @@ Run one CI at a time; preserve the acceptance matrix below.
 
 ## P1 — settings and desktop shell (after v0.8.36)
 - Deferred by owner for 0.8.37 — third-party Windows notifications.
-- [x] Emoji and local GIF clipboard picker. Open from Bar settings → Shortcuts or Ctrl+Alt+period. Paste with Ctrl+V. GIF file paste depends on the destination app.
+- [x] Emoji popup at the caret of a focused text field (click or custom shortcut, default Ctrl+Alt+period), colour emoji typed straight into the field, closes on an outside click; local GIF clipboard copier from its GIF button. Desktop check pending (CI only).
 - [x] Snap Assist and tiling settings, custom shortcuts. Implemented in the development branch. Windows CI and post-release desktop acceptance are tracked separately.
   - Bar settings → Windows → Arranging. Edge snapping defaults on. Snap Assist defaults off. Enable it to pick a second eligible window from the same monitor after a left/right drag. Escape or dismissal leaves the second window alone. Windows' own snapping settings remain independent.
   - Auto uses Windows tiling per monitor. Columns, Rows and Grid use the monitor work area and visible frame offsets. Fixed-size, hidden, hung, cloaked and minimized windows are excluded. Applications can enforce minimum sizes.
