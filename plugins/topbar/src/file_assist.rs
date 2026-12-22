@@ -1,14 +1,16 @@
 //! Companion for standard Open/Save dialogs. The normal-user helper reads only
 //! the file name box, the file type box and whether the file view takes several
-//! files. While the WinRust picker is up the original dialog is hidden; the
+//! files. The bar moves the original dialog out of sight the moment it appears; the
 //! chosen path or paths go into its file name box and its default button (Open,
 //! Save or Select folder) is pressed, so the application receives the choice.
-//! A cancelled picker shows the original dialog again, untouched.
+//! A cancelled picker puts the original dialog back where it was, untouched.
 use std::{ffi::{OsStr,OsString}, os::windows::ffi::OsStrExt, path::PathBuf, sync::atomic::{AtomicBool, Ordering::Relaxed}};
 use windows_sys::Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::*};
 use winrust_common::{reg, proc};
 use winrust_ui::widgets::{browse,picker::{Mode,Choice,CompatFilter}};
 
+/// The bar's timer that looks for a file dialog.
+pub const TIMER:usize=91;
 const PREF:&str="AssistFileDialogs";
 const MAX_FIELD:usize=32_000;
 static ENABLED:AtomicBool=AtomicBool::new(false);
@@ -132,8 +134,11 @@ unsafe fn window_text(h:HWND)->String{
     String::from_utf16_lossy(&buf[..n.min(buf.len()-1)])
 }
 
-unsafe fn identify_window(dialog:HWND)->Option<(isize,isize,Mode)>{
-    if dialog.is_null() || unsafe{class(dialog)}!="#32770" || unsafe{IsWindowVisible(dialog)}==0 {return None}
+unsafe fn identify_window(dialog:HWND)->Option<(isize,isize,Mode)>{unsafe{identify_in(dialog,true)}}
+
+/// `shown`: the dialog must be visible (the bar looks at what the user sees; the helper at a dialog the bar already put away).
+unsafe fn identify_in(dialog:HWND,shown:bool)->Option<(isize,isize,Mode)>{
+    if dialog.is_null() || unsafe{class(dialog)}!="#32770" || (shown && unsafe{IsWindowVisible(dialog)}==0) {return None}
     let mut caption=[0u16;128];
     let n=unsafe{GetWindowTextW(dialog,caption.as_mut_ptr(),128)};
     let found=unsafe{scan(dialog)};
@@ -142,8 +147,10 @@ unsafe fn identify_window(dialog:HWND)->Option<(isize,isize,Mode)>{
     Some((found.field,found.types,mode))
 }
 
-unsafe fn identify(dialog:HWND)->Option<Target>{
-    let (field,_,mode)=unsafe{identify_window(dialog)}?;
+unsafe fn identify(dialog:HWND)->Option<Target>{unsafe{identify_target(dialog,true)}}
+
+unsafe fn identify_target(dialog:HWND,shown:bool)->Option<Target>{
+    let (field,_,mode)=unsafe{identify_in(dialog,shown)}?;
     let mut pid=0;
     let tid=unsafe{GetWindowThreadProcessId(dialog,&mut pid)};
     if pid==0 || tid==0 || pid==std::process::id(){return None}
@@ -237,12 +244,18 @@ pub fn tick(){
     let Some(t)=(unsafe{identify(fg)}) else{return};
     LAST.set(Some(t));
     ACTIVE.store(true,Relaxed);
+    let home=unsafe{park(t.dialog as HWND)}; // out of sight before it is drawn on the screen
     if std::thread::Builder::new().name("dialog-assist".into()).spawn(move||{
         struct Reset;
         impl Drop for Reset{fn drop(&mut self){ACTIVE.store(false,Relaxed);}}
         let _reset=Reset;
+        let dialog=t.dialog as HWND;
+        // whatever happens to the helper, the application's dialog never stays hidden
+        struct Back(HWND,Option<[i32;4]>);
+        impl Drop for Back{fn drop(&mut self){unsafe{bring_back(self.0,self.1)}}}
+        let _back=Back(dialog,home);
         let Ok(exe)=std::env::current_exe() else{return};
-        if let Ok(child)=proc::spawn_as_user(&exe,&["--assist-file".into(),t.dialog.to_string(),t.pid.to_string()]){
+        if let Ok(child)=proc::spawn_as_user(&exe,&["--assist-file".into(),t.dialog.to_string(),t.pid.to_string(),home.map_or(String::new(),|r|format!("{},{},{},{}",r[0],r[1],r[2],r[3]))]){
             unsafe{AllowSetForegroundWindow(child.pid());}
             let _=child.wait_for(u32::MAX);
         }
@@ -251,20 +264,21 @@ pub fn tick(){
 
 pub fn assist(){
     if proc::elevated() || !pref_on(){return}
-    let dialog=unsafe{GetForegroundWindow()};
-    let Some(t)=(unsafe{identify(dialog)}) else{return};
-    if std::env::args().nth(2)!=Some(t.dialog.to_string()) || std::env::args().nth(3)!=Some(t.pid.to_string()){return}
+    // the bar has already put the dialog away: it is named by the arguments, not found by being in front
+    let Some(dialog)=std::env::args().nth(2).and_then(|a|a.parse::<isize>().ok()).map(|h|h as HWND) else{return};
+    let Some(t)=(unsafe{identify_target(dialog,false)}) else{return};
+    if std::env::args().nth(3)!=Some(t.pid.to_string()){return}
     let Some(app)=proc::exe_name(t.pid) else{return};
-    let types=unsafe{identify_window(dialog)}.map_or(0,|w|w.1);
+    let types=unsafe{identify_in(dialog,false)}.map_or(0,|w|w.1);
     let filter=(types!=0).then(||unsafe{window_text(types as HWND)}).and_then(|label|parse_filter(&label));
     let suggested=(t.mode==Mode::Save).then(||unsafe{window_text(t.field as HWND)}).and_then(|text|suggested_name(&text));
-    let mut rect:RECT=unsafe{std::mem::zeroed()};
-    let over=(unsafe{GetWindowRect(dialog,&mut rect)}!=0).then_some([rect.left,rect.top,rect.right,rect.bottom]);
+    // where the dialog was before the bar moved it out of sight
+    let home:Option<[i32;4]>=std::env::args().nth(4).and_then(|a|{let v:Vec<i32>=a.split(',').filter_map(|n|n.parse().ok()).collect();(v.len()==4).then(||[v[0],v[1],v[2],v[3]])});
+    let over=home;
     let multiple=t.mode==Mode::Open && allows_multiple(dialog);
-    // the original dialog steps aside while the WinRust one is up, and comes back if nothing is chosen
-    unsafe{show_dialog(dialog,false)};
     let choice=browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over,multiple});
-    unsafe{show_dialog(dialog,true)};
+    // the original dialog returns to its place and the front (nothing chosen: as it was; chosen: it hands the choice on and closes in place)
+    unsafe{bring_back(dialog,home)};
     let paths=match choice{
         Choice::Open(paths) if t.mode==Mode::Open && accepts_count(multiple,paths.len())=>paths,
         Choice::Folder(path) if t.mode==Mode::Folder=>vec![path],
@@ -277,7 +291,7 @@ pub fn assist(){
     };
     if !pref_on(){return}
     unsafe{
-        if identify(dialog)!=Some(t){return}
+        if identify_target(dialog,true)!=Some(t){return}
         if !fill(t.field as HWND,&text,paths.len()>1){
             notify(dialog,"This application did not accept the selection. Use its original dialog.");
         }else{
@@ -287,11 +301,22 @@ pub fn assist(){
     }
 }
 
-/// Hides or shows the other application's dialog without taking the focus from the picker.
-unsafe fn show_dialog(dialog:HWND,visible:bool){
+/// Moves the other application's dialog out of sight (it stays visible to the system, so it keeps working and keeps its place in the
+/// activation order) and returns where it was.
+unsafe fn park(dialog:HWND)->Option<[i32;4]>{
+    let mut r:RECT=unsafe{std::mem::zeroed()};
+    if unsafe{GetWindowRect(dialog,&mut r)}==0{return None}
+    unsafe{SetWindowPos(dialog,std::ptr::null_mut(),-32000,-32000,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)};
+    Some([r.left,r.top,r.right,r.bottom])
+}
+
+/// Puts the dialog back where it was and makes it the foreground window, so the focus returns to its application when it closes.
+unsafe fn bring_back(dialog:HWND,home:Option<[i32;4]>){
     if unsafe{IsWindow(dialog)}==0{return}
-    let flags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|if visible{SWP_SHOWWINDOW}else{SWP_HIDEWINDOW};
-    unsafe{SetWindowPos(dialog,std::ptr::null_mut(),0,0,0,0,flags)};
+    unsafe{
+        if let Some(r)=home{SetWindowPos(dialog,std::ptr::null_mut(),r[0],r[1],0,0,SWP_NOSIZE|SWP_NOZORDER);}
+        SetForegroundWindow(dialog);
+    }
 }
 
 unsafe fn notify(dialog:HWND,message:&str){

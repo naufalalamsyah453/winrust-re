@@ -16,6 +16,9 @@ const ICONS:[&str;48]=[
     "❤️","🧡","💛","💚","💙","💜","🖤","🤍",
     "🔥","✨","🎉","🌈","⚡","🚀","⭐","💡",
     "✅","❌","⚠️","💯","👀","🌻","🍀","☕"];
+/// The popup's size, and the height of its drag strip.
+const POP:(f32,f32)=(344.0,292.0);
+const GRIP:f32=18.0;
 /// An emoji popup: the window the emoji is typed into and the screen point it opens at.
 struct Pop { target:isize, anchor:(i32,i32) }
 struct Editor { picker:Option<Picker>, pop:Option<Pop> }
@@ -43,6 +46,9 @@ impl Editor{
 impl App for Editor{
     fn title(&self)->String{"Emoji and GIFs".into()}
     fn popup(&self)->bool{self.pop.is_some()}
+    fn popup_topmost(&self)->bool{self.pop.is_some()}
+    /// The strip at the top and the hint text are handles: dragging them moves the popup.
+    fn popup_grip(&self,x:f32,y:f32)->bool{self.pop.is_some()&&(y<GRIP||(y>POP.1-40.0&&y<POP.1-10.0&&x<POP.0-110.0))}
     fn popup_anchor(&self)->Option<(i32,i32)>{self.pop.as_ref().map(|p|p.anchor)}
     fn caption_height(&self)->f32{if self.pop.is_some(){0.0}else{36.0}}
     fn min_size(&self)->(f32,f32){if self.pop.is_some(){(100.0,100.0)}else{(530.0,420.0)}}
@@ -51,9 +57,10 @@ impl App for Editor{
         if self.pop.is_some(){
             c.fill(Rect::new(0.0,0.0,w,h),0.0,ex::BAR);
             c.fill(Rect::new(1.0,1.0,w-2.0,h-2.0),0.0,ex::WIN);
-            let (dx,dy)=((w-24.0)/8.0,(h-62.0)/6.0);
+            c.fill(Rect::new(w/2.0-16.0,7.0,32.0,4.0),2.0,ex::T2);
+            let (dx,dy)=((w-24.0)/8.0,(h-GRIP-6.0-46.0)/6.0);
             for (i,item) in ICONS.iter().enumerate(){
-                button(c,f,100+i as Id,Rect::new(12.0+(i%8) as f32*dx,10.0+(i/8) as f32*dy,dx-2.0,dy-2.0),item,Kind::Quiet);
+                button(c,f,100+i as Id,Rect::new(12.0+(i%8) as f32*dx,GRIP+6.0+(i/8) as f32*dy,dx-2.0,dy-2.0),item,Kind::Quiet);
             }
             c.text_fit("Click an emoji to type it",Rect::new(14.0,h-40.0,w-110.0,30.0),ex::BODY_M,ex::T2,Align::Start);
             button(c,f,81,Rect::new(w-86.0,h-40.0,74.0,30.0),"GIF…",Kind::Quiet);
@@ -220,7 +227,7 @@ fn watch(){
 }
 
 fn open_at(field:crate::focus::Field){
-    start("emoji-popup",Editor{picker:None,pop:Some(Pop{target:field.window,anchor:field.caret})},"WinRustEmojiPop",(344.0,286.0));
+    start("emoji-popup",Editor{picker:None,pop:Some(Pop{target:field.window,anchor:field.caret})},"WinRustEmojiPop",POP);
 }
 fn show_gif(){
     start("emoji-gif",Editor{picker:None,pop:None},"WinRustEmojiGif",(680.0,504.0));
@@ -239,6 +246,15 @@ fn start(name:&str,app:Editor,class:&'static str,size:(f32,f32)){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn the_popup_is_dragged_by_its_top_strip_and_hint_and_stays_on_top(){
+        let popup=Editor{picker:None,pop:Some(Pop{target:0,anchor:(0,0)})};
+        assert!(popup.popup_topmost());
+        assert!(popup.popup_grip(100.0,5.0),"the strip");
+        assert!(popup.popup_grip(40.0,POP.1-25.0),"the hint");
+        assert!(!popup.popup_grip(100.0,100.0),"an emoji");
+        assert!(!popup.popup_grip(POP.0-40.0,POP.1-25.0),"the GIF button");
+        assert!(!Editor{picker:None,pop:None}.popup_topmost());
+    }
     #[test] fn the_default_is_ctrl_alt_period_and_reads_as_such(){
         assert!(shortcut_ok(DEFAULT));
         assert_eq!(label(DEFAULT),"Ctrl+Alt+.");

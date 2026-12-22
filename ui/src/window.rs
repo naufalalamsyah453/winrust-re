@@ -1167,7 +1167,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_NCHITTEST => {
-            if with(hwnd,|h|h.core.app.popup())==Some(true) { return HTCLIENT as LRESULT; }
+            if with(hwnd,|h|h.core.app.popup())==Some(true) {
+                // SAFETY: plain queries of our own window.
+                let (mut p,k)=unsafe{(POINT{x:(lp&0xffff) as i16 as i32,y:((lp>>16)&0xffff) as i16 as i32},GetDpiForWindow(hwnd) as f32/96.0)};
+                unsafe{ScreenToClient(hwnd,&mut p)};
+                let grip=with(hwnd,|h|h.core.app.popup_grip(p.x as f32/k,p.y as f32/k))==Some(true);
+                return (if grip{HTCAPTION}else{HTCLIENT}) as LRESULT;
+            }
             // SAFETY: the system's own answer for the frame's invisible borders first.
             let def = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             if def != HT_CLIENT {
@@ -1605,6 +1611,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     h.core.app.popup() && outside && (buttons & !previous)!=0
                 })==Some(true);
                 if dismiss && unsafe { IsWindowVisible(hwnd) != 0 } { dismiss_popup(hwnd); }
+                // another always-on-top window came above: take the top of that band back
+                else if with(hwnd,|h|h.core.app.popup_topmost())==Some(true) && unsafe { !GetWindow(hwnd,GW_HWNDPREV).is_null() && IsWindowVisible(hwnd)!=0 } {
+                    unsafe { SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE) };
+                }
             } else if id == T_WAKE {
                 unsafe { KillTimer(hwnd, T_WAKE) };
                 event(hwnd, |h| {
@@ -1813,7 +1823,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
         let scale = dpi as f32 / 96.0;
         let popup = app.popup();
         let anchor = app.popup_anchor();
-        let ex = (if composed { WS_EX_NOREDIRECTIONBITMAP } else { 0 }) | if popup { WS_EX_TOOLWINDOW } else { 0 };
+        let ex = (if composed { WS_EX_NOREDIRECTIONBITMAP } else { 0 }) | if popup { WS_EX_TOOLWINDOW | if app.popup_topmost() { WS_EX_TOPMOST } else { 0 } } else { 0 };
         let fr = if composed && !popup { frame_px(dpi) } else { 0 };
         let (cw, ch) = ((o.size.0 * scale).round() as i32, (o.size.1 * scale).round() as i32);
         let (mut x, mut y, mut w, mut h) = (CW_USEDEFAULT, CW_USEDEFAULT, cw + 2 * fr, ch + fr);
@@ -2003,6 +2013,7 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
                 // and no input capture: the clicked underlying app receives it.
                 SetTimer(hwnd,T_POPUP,30,None);
                 SetForegroundWindow(hwnd);
+                if with(hwnd,|h|h.core.app.popup_topmost())==Some(true) { SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); }
             }
         }
         let mut m: MSG = std::mem::zeroed();

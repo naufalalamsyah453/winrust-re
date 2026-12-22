@@ -1088,6 +1088,7 @@ fn run() {
         refresh();
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
+        SetTimer(hwnd, file_assist::TIMER, 100, None); // a file dialog is taken over within a tenth of a second, before it is seen
         arrange::init();
         BAR.store(hwnd as isize, Relaxed);
         file_assist::init();
