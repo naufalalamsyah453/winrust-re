@@ -64,6 +64,11 @@ Bagian ini menggantikan catatan di bawah bila berbeda.
 - Cek cepat di Linux tanpa Actions: `cargo check --workspace --exclude plugin-launcher --all-targets` untuk `x86_64-pc-windows-msvc` dengan `-Zbuild-std`. Test tetap harus di CI Windows.
 - Arahan pemilik: jangan memasukkan asisten AI sebagai contributor atau co-author di commit dan PR.
 
+## Batch 22 Desember 2026 (emoji picker dan P3 awal)
+
+- Emoji picker ditulis ulang (`plugins/topbar/src/emoji.rs`): popup tidak mengambil fokus (`App::no_activate`), muncul di dekat kolom input saat kolom diklik (hook mouse low-level) atau lewat pintasan bebas, hanya jika ada caret atau elemen UI Automation yang bisa ditulis (bukan sandi), langsung mengetik emoji ke kolom lewat SendInput, menutup saat klik di luar, emoji berwarna (`ENABLE_COLOR_FONT` di `ui/src/gfx/text.rs`). Pintasan dan sakelar otomatis ada di pengaturan bar. Belum diuji di desktop nyata; aplikasi tanpa caret/UIA tidak terdeteksi, aplikasi elevated menolak input (UIPI).
+- P3 awal: Font viewer (`rust-settings/src/fonts.rs`, `--fonts`) dan `Font::family` di gfx. Sisa P3 belum dimulai.
+
 ## Titik awal yang sudah diverifikasi
 
 - [Rilis v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) dan tag latest saat serah terima menunjuk [1a326f3](https://github.com/naufalalamsyah453/winrust-refork/commit/1a326f363901141509a57f6d2241bfedf3a9eeba). [Workflow publikasi](https://github.com/naufalalamsyah453/winrust-refork/actions/runs/50737209669) memverifikasi tanda tangan manifest pembaruan. EXE tidak memiliki tanda tangan Authenticode.

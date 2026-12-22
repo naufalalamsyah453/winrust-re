@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1ColorMatrix, CLSID_D2D1GaussianBlur, CLSID_D2D1Shadow, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_PROPERTIES,
     D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_LAYER_PARAMETERS1, D2D1_PROPERTY_TYPE_MATRIX_5X4, ID2D1Geometry, ID2D1Image, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_COMBINE_MODE_EXCLUDE, D2D1_COMBINE_MODE_INTERSECT,
-    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
@@ -206,7 +206,7 @@ fn drop_icon(d: &mut Device, key: usize) {
 /// How many text layouts a generation of the cache holds (see `Gfx::layouts`).
 const LAYOUTS_PER_GENERATION: usize = 2048;
 
-type LayoutKey = (String, u32, u16, u32, bool, u32, u32, u8, bool);
+type LayoutKey = (String, Option<&'static str>, u32, u16, u32, bool, u32, u32, u8, bool);
 
 /// The renderer: factories, the device, and caches of geometry and text formats.
 pub struct Gfx {
@@ -216,7 +216,7 @@ pub struct Gfx {
     round: ID2D1StrokeStyle1,
     dev: Option<Device>,
     paths: HashMap<&'static str, Option<ID2D1PathGeometry>>,
-    formats: HashMap<(u32, u16), IDWriteTextFormat>,
+    formats: HashMap<(Option<&'static str>, u32, u16), IDWriteTextFormat>,
     /// Two generations of text layouts: when `layouts` fills up it becomes `layouts_old` and the older one is let go, so what a
     /// list scrolled past a moment ago is still there, and what is in use is never dropped all at once.
     layouts: HashMap<LayoutKey, IDWriteTextLayout1>,
