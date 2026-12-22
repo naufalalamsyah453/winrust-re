@@ -5,23 +5,41 @@
 //! keystrokes to another program, and only for a click on an emoji in this popup; if they cannot be sent (an elevated target, a
 //! window that went away) the emoji goes to the clipboard instead. GIFs cannot be typed, so they are still copied for pasting.
 use std::sync::atomic::{AtomicBool,Ordering};
-use winrust_ui::{core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Rect},
-    widgets::{button::{button,Kind},caption,explorer as ex,picker::{Choice,Picker}},
+use crate::emoji_data::CATEGORIES;
+use winrust_ui::{anim::now_ms,core::App,frame::{Button,Cx,Frame,Id,Mods},gfx::{Align,Canvas,Font,Rect,EMOJI_FAMILY},
+    widgets::{button::{button,Kind},caption,explorer as ex,list::{grid,row_of},list_model::ListState,picker::{Choice,Picker},
+        scroll::{bar_down,bar_drag,bar_id,bar_up,wheel}},
     window::{run,Options}};
 static OPEN:AtomicBool=AtomicBool::new(false);
-const ICONS:[&str;48]=[
-    "😀","😂","🥹","😍","😎","🤔","😭","😅",
-    "🥰","🤣","🤩","😉","🙃","😴","😤","🥳",
-    "👍","👎","👏","🙌","🙏","🤝","👋","💪",
-    "❤️","🧡","💛","💚","💙","💜","🖤","🤍",
-    "🔥","✨","🎉","🌈","⚡","🚀","⭐","💡",
-    "✅","❌","⚠️","💯","👀","🌻","🍀","☕"];
 /// The popup's size, and the height of its drag strip.
-const POP:(f32,f32)=(344.0,292.0);
+const POP:(f32,f32)=(376.0,372.0);
+const TAB:Id=120;
+const GRID:Id=300;
 const GRIP:f32=18.0;
 /// An emoji popup: the window the emoji is typed into and the screen point it opens at.
 struct Pop { target:isize, anchor:(i32,i32) }
-struct Editor { picker:Option<Picker>, pop:Option<Pop> }
+struct Editor { picker:Option<Picker>, pop:Option<Pop>, cat:usize, list:ListState }
+impl Editor{
+    /// The category tabs and, under them, the emoji of the category in a scrolling grid.
+    fn emoji_area(&mut self,c:&mut Canvas<'_>,f:&mut Frame<'_>,r:Rect){
+        let tw=r.w/CATEGORIES.len() as f32;
+        for (k,(label,name,_)) in CATEGORIES.iter().enumerate(){
+            let t=Rect::new(r.x+k as f32*tw,r.y,tw,32.0);
+            let hot=f.item(TAB+k as Id,t);
+            f.hand();
+            f.tip((*name).to_owned());
+            c.fill(t,6.0,ex::ink(0.07*hot.hover));
+            c.text_fit(label,t,Font::new(18.0,400).family(EMOJI_FAMILY),ex::T1,Align::Center);
+            if k==self.cat{c.fill(Rect::new(t.x+6.0,t.y+t.h-3.0,t.w-12.0,2.0),1.0,ex::T1);}
+        }
+        let items=CATEGORIES[self.cat].2;
+        let area=Rect::new(r.x,r.y+36.0,r.w,(r.h-36.0).max(0.0));
+        grid(c,f,GRID,area,&mut self.list,items.len(),40.0,40.0,|c,_,i,rect,_|{
+            c.text_fit(items[i],rect,Font::new(24.0,400).family(EMOJI_FAMILY),ex::T1,Align::Center);
+        });
+    }
+    fn new(pop:Option<Pop>)->Self{Self{picker:None,pop,cat:0,list:ListState::default()}}
+}
 fn valid(path:&std::path::Path)->bool {
     use std::io::Read;
     let mut bytes=[0;6];
@@ -58,10 +76,7 @@ impl App for Editor{
             c.fill(Rect::new(0.0,0.0,w,h),0.0,ex::BAR);
             c.fill(Rect::new(1.0,1.0,w-2.0,h-2.0),0.0,ex::WIN);
             c.fill(Rect::new(w/2.0-16.0,7.0,32.0,4.0),2.0,ex::T2);
-            let (dx,dy)=((w-24.0)/8.0,(h-GRIP-6.0-46.0)/6.0);
-            for (i,item) in ICONS.iter().enumerate(){
-                button(c,f,100+i as Id,Rect::new(12.0+(i%8) as f32*dx,GRIP+6.0+(i/8) as f32*dy,dx-2.0,dy-2.0),item,Kind::Quiet);
-            }
+            self.emoji_area(c,f,Rect::new(8.0,GRIP+2.0,w-16.0,h-GRIP-2.0-48.0));
             c.text_fit("Click an emoji to type it",Rect::new(14.0,h-40.0,w-110.0,30.0),ex::BODY_M,ex::T2,Align::Start);
             button(c,f,81,Rect::new(w-86.0,h-40.0,74.0,30.0),"GIF…",Kind::Quiet);
             return
@@ -72,11 +87,8 @@ impl App for Editor{
         let right=caption::window_buttons(c,f,cap);
         c.text_fit("Emoji and GIFs",Rect::new(16.0,0.0,right-20.0,36.0),ex::BODY_M,ex::T1,Align::Start);
         if let Some(p)=&mut self.picker{p.draw(c,f,Rect::new(0.0,36.0,w,h-36.0));return}
-        let (dx,dy)=((w-24.0)/8.0,(h-112.0)/6.0);
-        for (i,item) in ICONS.iter().enumerate(){
-            button(c,f,100+i as Id,Rect::new(14.0+(i%8) as f32*dx,46.0+(i/8) as f32*dy,dx-4.0,dy-4.0),item,Kind::Quiet);
-        }
-        c.text_fit("Select to copy, then paste with Ctrl+V.",Rect::new(16.0,h-54.0,w-175.0,36.0),ex::BODY_M,ex::T2,Align::Start);
+        self.emoji_area(c,f,Rect::new(12.0,42.0,w-24.0,h-42.0-62.0));
+        c.text_fit("Select an emoji to copy it, then paste with Ctrl+V.",Rect::new(16.0,h-54.0,w-175.0,36.0),ex::BODY_M,ex::T2,Align::Start);
         button(c,f,80,Rect::new(w-150.0,h-54.0,134.0,36.0),"Choose GIF…",Kind::Accent);
     }
     fn click(&mut self,id:Id,b:Button,_:f32,_:f32,cx:&mut Cx){
@@ -89,17 +101,22 @@ impl App for Editor{
         }else if id==80{
             self.picker=Some(Picker::open_filtered(None,"Copy GIF","GIF images",&["gif"],cx).local_only());
             cx.invalidate();
-        }else if (100..148).contains(&id)&&self.pop.is_some(){
-            let (text,target)=(ICONS[(id-100) as usize],self.pop.as_ref().map_or(0,|p|p.target));
-            std::thread::spawn(move||{
-                if !crate::focus::type_into(target,text){
-                    // not typed (an elevated or vanished target): leave it on the clipboard for Ctrl+V
-                    unsafe{crate::hist::set_text(BAR.load(Ordering::Relaxed) as _,text)};
-                }
-            });
-            cx.close_window();
-        }else if (100..148).contains(&id){
-            if unsafe{crate::hist::set_text(crate::BAR.load(Ordering::Relaxed) as _,ICONS[(id-100) as usize])}{
+        }else if (TAB..TAB+CATEGORIES.len() as Id).contains(&id){
+            self.cat=(id-TAB) as usize;
+            self.list=ListState::default();
+            cx.invalidate();
+        }else if let Some(i)=row_of(GRID,id).filter(|&i|i<CATEGORIES[self.cat].2.len()){
+            let text=CATEGORIES[self.cat].2[i];
+            if let Some(pop)=&self.pop{
+                let target=pop.target;
+                std::thread::spawn(move||{
+                    if !crate::focus::type_into(target,text){
+                        // not typed (an elevated or vanished target): leave it on the clipboard for Ctrl+V
+                        unsafe{crate::hist::set_text(BAR.load(Ordering::Relaxed) as _,text)};
+                    }
+                });
+                cx.close_window();
+            }else if unsafe{crate::hist::set_text(crate::BAR.load(Ordering::Relaxed) as _,text)}{
                 cx.close_window()
             }else{cx.toast("Clipboard busy. Try again.",None);}
         }
@@ -116,11 +133,24 @@ impl App for Editor{
         if vk == 0x1b { cx.close_window(); return true; }
         false
     }
-    fn down(&mut self,id:Id,b:Button,x:f32,_:f32,cx:&mut Cx){if b==Button::Left{if let Some(p)=&mut self.picker{p.down(id,x,cx);}}}
-    fn drag(&mut self,id:Id,x:f32,_:f32,cx:&mut Cx){if let Some(p)=&mut self.picker{p.drag(id,x,cx);}}
-    fn release(&mut self,id:Id,_:&mut Cx){if let Some(p)=&mut self.picker{p.release(id);}}
+    fn down(&mut self,id:Id,b:Button,x:f32,y:f32,cx:&mut Cx){
+        if b!=Button::Left{return}
+        if let Some(p)=&mut self.picker{p.down(id,x,cx);}
+        else if id==bar_id(GRID){bar_down(&mut self.list.scroll,y,now_ms());}
+    }
+    fn drag(&mut self,id:Id,x:f32,y:f32,cx:&mut Cx){
+        if let Some(p)=&mut self.picker{p.drag(id,x,cx);}
+        else if id==bar_id(GRID){bar_drag(&mut self.list.scroll,y,now_ms());cx.invalidate();}
+    }
+    fn release(&mut self,id:Id,_:&mut Cx){
+        if let Some(p)=&mut self.picker{p.release(id);}
+        else if id==bar_id(GRID){bar_up(&mut self.list.scroll);}
+    }
     fn text(&mut self,v:&str,cx:&mut Cx){if let Some(p)=&mut self.picker{p.text(v,cx);}}
-    fn wheel(&mut self,_:Option<Id>,_:f32,dy:f32,_:Mods,cx:&mut Cx){if let Some(p)=&mut self.picker{p.wheel(dy,cx);}}
+    fn wheel(&mut self,_:Option<Id>,_:f32,dy:f32,_:Mods,cx:&mut Cx){
+        if let Some(p)=&mut self.picker{p.wheel(dy,cx);}
+        else{wheel(&mut self.list.scroll,cx.pointer,dy,40.0,now_ms());cx.invalidate();}
+    }
     fn wake(&mut self,cx:&mut Cx){if let Some(p)=&mut self.picker{p.poll(cx);}}
 }
 
@@ -227,10 +257,10 @@ fn watch(){
 }
 
 fn open_at(field:crate::focus::Field){
-    start("emoji-popup",Editor{picker:None,pop:Some(Pop{target:field.window,anchor:field.caret})},"WinRustEmojiPop",POP);
+    start("emoji-popup",Editor::new(Some(Pop{target:field.window,anchor:field.caret})),"WinRustEmojiPop",POP);
 }
 fn show_gif(){
-    start("emoji-gif",Editor{picker:None,pop:None},"WinRustEmojiGif",(680.0,504.0));
+    start("emoji-gif",Editor::new(None),"WinRustEmojiGif",(680.0,504.0));
 }
 pub fn show(){show_gif()}
 fn start(name:&str,app:Editor,class:&'static str,size:(f32,f32)){
@@ -247,13 +277,13 @@ fn start(name:&str,app:Editor,class:&'static str,size:(f32,f32)){
 mod tests{
     use super::*;
     #[test] fn the_popup_is_dragged_by_its_top_strip_and_hint_and_stays_on_top(){
-        let popup=Editor{picker:None,pop:Some(Pop{target:0,anchor:(0,0)})};
+        let popup=Editor::new(Some(Pop{target:0,anchor:(0,0)}));
         assert!(popup.popup_topmost());
         assert!(popup.popup_grip(100.0,5.0),"the strip");
         assert!(popup.popup_grip(40.0,POP.1-25.0),"the hint");
         assert!(!popup.popup_grip(100.0,100.0),"an emoji");
         assert!(!popup.popup_grip(POP.0-40.0,POP.1-25.0),"the GIF button");
-        assert!(!Editor{picker:None,pop:None}.popup_topmost());
+        assert!(!Editor::new(None).popup_topmost());
     }
     #[test] fn the_default_is_ctrl_alt_period_and_reads_as_such(){
         assert!(shortcut_ok(DEFAULT));

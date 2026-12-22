@@ -226,6 +226,7 @@ pub struct Gfx {
     layout_budget: usize,
     /// The built-in Inter, when the system can use it.
     inter: Option<(IDWriteFactory6, IDWriteFontCollection2)>,
+    emoji: Option<IDWriteFontCollection2>,
     face: &'static str,
     scale: f32,
 }
@@ -246,6 +247,7 @@ impl Gfx {
             layouts_old: HashMap::new(),
             layout_budget: LAYOUTS_PER_GENERATION,
             inter: s.inter.clone(),
+            emoji: s.emoji.clone(),
             face: s.face,
             scale,
         })
