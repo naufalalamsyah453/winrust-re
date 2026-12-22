@@ -3,7 +3,7 @@
 use std::{ffi::c_void,path::{Path,PathBuf},ptr::null_mut,sync::mpsc::{self,Receiver,TryRecvError}};
 use windows::core::{GUID,HRESULT,Interface,PCWSTR,PWSTR};
 use windows::Win32::System::{
-    Com::{CoInitializeEx,CoUninitialize,CoCreateInstance,CoTaskMemFree,COINIT_MULTITHREADED,CLSCTX_INPROC_SERVER},
+    Com::{CoInitializeEx,CoUninitialize,CoCreateInstance,CoTaskMemFree,COINIT_APARTMENTTHREADED,CLSCTX_INPROC_SERVER},
     Variant::{VARIANT,VariantToStringAlloc,VT_BSTR,VT_BOOL,VT_I1,VT_I2,VT_I4,VT_I8,VT_UI1,VT_UI2,VT_UI4,VT_UI8,VT_R4,VT_R8,VT_INT,VT_UINT},
 };
 use winrust_common::guarded_save::SaveTarget;
@@ -151,7 +151,10 @@ fn enumerate(container:&IDxDiagContainer,group:&str,depth:usize,visited:&mut usi
     }
 }
 fn collect()->Result<Report,String>{
-    let init=unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)};
+    // dxdiagn.dll is an apartment-threaded server whose interfaces have no proxy
+    // registration. From an MTA thread every call is marshaled and fails with
+    // 0x80004002, so the worker is its own STA and calls the provider directly.
+    let init=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)};
     init.ok().map_err(|e|format!("COM initialization: {e}"))?;
     struct Com;
     impl Drop for Com{fn drop(&mut self){unsafe{CoUninitialize()}}}
@@ -302,6 +305,15 @@ mod tests{
         let r=Report{sections:vec![Section{title:"Display",fields:vec![Field{group:"Display/0".into(),name:"szDriverVersion".into(),value}],partial:true}]};
         let text=r.export();assert!(text.contains("Display — partial"));assert!(text.contains("Display/0 / szDriverVersion: GPU  name"));
         assert_eq!(human("szDriverVersion"),"Driver version");
+    }
+    /// The real provider on the CI machine: whatever the hardware, the query must
+    /// not fail on COM marshaling (E_NOINTERFACE, "proxy registration").
+    #[test]
+    fn provider_is_called_in_its_own_apartment(){
+        let result=std::thread::spawn(collect).join().unwrap();
+        if let Err(e)=result{
+            assert!(!e.contains("0x80004002") && !e.contains("proxy registration"),"{e}");
+        }
     }
     #[test]
     fn stable_categories_and_bounded_view_pages(){

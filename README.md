@@ -63,7 +63,7 @@ Open **Settings → About → Administration**. Review each change and confirm i
 | Resources and Performance | Run Resources as administrator for per-process disk and TCP/UDP rates. Short-lived threads can be missed. A dash means unavailable. Export up to 1,800 aggregate samples to a new CSV. |
 | Services and Firewall | Review eligible service startup changes, toggle firewall profiles and create or edit disabled local port rules with program, service and IP filters. |
 
-**File dialogs.** Turn on Bar settings → Integration → WinRust file dialogs for recognized standard dialogs. Users confirm the selection in the requesting application. Custom and elevated dialogs may stay native. Drag-select multiple items in Explorer and compatible pickers.
+**File dialogs.** On by default for recognized standard dialogs; switch it off in Bar settings → Integration → WinRust file dialogs. Users confirm the selection in the requesting application. Custom and elevated dialogs may stay native. Drag-select multiple items in Explorer and compatible pickers.
 
 **DxDiag.** Install Settings and use WinRust Start, Run, search, Explorer or Task Manager for interactive diagnostics. Save the report with the WinRust picker. Explicit Windows diagnostic export switches and launches outside WinRust still use Windows.
 
@@ -74,7 +74,7 @@ Open **Settings → About → Administration**. Review each change and confirm i
 | Custom Start icon | Bar settings → Bar layout → Buttons on the bar → Start button icon. Preview a PNG, ICO, JPG or BMP and apply it or restore the default. |
 | Snap Assist | Bar settings → Windows → Arranging. Enable suggestions for the other half of the screen after a side snap. |
 | Window tiling | Choose Auto, Columns, Rows or Grid. Each display arranges its own windows. Change the default Ctrl+Alt+W shortcut in Arranging. |
-| Compact file dialogs | Open, Save As and folder pickers share Explorer’s icons, pinned locations and drive list. [Application integration](integrations/file-dialog/README.md) is opt-in. |
+| Compact file dialogs | Open, Save As and folder pickers share Explorer’s icons, pinned locations and drive list. [Application integration](integrations/file-dialog/README.md) is on by default and can be switched off. |
 | Emoji and GIFs | A colour emoji popup opens at the caret when you click a text field (Bar settings can turn this off) or press the shortcut (Ctrl+Alt+period by default, changeable in Bar settings → Shortcuts), only while a text field of another app has the focus. Clicking an emoji types it into the field; clicking outside closes the popup. Password and read-only fields, and elevated apps, are skipped; if typing is not possible the emoji goes to the clipboard. GIFs still copy for pasting with Ctrl+V. |
 | Input | Settings → Keyboard & mouse offers accessibility controls and Precision Touchpad gestures on supported Windows 11 24H2+ devices. |
 | Accounts | Settings → Privacy shows the signed-in identity and local accounts, read-only. |
