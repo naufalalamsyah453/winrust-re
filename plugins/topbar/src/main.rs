@@ -1090,7 +1090,7 @@ fn run() {
         arrange::init();
         BAR.store(hwnd as isize, Relaxed);
         file_assist::init();
-        windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(hwnd, 902, 0x4003, 0xbe); // Ctrl+Alt+period, no repeat
+        emoji::init(hwnd); // the emoji picker: its saved shortcut (Ctrl+Alt+period at first) and the click watch
         // the photo viewer may offer a picture for the current desktop from a normal-rights process (UIPI would drop it)
         ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
         if find_other("Shell_TrayWnd").is_null() {

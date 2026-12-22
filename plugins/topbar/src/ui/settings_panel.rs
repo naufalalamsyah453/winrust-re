@@ -111,6 +111,7 @@ const GO_BUTTONS: i32 = 43;
 const START_ICON: i32 = 44;
 const EMOJI_GIF: i32 = 45;
 const FILE_ASSIST: i32 = 46;
+const EMOJI_AUTO: i32 = 47;
 const COLOR_ROW: i32 = 100; // + row
 const CHIP: i32 = 2000; // + row * 20 + chip (12 is "as in the theme")
 const OPACITY: i32 = 300;
@@ -211,6 +212,7 @@ pub enum Act {
     StartIcon,
     EmojiGif,
     FileAssist,
+    EmojiAuto,
     /// The bar's look, size or side changed: repaint, move, and bring the panel along.
     Relook,
     /// The language changed.
@@ -1011,7 +1013,8 @@ impl SettingsPanel {
                         on: s.clipboard,
                     },
                     R::Sw { id: BEHAVIOR + 7, label: t!("Снимок выделенной области", "Capture a region", ja: "範囲を選択してキャプチャ", pt: "Capturar uma região", zh: "截取所选区域"), sub: t!("Вместо снимка всего экрана", "Instead of the whole screen", ja: "全画面の代わりに", pt: "Em vez da tela inteira", zh: "代替全屏截图"), kbd: &["PrtSc"], on: prt },
-                    R::Link(EMOJI_GIF, Row::new(KEYS, "Emoji and GIFs · Ctrl+Alt+.").chevron()),
+                    R::Link(EMOJI_GIF, Row::new(KEYS, "Emoji picker and GIFs").chevron()),
+                    sw(EMOJI_AUTO, "Emoji picker on click", "Opens by a text field when you click it. The shortcut is chosen in the picker; it only opens over an active text field.", crate::emoji::auto_on()),
                 ],
             }, Grp { title: "Screenshot", rows: vec![
                 R::Seg { base: SHOT_COPY, label: "Copy selection shortcut", opts: vec!["Ctrl+C", "Ctrl+Shift+C", "Alt+C"], cur: usize::from(capture.copy_key) },
@@ -1526,6 +1529,7 @@ impl Content for SettingsPanel {
             START_ICON => cx.run(move || act(Act::StartIcon)),
             EMOJI_GIF => cx.run(move || act(Act::EmojiGif)),
             FILE_ASSIST => cx.run(move || act(Act::FileAssist)),
+            EMOJI_AUTO => cx.run(move || act(Act::EmojiAuto)),
             GO_WIDGETS => self.go(Page::Widgets, true),
             GO_WINDOWS => self.go(Page::Windows, true),
             GO_KEYS => self.go(Page::Keys, true),

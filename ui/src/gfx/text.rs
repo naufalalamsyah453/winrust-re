@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// `D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT`: an emoji is drawn in colour.
+const COLOR_FONT: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS = windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS(4);
+
 /// Horizontal text alignment inside the given rectangle (text is always centred vertically).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
@@ -236,7 +239,7 @@ impl Canvas<'_> {
         let Some(lay) = self.g.layout(s, f, r.w, r.h, align, trim) else { return };
         let (rt, b) = (self.rt(), self.brush(c));
         // SAFETY: drawing inside BeginDraw/EndDraw.
-        unsafe { rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &lay, &b, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+        unsafe { rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &lay, &b, COLOR_FONT) };
     }
 }
 
@@ -294,6 +297,6 @@ impl Canvas<'_> {
         let Some(lay) = self.g.wrapped(s, f, r.w, line, max) else { return };
         let (rt, b) = (self.rt(), self.brush(c));
         // SAFETY: drawing inside BeginDraw/EndDraw.
-        unsafe { rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &lay, &b, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+        unsafe { rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &lay, &b, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS(2 | COLOR_FONT.0)) };
     }
 }

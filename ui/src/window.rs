@@ -299,6 +299,15 @@ fn popup_rect(work: RECT, size: (i32,i32)) -> (i32,i32,i32,i32) {
     (work.left+(aw-w)/2,work.top+(ah-h)/2,w,h)
 }
 
+/// Below the anchor, or above it when the work area ends there; always whole on the work area.
+fn anchored_rect(work: RECT, size: (i32, i32), anchor: (i32, i32)) -> (i32, i32, i32, i32) {
+    let (_, _, w, h) = popup_rect(work, size);
+    let x = anchor.0.clamp(work.left, (work.right - w).max(work.left));
+    let below = anchor.1.clamp(work.top, work.bottom);
+    let y = if below + h <= work.bottom { below } else { (anchor.1 - h - 28).max(work.top) };
+    (x, y.min((work.bottom - h).max(work.top)), w, h)
+}
+
 fn client_px(hwnd: HWND) -> (i32, i32) {
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a query on our own window into a local.
@@ -1182,6 +1191,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             };
         }
         // the frame is drawn by us: nothing of the system's, and no repaint when the activation changes
+        // MA_NOACTIVATE: a click reaches the popup, the window under it keeps the focus
+        WM_MOUSEACTIVATE if with(hwnd, |h| h.core.app.no_activate()) == Some(true) => return 3,
         WM_NCACTIVATE => return unsafe { DefWindowProcW(hwnd, msg, wp, -1) },
         WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE => {
             // Do not rely on keyboard focus changing: an already focused child can keep it.
@@ -1805,7 +1816,10 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
         let dpi = GetDpiForSystem();
         let scale = dpi as f32 / 96.0;
         let popup = app.popup();
-        let ex = (if composed { WS_EX_NOREDIRECTIONBITMAP } else { 0 }) | if popup { WS_EX_TOOLWINDOW } else { 0 };
+        let quiet = popup && app.no_activate();
+        let anchor = app.anchor();
+        let ex = (if composed { WS_EX_NOREDIRECTIONBITMAP } else { 0 }) | if popup { WS_EX_TOOLWINDOW } else { 0 }
+            | if quiet { WS_EX_NOACTIVATE | WS_EX_TOPMOST } else { 0 };
         let fr = if composed && !popup { frame_px(dpi) } else { 0 };
         let (cw, ch) = ((o.size.0 * scale).round() as i32, (o.size.1 * scale).round() as i32);
         let (mut x, mut y, mut w, mut h) = (CW_USEDEFAULT, CW_USEDEFAULT, cw + 2 * fr, ch + fr);
@@ -1824,7 +1838,10 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
             let mut mi:MONITORINFO=std::mem::zeroed();
             mi.cbSize=size_of::<MONITORINFO>() as u32;
             if GetMonitorInfoW(MonitorFromPoint(point,MONITOR_DEFAULTTONEAREST),&mut mi)!=0 {
-                (x,y,w,h)=popup_rect(mi.rcWork,(cw,ch));
+                (x,y,w,h)=match anchor {
+                    Some(a) => anchored_rect(mi.rcWork,(cw,ch),a),
+                    None => popup_rect(mi.rcWork,(cw,ch)),
+                };
             }
         }
         if let Some((ax, ay)) = at {
@@ -1844,7 +1861,7 @@ pub(crate) fn create(app: Box<dyn App>, o: &Options, composed: bool, at: Option<
         let shadow = if composed {
             let name = wide(&format!("{}_shadow", o.class));
             crate::frame::register_class(hi, &name, Some(DefWindowProcW), false);
-            let s = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | gfx::window_ex_through(), name.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null());
+            let s = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | if quiet { WS_EX_TOPMOST } else { 0 } | gfx::window_ex_through(), name.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null());
             if !s.is_null() {
                 gfx::through(whwnd(s));
             }
@@ -1956,6 +1973,7 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
         fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } }
     }
     let popup=app.popup();
+    let quiet=popup && app.no_activate();
     let _lock=if popup && !app.keep_popup_on_close() {
         use windows_sys::Win32::{Foundation::{GetLastError,ERROR_ALREADY_EXISTS},System::Threading::CreateMutexW};
         let name=wide(&format!(r"Local\WinRust.Popup.{}.{}",o.class,winrust_common::proc::elevated()));
@@ -1966,7 +1984,7 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
         if exists {
             unsafe {
                 let old=FindWindowW(wide(o.class).as_ptr(),null());
-                if !old.is_null() { SetForegroundWindow(old); }
+                if !old.is_null() && !quiet { SetForegroundWindow(old); }
             }
             return 0;
         }
@@ -1987,12 +2005,13 @@ pub fn run(app: Box<dyn App>, o: Options) -> i32 {
     unsafe {
         let hidden = with(hwnd, |h| h.core.app.start_hidden()).unwrap_or(false);
         if IsZoomed(hwnd) == 0 && !hidden {
-            let _=show_initial(hwnd, SW_SHOW);
+            // SW_SHOWNA: shown, not activated, and no focus taken from the window it serves
+            let _=show_initial(hwnd, if quiet { SW_SHOWNA } else { SW_SHOW });
             if popup {
                 // Poll only while this short-lived popup is open. No global hook
                 // and no input capture: the clicked underlying app receives it.
                 SetTimer(hwnd,T_POPUP,30,None);
-                SetForegroundWindow(hwnd);
+                if !quiet { SetForegroundWindow(hwnd); }
             }
         }
         let mut m: MSG = std::mem::zeroed();

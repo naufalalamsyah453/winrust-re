@@ -127,6 +127,7 @@ fn act(a: Act) {
             }
             Act::StartIcon => crate::start_icon::edit(),
             Act::EmojiGif => crate::emoji::show(),
+            Act::EmojiAuto => { if !crate::emoji::toggle_auto(BAR.load(Relaxed) as _) { say("Could not save the emoji setting."); } },
             Act::FileAssist => { if !crate::file_assist::toggle(){say("Could not save the file dialog setting.");} else {say(if crate::file_assist::enabled(){"File dialog assistance on"}else{"File dialog assistance off"});} },
             Act::Tile => tile_windows(),
             Act::OpenLog => open_log(),

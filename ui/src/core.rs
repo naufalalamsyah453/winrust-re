@@ -25,6 +25,11 @@ pub trait App {
     /// while its independent operation runs. It owns its own singleton guard;
     /// ordinary transient dialogs still close and use the session-wide guard.
     fn keep_popup_on_close(&self) -> bool { false }
+    /// A popup that never takes the keyboard focus from the window it serves, so the text field there keeps its caret.
+    /// It stays on top and still closes on a press outside it.
+    fn no_activate(&self) -> bool { false }
+    /// Where a popup opens, in screen pixels (its top left, moved to stay on the monitor). None: centred.
+    fn anchor(&self) -> Option<(i32, i32)> { None }
     fn min_size(&self) -> (f32, f32) {
         (560.0, 380.0)
     }

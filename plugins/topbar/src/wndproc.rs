@@ -548,7 +548,10 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             bars::sync();
         }
         TILE_WINDOWS => run::ctrl_alt(wp),
-        WM_HOTKEY if wp == 902 => emoji::show(),
+        WM_HOTKEY if wp == 902 => emoji::hotkey(),
+        emoji::CLICKED => emoji::clicked(hwnd),
+        emoji::REKEY => emoji::rekey(hwnd, wp as u32, lp as u32),
+        WM_TIMER if wp == emoji::CLICK_TIMER => emoji::click_settled(hwnd),
         DESK_KEY => desks_win::key(wp),
         desks_wall::WALL_READY => desks_wall::ready(),
         crate::start_icon::CHANGED => bars::invalidate_all(),
@@ -576,7 +579,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         m if m == winrust_common::fg::WM_FORCE => winrust_common::fg::take_foreground(hwnd), // `fg::force` asks a window of ours this way
         WM_DESTROY if hwnd != BAR.load(Relaxed) as HWND => bars::destroyed(hwnd), // another bar's window went
         WM_DESTROY => {
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd,902);
+            emoji::unregister(hwnd);
             window_motion::stop();
             cancel_present_refresh();
             cancel_pending_restore();
