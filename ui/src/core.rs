@@ -22,6 +22,10 @@ pub trait App {
     /// A transient, non-taskbar window. Outside mouse presses dismiss it.
     fn popup(&self) -> bool { false }
     /// Where a popup wants its top left corner on the screen (a text caret, say); `None` centres it on the monitor.
+    /// A popup that stays above every other window, even the always-on-top ones.
+    fn popup_topmost(&self) -> bool { false }
+    /// A point of a popup (client DIPs) that drags the whole popup by its press.
+    fn popup_grip(&self, _x: f32, _y: f32) -> bool { false }
     fn popup_anchor(&self) -> Option<(i32, i32)> { None }
     /// A job-owned popup may hide on Close and be revealed with the same HWND
     /// while its independent operation runs. It owns its own singleton guard;
