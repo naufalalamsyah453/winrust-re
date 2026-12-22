@@ -17,6 +17,10 @@ use crate::{
 use super::explorer::{self as ex, IconKind, DriveKind, Special};
 
 const BACKDROP: Id = 226;
+const VIEW: Id = 225;
+/// A tile of the grid view: its width and height.
+const GRID_W: f32 = 108.0;
+const GRID_H: f32 = 88.0;
 const SIDE_PREV: Id = 301;
 const SIDE_NEXT: Id = 302;
 const PLACE: Id = 310;
@@ -243,6 +247,9 @@ pub struct Picker {
     max_selection: usize,
     page: usize,
     rows: usize,
+    /// The grid view (tiles) instead of the list, and the tiles to a line of it.
+    grid: bool,
+    cols: usize,
     pending: Option<Receiver<io::Result<Listing>>>,
     ready: bool,
     truncated: bool,
@@ -284,7 +291,7 @@ impl Picker {
         Self { places: Vec::new(), side_page: 0, side_pages: 1, places_rx: None, mode, dir, address: TextField::new(), name,
             entries: Vec::new(), visible: Vec::new(), chosen: Vec::new(), txt,
             filter_name: "Text (*.txt)".into(), title: match mode { Mode::Open => "Open files", Mode::Save => "Save as", Mode::Folder => "Select folder" }.into(), default_ext: "txt".into(), extensions: vec!["txt".into()], compat_groups: None, compat_index: 0, compat_extension: String::new(), multiple: true, max_selection: MAX_SELECTION,
-            page: 0, rows: 3, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false,history:Vec::new(),going_back:false,sort:SortBy::Name,descending:false,list_area:Rect::new(0.0,0.0,0.0,0.0),band_edge:f32::MAX,band_from:None,band:None,banded:false }
+            page: 0, rows: 3, grid: false, cols: 1, pending: None, ready: false, truncated: false, error: String::new(), preview: false, allow_system: true,allow_new_folder:mode==Mode::Save,folder_name:None,folder_review:None,folder_capture:None,folder_create:None,folder_fitted:false,history:Vec::new(),going_back:false,sort:SortBy::Name,descending:false,list_area:Rect::new(0.0,0.0,0.0,0.0),band_edge:f32::MAX,band_from:None,band:None,banded:false }
     }
     /// Deterministic, in-memory picture picker for renderers and demo models.
     /// Never starts a scan or checks files on the machine, even when navigating.
@@ -456,6 +463,13 @@ impl Picker {
         self.page = 0;
         self.drop_band();
     }
+    /// Where item `n` of the page is, from the top left of the list's items: a row of the list, or a tile of the grid.
+    fn cell(&self, n: usize, width: f32) -> Rect {
+        if self.grid {
+            let cols = self.cols.max(1);
+            Rect::new(4.0 + (n % cols) as f32 * GRID_W, (n / cols) as f32 * GRID_H, GRID_W - 4.0, GRID_H - 4.0)
+        } else { Rect::new(4.0, n as f32 * 26.0, width - 8.0, 25.0) }
+    }
     fn pages(&self) -> usize { self.visible.len().div_ceil(self.rows.max(1)).max(1) }
     fn select(&mut self, i: usize, ctrl: bool, cx: &mut Cx) {
         let Some(e) = self.entries.get(i) else { return };
@@ -553,7 +567,7 @@ impl Picker {
         let (Some(band), Some((_, _, ctrl, shift, before))) = (&self.band, &self.band_from) else { return };
         let page: Vec<usize> = self.visible.iter().skip(self.page * self.rows).take(self.rows).copied().collect();
         let width = self.list_area.w;
-        let covered = band.select(self.list_area, 0.0, page.len(), |k| Rect::new(4.0, k as f32 * 26.0, width - 8.0, 25.0));
+        let covered = band.select(self.list_area, 0.0, page.len(), |k| self.cell(k, width));
         let mut chosen: Vec<usize> = if *ctrl || *shift { before.iter().copied().filter(|i| !page.contains(i)).collect() } else { Vec::new() };
         chosen.extend(covered.iter().map(|&k| page[k]).filter(|&i| !self.entries[i].dir));
         self.error = if chosen.len() > self.max_selection { format!("Select at most {} files.", self.max_selection) } else { String::new() };
@@ -631,6 +645,7 @@ impl Picker {
                 }else{self.txt = !self.txt; self.refilter();}
                 None
             }
+            VIEW => { self.grid = !self.grid; self.page = 0; self.drop_band(); None }
             PREV => { self.page = self.page.saturating_sub(1); None }
             NEXT => { self.page = (self.page + 1).min(self.pages() - 1); None }
             ACCEPT => self.accept(),
@@ -759,8 +774,10 @@ impl Picker {
         }
         c.fill(Rect::new(x,y,w,76.0),0.0,ex::BAR);
         let create=self.can_new_folder();
-        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{140.0}else{32.0},30.0), Font::new(15.0,600),look::T1,Align::Start);
+        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{212.0}else{102.0},30.0), Font::new(15.0,600),look::T1,Align::Start);
         if create{button(c,f,NEW_FOLDER,Rect::new(x+w-122.0,y+4.0,110.0,30.0),"New folder",Kind::Quiet);}
+        let view_x=x+w-if create{192.0}else{72.0};
+        button(c,f,VIEW,Rect::new(view_x,y+4.0,60.0,30.0),if self.grid{"List"}else{"Grid"},Kind::Quiet);
         let back = if self.history.is_empty() { 0.0 } else { 50.0 };
         if back > 0.0 { button(c,f,BACK,Rect::new(x+12.0,y+40.0,46.0,30.0),"Back",Kind::Quiet); }
         button(c,f,HOME,Rect::new(x+12.0+back,y+40.0,54.0,30.0),"Home",Kind::Quiet);
@@ -773,7 +790,7 @@ impl Picker {
         if side > 0.0 { self.sidebar(c,f,Rect::new(x,y+76.0,side,body)); }
         let left = x+side;
         let width = w-side;
-        let header = if body >= 84.0 { 24.0 } else { 0.0 };
+        let header = if body >= 84.0 && !self.grid { 24.0 } else { 0.0 };
         let row_top = y+76.0+header;
         let details = width >= 360.0;
         let columns = width >= 540.0;
@@ -798,7 +815,9 @@ impl Picker {
             }
             if details { c.text_fit("Type",Rect::new(type_x,y+76.0,62.0,header),ex::SMALL,ex::T2,Align::Start); }
         }
-        self.rows = (((foot-row_top-28.0)/26.0).floor().max(1.0) as usize).min(50);
+        self.cols = (((width-8.0)/GRID_W).floor().max(1.0)) as usize;
+        self.rows = if self.grid { (self.cols*((((foot-row_top-31.0)/GRID_H).floor().max(1.0)) as usize)).min(50) }
+            else { (((foot-row_top-28.0)/26.0).floor().max(1.0) as usize).min(50) };
         self.page = self.page.min(self.pages()-1);
         c.fill(Rect::new(x,foot,w,103.0),0.0,ex::BAR);
         if self.loading() || !self.ready || self.visible.is_empty() {
@@ -806,11 +825,12 @@ impl Picker {
             c.text_fit(message,Rect::new(left+12.0,row_top,width-24.0,26.0),look::BODY,look::T2,Align::Start);
         }
         self.list_area = Rect::new(left,row_top,width,(foot-27.0-row_top).max(0.0));
-        self.band_edge = if columns { modified_x } else if details { type_x } else { f32::MAX };
+        self.band_edge = if self.grid { f32::MAX } else if columns { modified_x } else if details { type_x } else { f32::MAX };
         if self.mode == Mode::Open && self.multiple { f.item(BACKDROP, self.list_area); }
         for (n, &i) in self.visible.iter().skip(self.page*self.rows).take(self.rows).enumerate() {
             let e = &self.entries[i];
-            let r = Rect::new(left+4.0,row_top+n as f32*26.0,width-8.0,25.0);
+            let cell = self.cell(n,width);
+            let r = Rect::new(left+cell.x,row_top+cell.y,cell.w,cell.h);
             let hot = f.focusable(FIRST+n as Id,r);
             f.hand();
             let selected = self.chosen.contains(&i);
@@ -818,6 +838,12 @@ impl Picker {
             if hot.focus || selected { c.ring(r,6.0,1.0,look::accent()); }
             let name = e.name.to_string_lossy();
             let icon = if e.dir { IconKind::Folder(None) } else { IconKind::File(ex::ext_of(&name)) };
+            if self.grid {
+                ex::icon(c,icon,(r.cx(),r.y+24.0),32.0,1.5,false);
+                f.tip(name.to_string());
+                c.text_fit(&name,Rect::new(r.x+4.0,r.y+44.0,r.w-8.0,36.0),ex::SMALL,ex::T1,Align::Center);
+                continue;
+            }
             ex::icon(c,icon,(r.x+16.0,r.cy()),18.0,1.5,false);
             f.tip(name.to_string());
             let reserve = if columns { 300.0 } else if details { 144.0 } else { 40.0 };
@@ -907,6 +933,17 @@ mod tests {
         assert!(list.entries.iter().any(|e| e.name=="日本語.txt"));
         assert!(text_file(std::ffi::OsStr::new("example.TXT")));
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn the_grid_lays_tiles_in_lines_and_the_list_lays_rows_in_a_column(){
+        let mut cx=Cx::default();
+        let mut p=Picker::open_filtered(Some(Path::new(".")),"Open","Text",&["txt"],&mut cx);
+        p.cols=3;
+        assert_eq!(p.cell(4,400.0),Rect::new(4.0+GRID_W,GRID_H,GRID_W-4.0,GRID_H-4.0));
+        p.grid=true;
+        assert_eq!(p.cell(4,400.0),Rect::new(4.0+GRID_W,GRID_H,GRID_W-4.0,GRID_H-4.0));
+        p.grid=false;
+        assert_eq!(p.cell(4,400.0),Rect::new(4.0,104.0,392.0,25.0));
     }
     #[test]
     fn a_long_type_label_is_shortened_to_fit_its_button(){
