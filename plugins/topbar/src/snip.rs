@@ -47,6 +47,8 @@ const T_END: usize = 4;
 const T_RECEND: usize = 5;
 /// A window picked from the strip has been brought up: it can be taken now.
 const T_RAISED: usize = 6;
+/// A capture is taken and the picker must be gone by now, whatever else went wrong: it covers the screen and takes the clicks.
+const T_SAFE: usize = 7;
 /// Room around the control's box for its shadow, DIPs.
 const PAD: f32 = 70.0;
 

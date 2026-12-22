@@ -117,10 +117,19 @@ impl Host {
         }
     }
 
+    /// A capture is taken: from here the picker's windows pass every click on to the program below, so a slow or failed
+    /// teardown can never leave the screen unreachable; a last timer removes the picker whatever happens.
+    unsafe fn finish_capture(&mut self) {
+        if let Some(p) = &self.pick {
+            for v in &p.views { gfx::through(ui::panel::whwnd(v.hwnd)); }
+        }
+        SetTimer(self.ctl, T_SAFE, 1500, None);
+    }
+
     /// One teardown for capture, cancel, and recording startup; clear visuals and cursor before returning to the app.
     unsafe fn drop_pick(&mut self) {
         self.reset_pick_input();
-        for id in [T_FLASH, T_END, T_RAISED] { KillTimer(self.ctl, id); }
+        for id in [T_FLASH, T_END, T_RAISED, T_SAFE] { KillTimer(self.ctl, id); }
         if let Some(p) = self.pick.take() {
             for v in &p.views { ShowWindow(v.hwnd, SW_HIDE); }
             drop(p);
@@ -218,7 +227,7 @@ impl Host {
                 if SetTimer(self.ctl, T_END, 190, None) == 0 { self.drop_pick(); return; }
                 self.request();
             }
-            T_END => {
+            T_END | T_SAFE => {
                 self.drop_pick();
             }
             T_RAISED => {
@@ -462,6 +471,7 @@ impl Host {
         p.busy = true;
         p.snip.flash(now());
         self.reset_pick_input();
+        self.finish_capture();
         if SetTimer(self.ctl, T_FLASH, 330, None) == 0 { self.drop_pick(); return; }
         self.request();
     }
@@ -491,12 +501,16 @@ impl Host {
         let Some(p) = &mut self.pick else { return };
         let mi = model::mon_at(&p.snip.mons, (sel.l, sel.t));
         let mon = p.snip.mons[mi].rect;
-        let Some(sel) = sel.intersect(mon) else { return };
+        let Some(sel) = sel.intersect(mon) else {
+            outcome(Outcome::ShotFailed);
+            return self.end_pick(false); // nothing to take: the picker must not stay over the screen
+        };
         let (px, w, h) = crop(&p.frozen[mi], mon, sel);
         deliver(px, (w, h), p.snip.opts, copy_only);
         p.busy = true;
         p.snip.flash(now());
         self.reset_pick_input();
+        self.finish_capture();
         if SetTimer(self.ctl, T_FLASH, 330, None) == 0 { self.drop_pick(); return; }
         self.request();
     }
