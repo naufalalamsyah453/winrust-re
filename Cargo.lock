@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-launcher"
-version = "0.8.47"
+version = "0.8.48"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",

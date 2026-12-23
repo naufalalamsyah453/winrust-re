@@ -79,6 +79,10 @@ Updater (jalan sebagai SYSTEM) menulis fase, file, dan byte ke `update-progress.
 
 Penyebab blink: dialog asli baru diambil alih oleh timer 100 ms (`file_assist::tick`), jadi sempat tampil beberapa frame. Kini hook WinEvent yang sudah ada (`refresh::win_event`, EVENT_OBJECT_SHOW) memanggil `file_assist::shown` seketika: dialog `#32770` milik proses lain dibuat transparan (layered, alpha 0) sebelum dianalisis, lalu dipindah keluar layar bila dialog file, atau dikembalikan opak bila bukan. Timer tetap sebagai cadangan. Batas: dari luar proses tidak mungkin menjamin nol frame; satu frame DWM yang sudah tergambar sebelum hook jalan masih mungkin. Belum diuji di desktop (aplikasi elevated tidak bisa dibuat transparan oleh UIPI).
 
+## Tautan exclusion Windows Security (23 Desember 2026)
+
+Baris baru di About (`page_rows.rs`, Cmd::DefenderExclusions) membuka `windowsdefender://threatsettings` — halaman Windows Security sendiri untuk menambah exclusion. Tidak ada exclusion yang ditambahkan, diubah, atau dihapus oleh kode WinRust; pengguna menambahkannya sendiri lewat UI Windows. Ditolak secara sengaja: toggle otomatis yang menambah exclusion sendiri (user minta ini, tidak dikerjakan) karena melemahkan deteksi keamanan sistem tanpa pengguna benar-benar memilih apa yang dikecualikan. Belum dicoba di desktop; perlu dicek URI `windowsdefender://threatsettings` benar-benar membuka halaman exclusions pada versi Windows yang didukung (alternatif bila gagal: `ms-settings:windowsdefender`).
+
 ## Titik awal yang sudah diverifikasi
 
 - [Rilis v0.8.37](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.37) dan tag latest saat serah terima menunjuk [1a326f3](https://github.com/naufalalamsyah453/winrust-refork/commit/1a326f363901141509a57f6d2241bfedf3a9eeba). [Workflow publikasi](https://github.com/naufalalamsyah453/winrust-refork/actions/runs/50737209669) memverifikasi tanda tangan manifest pembaruan. EXE tidak memiliki tanda tangan Authenticode.
