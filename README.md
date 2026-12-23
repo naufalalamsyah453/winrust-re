@@ -56,7 +56,12 @@
 | v0.8.46 | The WinRust file picker uses icon buttons like the file manager (back, home, up, go, grid or list view, new folder, page arrows); each has a tooltip. |
 | v0.8.47 | Several files can be picked again: the picker waits for the dialog's file view before deciding. After a choice the original dialog stays out of sight until it closes (it only returns when it asks something, such as replacing a file). |
 | v0.8.48 | Settings → About has a row that opens Windows Security's own exclusions page, so you can add one yourself. WinRust never adds, reads or changes an exclusion itself. |
+| v0.8.49 | Fixed that row: the click did nothing (its link scheme was not allow-listed). Reworded it around WinRust specifically, and it now names the exact folder to add. |
 | Next | P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.49
+
+**Fix: the exclusions row did nothing.** The row added in 0.8.48 opened a Windows Security page, but its link used a URI scheme `open_link` did not allow, so the click was silently ignored. Fixed, and the row now reads "Exclude the WinRust folder" with the exact `%ProgramFiles%\WinRust` path in its subtitle, so it is clear this is about WinRust and not a generic settings shortcut.
 
 ### Changes in v0.8.48
 

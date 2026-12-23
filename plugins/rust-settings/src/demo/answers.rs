@@ -385,6 +385,9 @@ impl Os for Demo {
     fn open_link(&self, target: &str) {
         self.note(format!("open_link {target}"));
     }
+    fn winrust_folder(&self) -> String {
+        r"C:\Program Files\WinRust".into()
+    }
     fn restart_now(&self) -> bool {
         self.note("restart_now");
         true
