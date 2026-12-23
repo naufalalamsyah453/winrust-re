@@ -484,5 +484,6 @@ pub(crate) fn about_rows() -> Vec<Group> {
     }
     windows.push(Line::new(Row::Item("Font viewer".into(),String::new(),Cmd::Fonts)).key("font-viewer").subtitle("Every installed font family, set in itself, at several sizes"));
     windows.push(Line::new(Row::Item("Administration".into(),String::new(),Cmd::Administration)).key("admin-tools").subtitle("Services, scheduled tasks, resources, performance, computer, firewall and credentials"));
+    windows.push(Line::new(Row::Item(t!("Исключения Защитника Windows", "Windows Security exclusions", ja: "セキュリティの除外設定", pt: "Exclusões do Windows Security", zh: "Windows 安全中心排除项").into(), String::new(), Cmd::DefenderExclusions)).key("defender-exclusions").subtitle(t!("Открывает страницу Windows для добавления исключения вручную", "Opens Windows' own page to add an exclusion yourself", ja: "手動で除外を追加する Windows のページを開きます", pt: "Abre a página do Windows para adicionar uma exclusão você mesmo", zh: "打开 Windows 自带页面,由你自己手动添加排除项")));
     vec![Group::new(t!("Устройство", "Device", ja: "デバイス", pt: "Dispositivo", zh: "设备")).act(t!("Копировать", "Copy"), false, GAct::Copy).rows(device), Group::new("Windows").rows(windows)]
 }

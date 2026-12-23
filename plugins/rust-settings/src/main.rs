@@ -184,6 +184,7 @@ pub enum Cmd {
     OpenSecurity,
     Administration,
     Fonts,
+    DefenderExclusions,
     SyncTime,
     /// The About page's Computer name: a click unfolds the name field.
     Rename,
