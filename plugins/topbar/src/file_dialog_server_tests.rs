@@ -125,8 +125,10 @@ fn the_result_array_hands_out_real_shell_items() {
     let array = items_array(&[exe.clone(), folder.clone()]).unwrap();
     unsafe {
         assert_eq!(array.GetCount().unwrap(), 2);
-        assert_eq!(item_path(&array.GetItemAt(0).unwrap()).unwrap(), exe);
-        assert!(item_path(&array.GetItemAt(1).unwrap()).unwrap().starts_with(folder.parent().unwrap_or(&folder)));
+        // Windows returns long names where the environment may hold 8.3 ones (RUNNER~1): compare the last part, not the whole path
+        let last = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        assert_eq!(last(&item_path(&array.GetItemAt(0).unwrap()).unwrap()), last(&exe));
+        assert_eq!(last(&item_path(&array.GetItemAt(1).unwrap()).unwrap()), last(&folder));
         assert!(array.GetItemAt(2).is_err());
         // AND of "is a file system item" over both
         let both = array.GetAttributes(SIATTRIBFLAGS(1), SFGAO_FILESYSTEM).unwrap();
