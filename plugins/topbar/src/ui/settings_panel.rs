@@ -76,10 +76,10 @@ const FILE: &str = "M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5";
 const REFRESH: &str = "M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5";
 const SHIELD: &str = "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6zM9 12l2 2 4-4";
 const SPIN_ARC: &str = "M12 3a9 9 0 0 1 9 9";
-const NEWS_POWER: &str = "M12 3v9M6.3 6.8a8 8 0 1 0 11.4 0";
-const NEWS_SLIDERS: &str = "M4 8h10M18 8h2M4 16h2M10 16h10M14 6v4M6 14v4";
-const NEWS_CLIP: &str = "M9 4h6v3H9zM7.5 5.5H5.5V20h13V5.5H17";
 const NEWS_FOLDER: &str = "M3.5 7.5V18h17V9h-9l-2-2h-6z";
+const NEWS_GRID: &str = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z";
+const NEWS_SMILE: &str = "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM8.5 14a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01";
+const NEWS_SHIELD: &str = "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z";
 
 /// The twelve chips of a colour row.
 const CHIPS: [u32; 12] = [0x14151b, 0x0b0d14, 0x1d1e24, 0x2a2b33, 0xeceef4, 0xffffff, 0xa3a9b8, 0x62a0ea, 0x5bc8af, 0xc0a5f5, 0xffa348, 0xf08aa6];
@@ -1250,10 +1250,10 @@ impl SettingsPanel {
         y += h1 + 1.0 + h2 + 8.0;
         // what's new
         let news = [
-            (NEWS_POWER, t!("Перезагрузка и выключение", "Restart and Shut down"), t!("Кнопки у часов, с подтверждением", "Next to the clock, with a confirmation")),
-            (NEWS_SLIDERS, t!("Новые быстрые настройки", "More quick settings"), t!("Точка доступа, ночной свет, проецирование, плеер", "Mobile hotspot, Night light, Project and a media card")),
-            (NEWS_CLIP, t!("История буфера Win+V", "Win+V clipboard history"), t!("И магнит окон к краям экрана", "Plus an optional window magnet")),
-            (NEWS_FOLDER, "rust-explorer", t!("«Сначала папки» отключается, размеры папок в фоне", "Folders first can be turned off, sizes fill in the background")),
+            (NEWS_GRID, t!("Выбор файлов со значками", "File picker with icons"), t!("Назад, Домой, Вверх, Перейти и вид «Сетка» или «Список» — значки с подсказками", "Back, Home, Up, Go and the Grid or List view are icons with tooltips")),
+            (NEWS_FOLDER, t!("Диалоги файлов без мигания", "File dialogs stay quiet"), t!("Исходный диалог скрыт сразу; закрытие выбора отменяет его, фокус возвращается в программу", "The original dialog is hidden at once; closing the picker cancels it and focus returns to your app")),
+            (NEWS_SMILE, t!("Эмодзи у курсора", "Emoji at the caret"), t!("1898 эмодзи, прокрутка, цветной шрифт Noto и своё сочетание клавиш", "1,898 emoji, scrolling, colour Noto font and a custom shortcut")),
+            (NEWS_SHIELD, t!("Администрирование", "Administration"), t!("Задачи, учётные данные и брандмауэр с проверкой и подтверждением; диск и сеть по процессам", "Tasks, credentials and firewall with review and confirmation; disk and network per process")),
         ];
         let rows: Vec<(&str, &str, Vec<String>)> = news.iter().map(|&(i, t, s)| (i, t, wrap(m, s, SMALL, 308.0))).collect();
         let total: f32 = 14.0 + 20.0 + 6.0 + rows.iter().enumerate().map(|(i, r)| 16.0 + 18.2 + 1.0 + 16.8 * r.2.len() as f32 + if i > 0 { 1.0 } else { 0.0 }).sum::<f32>() + 6.0;

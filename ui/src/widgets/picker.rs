@@ -11,13 +11,25 @@ use crate::{
     anim::now_ms,
     frame::{Button, Cx, Frame, Id, Mods},
     gfx::{Align, Canvas, Font, Rect},
-    widgets::{band::Band, button::{button, Kind}, field, list_model::drag_threshold, field_model::{Ev, TextField}, look},
+    widgets::{band::Band, button::{button, icon_button, Kind}, field, list_model::drag_threshold, field_model::{Ev, TextField}, look},
 };
 
 use super::explorer::{self as ex, IconKind, DriveKind, Special};
 
 const BACKDROP: Id = 226;
 const VIEW: Id = 225;
+
+/// The file manager's toolbar icons (24 × 24 strokes).
+mod icons {
+    pub const BACK: &str = "M15 5l-7 7 7 7";
+    pub const FORWARD: &str = "M9 5l7 7-7 7";
+    pub const UP: &str = "M12 19V5M6 11l6-6 6 6";
+    pub const GO: &str = "M5 12h14M13 6l6 6-6 6";
+    pub const HOME: &str = "M4 11l8-7 8 7M6 9.5V20h12V9.5M10 20v-6h4v6";
+    pub const GRID: &str = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z";
+    pub const LIST: &str = "M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01";
+    pub const NEW_FOLDER: &str = "M3 6.5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10.5v6M9 13.5h6";
+}
 /// A tile of the grid view: its width and height.
 const GRID_W: f32 = 108.0;
 const GRID_H: f32 = 88.0;
@@ -743,8 +755,8 @@ impl Picker {
         }
         if self.side_pages > 1 {
             let bottom = r.y+r.h-26.0;
-            if self.side_page > 0 { button(c,f,SIDE_PREV,Rect::new(r.x+3.0,bottom,30.0,24.0),"‹",Kind::Quiet); }
-            if self.side_page+1 < self.side_pages { button(c,f,SIDE_NEXT,Rect::new(r.x+r.w-33.0,bottom,30.0,24.0),"›",Kind::Quiet); }
+            if self.side_page > 0 { icon_button(c,f,SIDE_PREV,Rect::new(r.x+3.0,bottom,30.0,24.0),icons::BACK,"Previous places",false); }
+            if self.side_page+1 < self.side_pages { icon_button(c,f,SIDE_NEXT,Rect::new(r.x+r.w-33.0,bottom,30.0,24.0),icons::FORWARD,"More places",false); }
             c.text_fit(&format!("{}/{}",self.side_page+1,self.side_pages),Rect::new(r.x+33.0,bottom,r.w-66.0,24.0),ex::SMALL,ex::T2,Align::Center);
         }
     }
@@ -774,16 +786,18 @@ impl Picker {
         }
         c.fill(Rect::new(x,y,w,76.0),0.0,ex::BAR);
         let create=self.can_new_folder();
-        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{212.0}else{102.0},30.0), Font::new(15.0,600),look::T1,Align::Start);
-        if create{button(c,f,NEW_FOLDER,Rect::new(x+w-122.0,y+4.0,110.0,30.0),"New folder",Kind::Quiet);}
-        let view_x=x+w-if create{192.0}else{72.0};
-        button(c,f,VIEW,Rect::new(view_x,y+4.0,60.0,30.0),if self.grid{"List"}else{"Grid"},Kind::Quiet);
-        let back = if self.history.is_empty() { 0.0 } else { 50.0 };
-        if back > 0.0 { button(c,f,BACK,Rect::new(x+12.0,y+40.0,46.0,30.0),"Back",Kind::Quiet); }
-        button(c,f,HOME,Rect::new(x+12.0+back,y+40.0,54.0,30.0),"Home",Kind::Quiet);
-        button(c,f,UP,Rect::new(x+70.0+back,y+40.0,36.0,30.0),"Up",Kind::Quiet);
-        field::field(c,f,ADDRESS,Rect::new(x+112.0+back,y+40.0,(w-182.0-back).max(1.0),30.0),&mut self.address,"Folder path");
-        button(c,f,GO,Rect::new(x+w-64.0,y+40.0,52.0,30.0),"Go",Kind::Quiet);
+        c.text_fit(self.title(), Rect::new(x+16.0,y+4.0,w-if create{90.0}else{56.0},30.0), Font::new(15.0,600),look::T1,Align::Start);
+        // The buttons are icons, as in the file manager; their names are the tooltips.
+        if create{icon_button(c,f,NEW_FOLDER,Rect::new(x+w-42.0,y+4.0,30.0,30.0),icons::NEW_FOLDER,"New folder",false);}
+        let view_x=x+w-if create{76.0}else{42.0};
+        if self.grid{icon_button(c,f,VIEW,Rect::new(view_x,y+4.0,30.0,30.0),icons::LIST,"List view",false);}
+        else{icon_button(c,f,VIEW,Rect::new(view_x,y+4.0,30.0,30.0),icons::GRID,"Grid view",false);}
+        let back = if self.history.is_empty() { 0.0 } else { 34.0 };
+        if back > 0.0 { icon_button(c,f,BACK,Rect::new(x+12.0,y+40.0,30.0,30.0),icons::BACK,"Back",false); }
+        icon_button(c,f,HOME,Rect::new(x+12.0+back,y+40.0,30.0,30.0),icons::HOME,"Home folder",false);
+        icon_button(c,f,UP,Rect::new(x+46.0+back,y+40.0,30.0,30.0),icons::UP,"Up one level",false);
+        field::field(c,f,ADDRESS,Rect::new(x+82.0+back,y+40.0,(w-130.0-back).max(1.0),30.0),&mut self.address,"Folder path");
+        icon_button(c,f,GO,Rect::new(x+w-42.0,y+40.0,30.0,30.0),icons::GO,"Go to this folder",false);
         let foot = y+h-103.0;
         let body = (foot-y-76.0).max(0.0);
         let side = side_width(w,body);
@@ -862,10 +876,10 @@ impl Picker {
         }
         if let Some(band) = &self.band { band.draw(c, self.list_area, 0.0); }
         let py=foot-27.0;
-        if self.page > 0 { button(c,f,PREV,Rect::new(left+6.0,py,74.0,24.0),"Previous",Kind::Quiet); }
-        if self.page+1 < self.pages() { button(c,f,NEXT,Rect::new(x+w-88.0,py,72.0,24.0),"Next",Kind::Quiet); }
+        if self.page > 0 { icon_button(c,f,PREV,Rect::new(left+6.0,py,40.0,24.0),icons::BACK,"Previous page",false); }
+        if self.page+1 < self.pages() { icon_button(c,f,NEXT,Rect::new(x+w-56.0,py,40.0,24.0),icons::FORWARD,"Next page",false); }
         let detail=if self.truncated { " · limited list" } else { "" };
-        c.text_fit(&format!("{} / {} · {} selected{detail}",self.page+1,self.pages(),self.chosen.len()),Rect::new(left+82.0,py,width-170.0,24.0),Font::new(11.0,400),look::T2,Align::Center);
+        c.text_fit(&format!("{} / {} · {} selected{detail}",self.page+1,self.pages(),self.chosen.len()),Rect::new(left+52.0,py,width-108.0,24.0),Font::new(11.0,400),look::T2,Align::Center);
         if self.mode != Mode::Folder {
             let filter_width = (w*0.32).clamp(100.0,245.0);
             field::field(c,f,NAME,Rect::new(x+12.0,foot+5.0,w-30.0-filter_width,30.0),&mut self.name,"File name");
@@ -1149,6 +1163,15 @@ fn compatibility_filters_are_owned_and_report_one_selected_group(){
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+
+#[test]
+fn toolbar_icons_are_distinct_stroke_paths() {
+    let all = [icons::BACK, icons::FORWARD, icons::UP, icons::GO, icons::HOME, icons::GRID, icons::LIST, icons::NEW_FOLDER];
+    for (i, a) in all.iter().enumerate() {
+        assert!(a.starts_with('M') && a.chars().all(|c| c.is_ascii_digit() || " .-MLHVAZmlhvaz".contains(c)), "{a}");
+        assert!(all.iter().skip(i + 1).all(|b| a != b));
+    }
+}
 
 #[test]
 fn compact_navigation_reserves_list_space() {

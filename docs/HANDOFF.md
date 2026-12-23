@@ -21,7 +21,9 @@ SUDAH ADA DI PR #4
 - Administration → Firewall menampilkan profil Domain, Private dan Public. Perubahan memerlukan administrator dan konfirmasi. Jika status lokal dan efektif berbeda, gunakan konsol Windows. Tes CI menyimulasikan penyedia firewall.
 - Firewall → New port rule / Edit port rule untuk aturan lokal nonaktif dengan hingga 16 port atau rentang TCP/UDP, pilihan beberapa profil dan satu program .exe melalui picker WinRust atau semua program. Alamat lokal dan remote mendukung hingga delapan IPv4/IPv6 atau subnet per sisi, LocalSubnet, atau Any. Isi layanan dengan nama pendek terpasang atau Any. Tinjau sebelum menyimpan. Aktivasi terpisah. Aturan kompleks tetap lewat konsol Windows.
 
+- v0.8.46: tombol picker file WinRust memakai ikon seperti File Manager (tooltip memuat nama), dan panel What's new di Bar settings → Updates diperbarui ke perubahan terbaru. Tes desktop belum dijalankan.
 - v0.8.38 melengkapi P2 dengan editor tugas harian WinRust nonaktif, editor kredensial generik pengguna saat ini, serta laju disk dan jaringan per proses di Resources dengan hak administrator. Lihat README untuk batas fitur. Cek rilis dan CI main sebelum menyebutnya terbit.
+- v0.8.46: tombol picker WinRust memakai ikon seperti File Manager (Back, Home, Up, Go, Grid/List, New folder, panah halaman) dengan tooltip. Perubahan ada di `ui/src/widgets/picker.rs`; tes desktop belum dijalankan.
 
 Tes dialog CI memakai proses terpisah untuk Open, Save dan pemilihan tunggal/jamak. Batas per skenario 60 detik. Perbaikan tes multiselect lolos pada 18b0521. Periksa hasil CI HEAD sebelum menghitung progres.
 
