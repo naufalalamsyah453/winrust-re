@@ -156,6 +156,8 @@ pub trait Os {
     fn restart_apps(&self) -> Vec<String>;
     /// Opens an address (a web page, a shell location, an ms-settings: page) the way the shell does.
     fn open_link(&self, target: &str);
+    /// Adds (true) or takes back (false) the Windows Security exclusion of the WinRust folder, behind Windows' consent prompt; false when debloat.exe is missing.
+    fn winrust_exclusion(&self, add: bool) -> bool;
 
     // ---- the right-click menu
     /// The extensions programs have added to the right-click menu; None while they are still being read.
@@ -531,6 +533,9 @@ impl Os for Live {
     }
     fn open_link(&self, target: &str) {
         sysx::open_link(target);
+    }
+    fn winrust_exclusion(&self, add: bool) -> bool {
+        sysx::winrust_exclusion(add)
     }
     fn restart_now(&self) -> bool {
         wu::restart()

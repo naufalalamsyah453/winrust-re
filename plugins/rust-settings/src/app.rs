@@ -591,7 +591,7 @@ impl Settings {
                     // opens Windows' own exclusions page; nothing is added or changed here, the user adds it there themselves
                     Cmd::DefenderExclusions => o.open_link("windowsdefender://threatsettings"),
                     Cmd::WinrustExclusion(add) => {
-                        let msg = if crate::sysx::winrust_exclusion(add) {
+                        let msg = if o.winrust_exclusion(add) {
                             t!("Подтвердите запрос Windows: окно закроется само", "Confirm Windows' prompt: the window closes by itself")
                         } else {
                             t!("debloat.exe не найден: используйте страницу Windows выше", "debloat.exe was not found: use Windows' own page above")

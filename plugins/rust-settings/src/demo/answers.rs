@@ -385,6 +385,10 @@ impl Os for Demo {
     fn open_link(&self, target: &str) {
         self.note(format!("open_link {target}"));
     }
+    fn winrust_exclusion(&self, add: bool) -> bool {
+        self.note(format!("winrust_exclusion {add}"));
+        true
+    }
     fn restart_now(&self) -> bool {
         self.note("restart_now");
         true
