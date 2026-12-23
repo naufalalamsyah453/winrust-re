@@ -54,6 +54,7 @@
 | [v0.8.44](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.44) | Update progress bar in Bar settings → Updates. |
 | v0.8.45 | The original file dialog is hidden on its show event, so it blinks far less before the WinRust picker. |
 | v0.8.46 | The WinRust file picker uses icon buttons like the file manager (back, home, up, go, grid or list view, new folder, page arrows); each has a tooltip. |
+| v0.8.47 | Several files can be picked again: the picker waits for the dialog's file view before deciding. After a choice the original dialog stays out of sight until it closes (it only returns when it asks something, such as replacing a file). |
 | Next | P3 and wider picker compatibility. Third-party notifications remain deferred. |
 
 ### Changes in v0.8.44
