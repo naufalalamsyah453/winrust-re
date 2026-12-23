@@ -53,6 +53,7 @@
 | [v0.8.39](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.39) – [v0.8.43](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.43) | DxDiag COM fix, emoji picker at the caret with colour emoji and a custom shortcut (1,898 emoji from 0.8.43), Font viewer, screenshot and file picker fixes. |
 | [v0.8.44](https://github.com/naufalalamsyah453/winrust-refork/releases/tag/v0.8.44) | Update progress bar in Bar settings → Updates. |
 | v0.8.45 | The original file dialog is hidden on its show event, so it blinks far less before the WinRust picker. |
+| v0.8.46 | The WinRust file picker uses icon buttons like the file manager (back, home, up, go, grid or list view, new folder, page arrows); each has a tooltip. |
 | Next | P3 and wider picker compatibility. Third-party notifications remain deferred. |
 
 ### Changes in v0.8.44
