@@ -130,6 +130,11 @@ fn vbs_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
     ]
 }
 
+/// The folder the installer put WinRust in, when it is there.
+fn winrust_paths() -> Vec<String> {
+    winrust_common::installed(r"WinRust\WinRust.exe").and_then(|e| e.parent().map(|d| d.display().to_string())).into_iter().collect()
+}
+
 const DEF_PROCS: &[&str] = &["cargo.exe", "rustc.exe"];
 
 const HOSTS_BEGIN: &str = "# >>> WinRust DNS block >>>";
@@ -171,6 +176,8 @@ enum Group {
     Base,
     Updaters,
     Defender,
+    /// Defender exclusion for the WinRust folder alone, so the picker's helper is not scanned each time it starts.
+    Winrust,
     Ntfs,
     Dns,
     Background,
@@ -182,6 +189,7 @@ impl Group {
         Some(match s {
             "updaters" => Group::Updaters,
             "defender" => Group::Defender,
+            "winrust" => Group::Winrust,
             "ntfs" => Group::Ntfs,
             "dns" => Group::Dns,
             "background" => Group::Background,
@@ -194,6 +202,7 @@ impl Group {
             Group::Base => "undo.txt",
             Group::Updaters => "undo-updaters.txt",
             Group::Defender => "undo-defender.txt",
+            Group::Winrust => "undo-winrust.txt",
             Group::Ntfs => "undo-ntfs.txt",
             Group::Dns => "undo-dns.txt",
             Group::Background => "undo-background.txt",
@@ -397,6 +406,15 @@ fn plan(g: Group) {
                 println!("{}", tf!("  исключить процесс {0}", "  exclude process {0}", ja: "  除外プロセス {0}", pt: "  excluir processo {0}", zh: "  排除进程 {0}", p));
             }
         }
+        Group::Winrust => {
+            let p = winrust_paths();
+            if p.is_empty() {
+                println!("{}", t!("  WinRust не найден в Program Files: исключать нечего", "  WinRust is not in Program Files: nothing to exclude", ja: "  Program Files に WinRust がありません: 除外するものはありません", pt: "  o WinRust não está em Program Files: nada a excluir", zh: "  Program Files 中没有 WinRust：没有可排除的项目"));
+            }
+            for p in p {
+                println!("{}", tf!("  исключить {0}", "  exclude {0}", ja: "  除外 {0}", pt: "  excluir {0}", zh: "  排除 {0}", p));
+            }
+        }
         Group::Dns => println!("{}", tf!("  hosts   {0} рекламных и следящих доменов -> 0.0.0.0", "  hosts   {0} ad/tracker domains -> 0.0.0.0", ja: "  hosts   {0} 個の広告・トラッカー ドメイン -> 0.0.0.0", pt: "  hosts   {0} domínios de anúncios e rastreadores -> 0.0.0.0", zh: "  hosts   {0} 个广告和跟踪域名 -> 0.0.0.0", BLOCK.len())),
         _ => {}
     }
@@ -495,9 +513,13 @@ fn apply_updaters(log: &mut Log) -> Result<u32, String> {
 }
 
 fn apply_defender(log: &mut Log) -> Result<u32, String> {
+    apply_exclusions(log, defender_paths(), DEF_PROCS)
+}
+
+fn apply_exclusions(log: &mut Log, wanted: Vec<String>, wanted_procs: &[&'static str]) -> Result<u32, String> {
     let have = defender_exclusions()?;
-    let paths: Vec<String> = defender_paths().into_iter().filter(|p| !have.contains(&p.to_lowercase())).collect();
-    let procs: Vec<&str> = DEF_PROCS.iter().copied().filter(|p| !have.contains(&p.to_lowercase())).collect();
+    let paths: Vec<String> = wanted.into_iter().filter(|p| !have.contains(&p.to_lowercase())).collect();
+    let procs: Vec<&str> = wanted_procs.iter().copied().filter(|p| !have.contains(&p.to_lowercase())).collect();
     if paths.is_empty() && procs.is_empty() {
         println!("{}", t!("пропуск новых исключений нет", "skip   nothing new to exclude", ja: "スキップ 新しく除外するものはありません", pt: "ignorar nada novo para excluir", zh: "跳过   没有新的排除项"));
         return Ok(0);
@@ -548,6 +570,12 @@ fn apply(g: Group) -> Result<(), String> {
         Group::Base => apply_services(&services(), &mut log)? + apply_regs(&regs(), &mut log)?,
         Group::Updaters => apply_updaters(&mut log)?,
         Group::Defender => apply_defender(&mut log)?,
+        Group::Winrust => {
+            if winrust_paths().is_empty() {
+                return Err(t!("WinRust не найден в Program Files", "WinRust is not in Program Files", ja: "Program Files に WinRust がありません", pt: "o WinRust não está em Program Files", zh: "Program Files 中没有 WinRust").into());
+            }
+            apply_exclusions(&mut log, winrust_paths(), &[])?
+        }
         Group::Ntfs => apply_regs(&ntfs_regs(), &mut log)?,
         Group::Dns => apply_dns(&mut log)?,
         Group::Background => apply_regs(&bg_regs(), &mut log)?,
@@ -716,7 +744,7 @@ fn main() {
         Some(g) => match Group::parse(g) {
             Some(g) => g,
             None => {
-                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, ntfs, dns, background, vbs)", "unknown group '{g}' (updaters, defender, ntfs, dns, background, vbs)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns、background、vbs)", pt: "grupo desconhecido '{g}' (updaters, defender, ntfs, dns, background, vbs)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns、background、vbs）"));
+                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, winrust, ntfs, dns, background, vbs)", "unknown group '{g}' (updaters, defender, winrust, ntfs, dns, background, vbs)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns、background、vbs)", pt: "grupo desconhecido '{g}' (updaters, defender, winrust, ntfs, dns, background, vbs)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns、background、vbs）"));
                 std::process::exit(2);
             }
         },
@@ -914,9 +942,9 @@ mod tests {
 
     #[test]
     fn groups_parse_and_have_own_files() {
-        let gs = ["updaters", "defender", "ntfs", "dns", "background", "vbs"].map(|g| Group::parse(g).unwrap());
+        let gs = ["updaters", "defender", "winrust", "ntfs", "dns", "background", "vbs"].map(|g| Group::parse(g).unwrap());
         let files: std::collections::HashSet<_> = gs.iter().map(|g| g.file()).chain([Group::Base.file()]).collect();
-        assert_eq!(files.len(), 7);
+        assert_eq!(files.len(), 8);
         assert_eq!(Group::parse("x"), None);
     }
 }

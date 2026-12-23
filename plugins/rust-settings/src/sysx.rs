@@ -835,12 +835,28 @@ pub fn open_link(target: &str) {
     if target.starts_with("ms-settings:") {
         return winrust_common::settings::open(target);
     }
-    let ok = target.starts_with("https://support.microsoft.com/") || target.starts_with("shell:::{");
+    let ok = target.starts_with("https://support.microsoft.com/") || target.starts_with("shell:::{") || target == "windowsdefender://threatsettings";
     if !ok || target.chars().any(|c| c.is_control() || c == '"' || c == ' ') {
         return;
     }
     // SAFETY: a documented call with an address that was just checked.
     unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(target).as_ptr(), null(), null(), SW_SHOWNORMAL) };
+}
+
+/// Where debloat.exe is: the plugin's own folder, else next to this program.
+fn debloat_exe() -> Option<std::path::PathBuf> {
+    let near = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("debloat.exe")));
+    winrust_common::installed(r"debloat\debloat.exe").into_iter().chain(near).find(|p| p.is_file())
+}
+
+/// Adds (or takes back) the Windows Security exclusion of the WinRust folder alone. debloat.exe is started with `runas`, so Windows
+/// asks for consent itself, and every change is written to its undo file. False when debloat.exe is not there.
+pub fn winrust_exclusion(add: bool) -> bool {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let Some(exe) = debloat_exe() else { return false };
+    let args = if add { "winrust --apply" } else { "winrust --undo" };
+    // SAFETY: a documented call with a program that was just found and fixed arguments.
+    unsafe { ShellExecuteW(null_mut(), wide("runas").as_ptr(), winrust_common::wide_os(&exe).as_ptr(), wide(args).as_ptr(), null(), SW_SHOWNORMAL) as isize > 32 }
 }
 
 pub mod input;
