@@ -83,6 +83,9 @@ pub enum Flag {
     /// Unknown where WinRust is not installed.
     AutoUpdate,
     Access(Cap, Who),
+    /// The WinRust file picker in place of Windows' own, for this user. Changing it runs this program with administrator
+    /// rights (Windows' own UAC prompt is the only consent asked for an ordinary per-user registry change).
+    FilePicker,
 }
 
 /// A value picked from a short list.

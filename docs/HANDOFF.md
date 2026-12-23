@@ -146,3 +146,13 @@ Tes Python untuk broker Windows membutuhkan binary release dari langkah build. P
 ## Screenshot README
 
 Pemilik akan mengirim ZIP hasil `WinRust-README.cmd`. Saat tersedia, periksa `summary.txt`, `manifest.csv`, frame gagal dan versi instalasi. Ada 28 target lama dalam 14 pasangan gelap/terang, ditambah hingga 20 frame tambahan. [Skrip komposisi](../scripts/readme-shots.py) memberi acuan pemotongan, bayangan, dan WebP. Jangan mengganti gambar dengan frame kosong atau menyatakan fitur PR #4 sudah terlihat di gambar v0.8.37. Preview installer membutuhkan build khusus `cargo build --release -p plugin-launcher --example installer-ui`.
+
+## Toggle CLSID file picker WinRust (24 Desember 2026, belum selesai)
+
+Baru dibangun: baris switch di About (`Flag::FilePicker`, `page_rows.rs`) yang menulis/menghapus `HKCU\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\LocalServer32` (CLSID `FileOpenDialog`) lewat `plugins/rust-settings/src/picker_override.rs` (modul murni, teruji lewat fake registry, pola sama dengan `dword_snapshot.rs`). Penulisan sebenarnya jalan lewat `sysx::apply_file_picker_override`, dipanggil dari proses yang di-relaunch elevated (`main.rs`, `--file-picker-install` / `--file-picker-uninstall`) — Windows menampilkan UAC miliknya sendiri sebagai satu-satunya persetujuan; **tidak ada exclusion atau perubahan Windows Security/Defender di jalur ini sama sekali**.
+
+**Belum ada COM server di baliknya.** `LocalServer32` menunjuk ke `topbar.exe --file-dialog-server`, tapi `topbar.exe` belum mendaftarkan class object apa pun (belum ada `CoRegisterClassObject`, belum ada implementasi `IFileOpenDialog`/`IFileDialog`/`IShellItemArray`/`IClassFactory`). Kalau toggle ini dinyalakan sekarang di Windows asli, aktivasi `FileOpenDialog` oleh aplikasi mana pun akan gagal (tidak ada yang menjawab permintaan COM-nya) — artinya dialog Open bisa berhenti muncul sama sekali di seluruh sistem untuk akun ini, bukan sekadar fallback ke dialog native. **Jangan rilis/aktifkan baris ini sebelum server COM-nya ada.**
+
+Catatan: `plugins/rust-settings/src/dialog_compat.rs` + `bin/winrust-dialog-compat.rs` (v0.8.37, sesi lain) adalah mekanisme berbeda — broker opt-in yang dipanggil eksplisit, bukan override CLSID sistem — dan secara eksplisit menyatakan "never a registered global COM server". Tidak tumpang tindih dengan fitur ini, tidak bisa dipakai menggantikannya.
+
+Belum dicoba di desktop (tidak ada Windows nyata di sandbox). `cargo check` workspace penuh bersih.
