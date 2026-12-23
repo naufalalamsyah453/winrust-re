@@ -161,7 +161,7 @@ unsafe fn identify_target(dialog:HWND,shown:bool)->Option<Target>{
 
 /// The extensions of a file type entry such as "Images (*.png;*.jpg)". None:
 /// every file, or a label that names no pattern.
-fn parse_filter(label:&str)->Option<CompatFilter>{
+pub(crate) fn parse_filter(label:&str)->Option<CompatFilter>{
     let mut extensions=Vec::new();
     for token in label.split(|c:char|matches!(c,';'|','|'('|')'|' ')){
         let Some(ext)=token.strip_prefix("*.") else{continue};
@@ -334,7 +334,7 @@ pub fn assist(){
     let multiple=t.mode==Mode::Open && allows_multiple(dialog);
     // the window the dialog belongs to: the one that was active before the dialog, and the one to be active again after it
     let owner=unsafe{GetWindow(dialog,GW_OWNER)};
-    let choice=browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over,multiple});
+    let choice=browse::assist(browse::Assist{mode:t.mode,app,suggested,filter,over,multiple,start:None});
     let paths=match choice{
         Choice::Open(paths) if t.mode==Mode::Open && accepts_count(multiple,paths.len())=>paths,
         Choice::Folder(path) if t.mode==Mode::Folder=>vec![path],

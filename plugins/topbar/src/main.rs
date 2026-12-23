@@ -42,6 +42,7 @@ mod emoji;
 mod emoji_data;
 mod focus;
 mod file_assist;
+mod file_dialog_server;
 mod menus;
 mod filemenu;
 mod filemenu_demo;
@@ -918,6 +919,7 @@ fn live_bar_uses_dcomp(build: Option<u32>, ulw: Option<&std::ffi::OsStr>) -> boo
 
 fn run() {
     if std::env::args_os().nth(1).is_some_and(|s|s=="--assist-file"){return file_assist::assist()}
+    if std::env::args_os().nth(1).is_some_and(|s|s==file_dialog_server::SERVER_ARG){return file_dialog_server::run_standalone()}
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
             // the windows a killed bar had hidden for its desktops: shown when the bar ends for good (uninstall, the give-back to
@@ -1006,6 +1008,7 @@ fn run() {
         // windows a bar before this one hid for its desktops (an update, a crash, a restart) go back onto their desktops, hidden
         desks_win::adopt_at_start();
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        file_dialog_server::start_in_bar(); // answers FileOpenDialog with the WinRust picker while the Settings toggle is on
         // Without explorer nobody hides minimized windows: they sit as small caption stubs at the bottom left of the screen.
         // ARW_HIDE moves them off screen (this session only: fWinIni 0 does not touch the saved setting).
         let mut mm: MINIMIZEDMETRICS = zeroed();
