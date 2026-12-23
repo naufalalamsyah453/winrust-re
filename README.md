@@ -55,7 +55,12 @@
 | v0.8.45 | The original file dialog is hidden on its show event, so it blinks far less before the WinRust picker. |
 | v0.8.46 | The WinRust file picker uses icon buttons like the file manager (back, home, up, go, grid or list view, new folder, page arrows); each has a tooltip. |
 | v0.8.47 | Several files can be picked again: the picker waits for the dialog's file view before deciding. After a choice the original dialog stays out of sight until it closes (it only returns when it asks something, such as replacing a file). |
+| v0.8.48 | Settings → About has a row that opens Windows Security's own exclusions page, so you can add one yourself. WinRust never adds, reads or changes an exclusion itself. |
 | Next | P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.48
+
+**Windows Security exclusions, manually.** Settings → About has a new row, "Windows Security exclusions", that opens Windows' own page for adding one (`windowsdefender://threatsettings`). You choose and add the folder yourself in Windows' own UI. WinRust does not add, read or change an exclusion on its own, and has no automatic or one-click way to do so. Not yet checked on a desktop that this URI opens the right page on every supported Windows version.
 
 ### Changes in v0.8.44
 
