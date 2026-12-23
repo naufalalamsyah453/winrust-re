@@ -181,22 +181,30 @@ fn suggested_name(text:&str)->Option<PathBuf>{
         .then(||PathBuf::from(name))
 }
 
-/// Whether the dialog's file view takes several files. Anything that cannot be
-/// read means one file.
+/// Asks `probe` until it answers (`None`: not yet), at most `tries` times with `pause` between. No answer means one file.
+fn poll_until(mut probe:impl FnMut()->Option<bool>,tries:u32,pause:std::time::Duration)->bool{
+    for n in 0..tries{
+        if let Some(answer)=probe(){return answer}
+        if n+1<tries{std::thread::sleep(pause)}
+    }
+    false
+}
+
+/// Whether the dialog's file view takes several files. The bar hands the dialog over when it is shown, before Windows has built the
+/// file view, so the view is waited for (at most two seconds). Anything that cannot be read means one file.
 fn allows_multiple(dialog:HWND)->bool{
     use windows::Win32::{Foundation::HWND as ComHwnd,System::{Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_INPROC_SERVER,COINIT_MULTITHREADED},Variant::VARIANT},UI::Accessibility::*};
     use windows::core::BSTR;
-    let query=||->windows::core::Result<bool>{unsafe{
-        let automation:IUIAutomation=CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)?;
-        let root=automation.ElementFromHandle(ComHwnd(dialog as _))?;
-        let items=automation.CreatePropertyCondition(UIA_ClassNamePropertyId,&VARIANT::from(BSTR::from("UIItemsView")))?;
-        let view=root.FindFirst(TreeScope_Descendants,&items)?;
-        let selection:IUIAutomationSelectionPattern=view.GetCurrentPatternAs(UIA_SelectionPatternId)?;
-        Ok(selection.CurrentCanSelectMultiple()?.as_bool())
-    }};
     unsafe{
         if CoInitializeEx(None,COINIT_MULTITHREADED).is_err(){return false}
-        let answer=query().unwrap_or(false);
+        let answer=poll_until(||(||->windows::core::Result<bool>{
+            let automation:IUIAutomation=CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)?;
+            let root=automation.ElementFromHandle(ComHwnd(dialog as _))?;
+            let items=automation.CreatePropertyCondition(UIA_ClassNamePropertyId,&VARIANT::from(BSTR::from("UIItemsView")))?;
+            let view=root.FindFirst(TreeScope_Descendants,&items)?;
+            let selection:IUIAutomationSelectionPattern=view.GetCurrentPatternAs(UIA_SelectionPatternId)?;
+            Ok(selection.CurrentCanSelectMultiple()?.as_bool())
+        })().ok(),40,std::time::Duration::from_millis(50));
         CoUninitialize();
         answer
     }
@@ -338,22 +346,39 @@ pub fn assist(){
         }
         _=>{unsafe{bring_back(dialog,home)};return} // the original dialog was asked for (or the choice does not fit it)
     };
-    unsafe{bring_back(dialog,home)};
     let Some(text)=field_text(&paths) else{
-        unsafe{notify(dialog,"The selection is too long for this dialog. Choose fewer files.")};
+        unsafe{bring_back(dialog,home);notify(dialog,"The selection is too long for this dialog. Choose fewer files.")};
         return
     };
     if !pref_on(){return}
     unsafe{
-        if identify_target(dialog,true)!=Some(t){return}
+        // the dialog stays out of sight while the choice goes in and it closes: bringing it back first is what made it blink
+        if needs_original(t.mode,&paths){bring_back(dialog,home)}
+        if identify_target(dialog,true)!=Some(t){bring_back(dialog,home);return}
         if !fill(t.field as HWND,&text,paths.len()>1){
+            bring_back(dialog,home);
             notify(dialog,"This application did not accept the selection. Use its original dialog.");
         }else{
             // the choice is made: confirm the dialog (Open, Save or Select folder) so the application receives it
             PostMessageW(dialog,WM_COMMAND,IDOK as usize,0);
-            settle(dialog,owner);
+            if wait_closed(dialog,600){settle(dialog,owner)}
+            else{bring_back(dialog,home)} // it asks something (or refused): the person must see it
         }
     }
+}
+
+/// Saving over a file makes the application ask in the original dialog, so that one must be on screen.
+fn needs_original(mode:Mode,paths:&[PathBuf])->bool{
+    mode==Mode::Save && paths.iter().any(|p|p.exists())
+}
+
+/// Whether the dialog is gone within `ms` milliseconds.
+unsafe fn wait_closed(dialog:HWND,ms:u64)->bool{
+    for _ in 0..ms.div_ceil(25){
+        if unsafe{IsWindow(dialog)}==0{return true}
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    (unsafe{IsWindow(dialog)})==0
 }
 
 /// Makes `window` the foreground window. A process that has no window in front may not; a harmless key event (F24) first gives it the right.
@@ -451,6 +476,29 @@ mod tests{
         assert_eq!(resolve_mode("名前を付けて保存",FieldKind::Save,true),Some(Mode::Save));
         assert_eq!(resolve_mode("Run",FieldKind::Open,false),None);
         assert_eq!(resolve_mode("Save As",FieldKind::Open,false),Some(Mode::Save));
+    }
+    #[test]fn the_file_view_is_waited_for_before_deciding_on_several_files(){
+        let pause=std::time::Duration::from_millis(1);
+        let mut calls=0;
+        // the view appears on the third try: its answer counts
+        assert!(poll_until(||{calls+=1;(calls>=3).then_some(true)},10,pause));
+        assert_eq!(calls,3);
+        // a single-selection view answers at once and is not waited for again
+        let mut calls=0;
+        assert!(!poll_until(||{calls+=1;Some(false)},10,pause));
+        assert_eq!(calls,1);
+        // no view ever: one file, after the tries are used up
+        let mut calls=0;
+        assert!(!poll_until(||{calls+=1;None},4,pause));
+        assert_eq!(calls,4);
+    }
+    #[test]fn only_saving_over_a_file_needs_the_original_dialog(){
+        let existing=std::env::current_exe().unwrap();
+        let missing=PathBuf::from(r"C:\wr-missing-file.bin");
+        assert!(needs_original(Mode::Save,std::slice::from_ref(&existing)));
+        assert!(!needs_original(Mode::Save,std::slice::from_ref(&missing)));
+        assert!(!needs_original(Mode::Open,&[existing.clone()]));
+        assert!(!needs_original(Mode::Folder,&[existing]));
     }
     #[test]fn single_file_dialog_rejects_lists_before_filling(){
         for multi in [false,true] {
@@ -639,7 +687,7 @@ mod windows_dialogs{
             unsafe{EnumWindows(Some(find_dialog),&mut dialog as *mut isize as isize)};
             if dialog==0{continue}
             field=unsafe{identify_window(dialog as HWND)}.map(|f|f.0);
-            answer=allows_multiple(dialog as HWND);
+            answer=allows_multiple(dialog as HWND); // waits for the view itself
             // The file view is built a moment after the window appears.
             if field.is_some() && (answer==multiple && multiple || start.elapsed()>Duration::from_secs(5)){break}
         }
