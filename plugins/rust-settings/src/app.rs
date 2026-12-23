@@ -590,6 +590,14 @@ impl Settings {
                     Cmd::WuAdvanced => o.open_link("ms-settings:windowsupdate-options"),
                     // opens Windows' own exclusions page; nothing is added or changed here, the user adds it there themselves
                     Cmd::DefenderExclusions => o.open_link("windowsdefender://threatsettings"),
+                    Cmd::WinrustExclusion(add) => {
+                        let msg = if crate::sysx::winrust_exclusion(add) {
+                            t!("Подтвердите запрос Windows: окно закроется само", "Confirm Windows' prompt: the window closes by itself")
+                        } else {
+                            t!("debloat.exe не найден: используйте страницу Windows выше", "debloat.exe was not found: use Windows' own page above")
+                        };
+                        self.say(msg, cx);
+                    }
                     Cmd::NotifyMode(id, mode) => {
                         if !o.notify_set(&id, mode) {
                             self.say(denied(), cx);
@@ -954,7 +962,7 @@ impl Settings {
             (Row::Item(_, _, cmd @ Cmd::BtUnpair(_)), P_ACT) => Do::Cmd(cmd.clone()),
             (Row::Upd(u), P_BODY) if matches!(u.mode, crate::wupage::UMode::Pick(_)) => Do::WuToggle(u.upd.id.clone(), !crate::wupage::selected(&u.upd)),
             (Row::Upd(u), P_CTL) if !u.upd.kb.is_empty() => Do::WuKb(u.upd.kb.clone()),
-            (Row::Item(_, _, cmd @ (Cmd::WuUninstall | Cmd::WuAdvanced)), P_BODY) => Do::Cmd(cmd.clone()),
+            (Row::Item(_, _, cmd @ (Cmd::WuUninstall | Cmd::WuAdvanced | Cmd::DefenderExclusions | Cmd::WinrustExclusion(_))), P_BODY) => Do::Cmd(cmd.clone()),
             (Row::Item(_, _, Cmd::SyncTime), P_CTL) if self.syncing => Do::Nothing,
             (Row::Item(_, _, Cmd::Rename), P_ACT) => Do::RenameSave,
             (Row::Item(_, _, Cmd::Rename), p) if p == P_ACT + 1 => Do::RenameCancel,

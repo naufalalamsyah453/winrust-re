@@ -56,7 +56,12 @@
 | v0.8.46 | The WinRust file picker uses icon buttons like the file manager (back, home, up, go, grid or list view, new folder, page arrows); each has a tooltip. |
 | v0.8.47 | Several files can be picked again: the picker waits for the dialog's file view before deciding. After a choice the original dialog stays out of sight until it closes (it only returns when it asks something, such as replacing a file). |
 | v0.8.48 | Settings → About has a row that opens Windows Security's own exclusions page, so you can add one yourself. WinRust never adds, reads or changes an exclusion itself. |
+| v0.8.49 | The Settings → About row for Windows Security exclusions opens its page now (the link was being refused). Two new rows add or remove a Defender exclusion for the WinRust folder alone, through debloat.exe after Windows' consent prompt, with an undo file. |
 | Next | P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.49
+
+**Defender exclusion for the WinRust folder.** The v0.8.48 row did nothing: `open_link` only let support.microsoft.com, `shell:::` and `ms-settings:` addresses through, so `windowsdefender://threatsettings` was dropped. It is allowed now (that one address). Settings → About also has "Exclude the WinRust folder from Windows Security" and "Remove the WinRust folder exclusion": they start `debloat.exe winrust --apply` / `--undo` with `runas`, so Windows' own consent prompt appears, and only `%ProgramFiles%\WinRust` is excluded (no process exclusions); the change is logged in `%ProgramData%\winrust-debloat\undo-winrust.txt`. Whether Defender is what delays the picker's helper was not measured; not checked on a Windows desktop. Without debloat.exe installed the row says so.
 
 ### Changes in v0.8.48
 

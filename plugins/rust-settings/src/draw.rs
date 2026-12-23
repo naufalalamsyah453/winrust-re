@@ -582,7 +582,7 @@ impl Settings {
         if !first {
             c.fill(Rect::new(card.x, y - 1.0, card.w, 1.0), 0.0, ink(0.06));
         }
-        let clickable = matches!(l.row, Row::Wifi(..) | Row::Adapter(..) | Row::Ext(..)) || matches!(l.row, Row::Cycle(_, _, Op::Hidden)) || matches!(l.row, Row::Item(_, _, Cmd::BtUnpair(_) | Cmd::NotifyApp(_) | Cmd::PrivGo(_) | Cmd::Administration | Cmd::Fonts | Cmd::OpenSecurity | Cmd::WuUninstall | Cmd::WuAdvanced));
+        let clickable = matches!(l.row, Row::Wifi(..) | Row::Adapter(..) | Row::Ext(..)) || matches!(l.row, Row::Cycle(_, _, Op::Hidden)) || matches!(l.row, Row::Item(_, _, Cmd::BtUnpair(_) | Cmd::NotifyApp(_) | Cmd::PrivGo(_) | Cmd::Administration | Cmd::Fonts | Cmd::OpenSecurity | Cmd::WuUninstall | Cmd::WuAdvanced | Cmd::DefenderExclusions | Cmd::WinrustExclusion(_)));
         let mut hover = 0.0;
         if clickable {
             let hot = f.item(row_id(flat, P_BODY), r);
@@ -771,7 +771,7 @@ impl Settings {
                         v.push(RItem::Btns(btns));
                     }
                 }
-                Cmd::WuUninstall | Cmd::WuAdvanced => v.push(RItem::Chev(false)),
+                Cmd::WuUninstall | Cmd::WuAdvanced | Cmd::DefenderExclusions | Cmd::WinrustExclusion(_) => v.push(RItem::Chev(false)),
                 _ => {}
             },
             Row::Adapter(_, open) => v.push(RItem::Chev(*open)),

@@ -185,6 +185,8 @@ pub enum Cmd {
     Administration,
     Fonts,
     DefenderExclusions,
+    /// Adds (true) or removes (false) the Defender exclusion of the WinRust folder, through debloat.exe after Windows' consent prompt.
+    WinrustExclusion(bool),
     SyncTime,
     /// The About page's Computer name: a click unfolds the name field.
     Rename,
