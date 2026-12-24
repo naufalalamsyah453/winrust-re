@@ -24,17 +24,22 @@ fn only_the_exact_server_command_counts_as_the_override() {
 #[test]
 fn the_registry_key_and_the_class_are_the_file_open_dialog() {
     assert_eq!(FileOpenDialog, GUID::from_u128(0xDC1C5A9C_E88A_4dde_A5A1_60F82A20AEF7));
-    assert!(CLSID_KEY.to_uppercase().contains(&format!("{:?}", FileOpenDialog).to_uppercase()));
-    assert!(CLSID_KEY.ends_with("LocalServer32"));
+    assert_eq!(FileSaveDialog, GUID::from_u128(0xC0B4E2F3_BA21_4773_8DBA_335EC946EB8B));
+    for (key, clsid) in [(OPEN_KEY, FileOpenDialog), (SAVE_KEY, FileSaveDialog)] {
+        assert!(key.to_uppercase().contains(&format!("{clsid:?}").to_uppercase()));
+        assert!(key.ends_with("LocalServer32"));
+    }
     assert_eq!(cancelled().code().0 as u32, 0x8007_04C7);
 }
 
 #[test]
 fn options_pick_the_mode() {
-    assert_eq!(mode_for(0), (Mode::Open, false));
-    assert_eq!(mode_for(FOS_ALLOWMULTISELECT.0), (Mode::Open, true));
-    assert_eq!(mode_for(FOS_PICKFOLDERS.0), (Mode::Folder, false));
-    assert_eq!(mode_for((FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT).0), (Mode::Folder, true));
+    assert_eq!(mode_for(0, false), (Mode::Open, false));
+    assert_eq!(mode_for(FOS_ALLOWMULTISELECT.0, false), (Mode::Open, true));
+    assert_eq!(mode_for(FOS_PICKFOLDERS.0, false), (Mode::Folder, false));
+    assert_eq!(mode_for((FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT).0, false), (Mode::Folder, true));
+    // a save dialog is one name, whatever the options say
+    assert_eq!(mode_for((FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT).0, true), (Mode::Save, false));
 }
 
 #[test]
@@ -55,8 +60,45 @@ fn the_choice_decides_between_paths_and_cancel() {
     assert_eq!(outcome(Choice::Open(vec![]), Mode::Open, true), None);
     assert_eq!(outcome(Choice::Folder(PathBuf::from(r"C:\x")), Mode::Folder, false), Some(vec![PathBuf::from(r"C:\x")]));
     assert_eq!(outcome(Choice::Folder(PathBuf::from(r"C:\x")), Mode::Open, false), None);
+    assert_eq!(outcome(Choice::Save(PathBuf::from(r"C:\new.txt")), Mode::Save, false), Some(vec![PathBuf::from(r"C:\new.txt")]));
+    assert_eq!(outcome(Choice::Save(PathBuf::from(r"C:\new.txt")), Mode::Open, false), None, "an open dialog is never given a save name");
     assert_eq!(outcome(Choice::Cancel, Mode::Open, true), None);
     assert_eq!(outcome(Choice::System, Mode::Open, true), None, "there is no original dialog to hand over to");
+}
+
+#[test]
+fn a_save_dialog_starts_with_the_system_defaults() {
+    assert_eq!(default_options(false), (FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR).0);
+    assert_eq!(default_options(true), (FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN).0);
+}
+
+#[test]
+fn a_saved_name_gets_the_default_extension_only_when_it_has_none() {
+    assert_eq!(with_default_extension(PathBuf::from(r"C:\d\notes"), "txt"), PathBuf::from(r"C:\d\notes.txt"));
+    assert_eq!(with_default_extension(PathBuf::from(r"C:\d\notes"), ".md"), PathBuf::from(r"C:\d\notes.md"), "the dot is optional");
+    assert_eq!(with_default_extension(PathBuf::from(r"C:\d\notes.log"), "txt"), PathBuf::from(r"C:\d\notes.log"));
+    assert_eq!(with_default_extension(PathBuf::from(r"C:\d\notes"), ""), PathBuf::from(r"C:\d\notes"));
+    assert_eq!(with_default_extension(PathBuf::from(r"C:\d\notes"), "a/b"), PathBuf::from(r"C:\d\notes"), "a path is no extension");
+}
+
+#[test]
+fn the_name_box_never_brings_a_folder_along() {
+    assert_eq!(file_name_only("report.docx"), Some(PathBuf::from("report.docx")));
+    assert_eq!(file_name_only(r#""C:\Users\me\report.docx""#), Some(PathBuf::from("report.docx")));
+    assert_eq!(file_name_only("  "), None);
+    assert_eq!(file_name_only("a|b"), None);
+    assert_eq!(file_name_only("folder\\"), None);
+}
+
+#[test]
+fn replacing_is_asked_only_when_the_dialog_is_to_ask_and_the_file_is_there() {
+    let ask = default_options(true);
+    assert!(must_confirm(ask, true));
+    assert!(!must_confirm(ask, false));
+    assert!(!must_confirm(ask & !FOS_OVERWRITEPROMPT.0, true), "the application asked not to be asked");
+    assert!(!must_confirm(default_options(false), true));
+    let text = overwrite_question(Path::new(r"C:\d\notes.txt"));
+    assert!(text.starts_with("notes.txt already exists.") && text.ends_with("replace it?"));
 }
 
 #[test]
@@ -160,10 +202,15 @@ fn the_result_array_hands_out_real_shell_items() {
 #[test]
 fn the_class_factory_makes_dialogs_and_refuses_aggregation() {
     com();
-    let factory: IClassFactory = Factory.into();
+    let factory: IClassFactory = Factory { save: false }.into();
+    let save_factory: IClassFactory = Factory { save: true }.into();
     unsafe {
         let dialog: IFileOpenDialog = factory.CreateInstance(None::<&IUnknown>).unwrap();
         assert!(dialog.GetOptions().is_ok());
+        // the other factory makes the other dialog
+        let saving: IFileSaveDialog = save_factory.CreateInstance(None::<&IUnknown>).unwrap();
+        assert_eq!(saving.GetOptions().unwrap().0, default_options(true));
+        assert!(save_factory.CreateInstance::<_, IFileOpenDialog>(None::<&IUnknown>).is_err(), "a save dialog is not an open dialog");
         let outer: IUnknown = IFileOpenDialog::from(OpenDialog::new()).cast().unwrap();
         let err = factory.CreateInstance::<_, IFileOpenDialog>(&outer).unwrap_err();
         assert_eq!(err.code(), CLASS_E_NOAGGREGATION);
@@ -171,5 +218,25 @@ fn the_class_factory_makes_dialogs_and_refuses_aggregation() {
         factory.LockServer(true).unwrap();
         assert!(LOCKS.load(Ordering::SeqCst) > before - 1);
         factory.LockServer(false).unwrap();
+    }
+}
+
+#[test]
+fn the_save_dialog_keeps_its_name_and_extension() {
+    com();
+    let dialog: IFileSaveDialog = SaveDialog::new().into();
+    unsafe {
+        dialog.SetFileName(&HSTRING::from("draft")).unwrap();
+        dialog.SetDefaultExtension(&HSTRING::from("txt")).unwrap();
+        let name = dialog.GetFileName().unwrap();
+        assert_eq!(name.to_string().unwrap(), "draft");
+        CoTaskMemFree(Some(name.0.cast::<c_void>().cast_const()));
+        // saved properties are accepted and ignored; nothing is chosen before Show succeeded
+        assert!(dialog.GetProperties().is_err());
+        assert!(dialog.SetCollectedProperties(None::<&IPropertyDescriptionList>, true).is_ok());
+        assert!(dialog.GetResult().is_err());
+        // it is an IFileDialog and a modal window to whoever asks, and not an open dialog
+        assert!(dialog.cast::<IFileDialog>().is_ok());
+        assert!(dialog.cast::<IFileOpenDialog>().is_err());
     }
 }

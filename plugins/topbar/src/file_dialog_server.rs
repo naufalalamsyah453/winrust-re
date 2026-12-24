@@ -1,10 +1,11 @@
 //! A COM server for `FileOpenDialog` that answers with the WinRust picker. It is what the Settings toggle "WinRust file picker
 //! instead of the built-in one" points the per-user CLSID at: `LocalServer32` is `topbar.exe --file-dialog-server`.
 //!
-//! Scope of this first stage: the Open dialog (one or several files, or folders). The Save dialog is another CLSID and comes in a
-//! later batch. Not covered yet: `IFileDialogEvents` are accepted but never called (`OnFileOk` and the others), `IFileDialogCustomize`
-//! and `IFileDialog2` are not offered, and the picker's "System dialog" button counts as Cancel (there is no original dialog to
-//! hand over to).
+//! Both dialogs are served: `FileOpenDialog` (one or several files, or folders) and `FileSaveDialog` (a name in a folder; the default
+//! extension is added, and replacing a file is asked first, as the system dialog does under FOS_OVERWRITEPROMPT). Not covered yet:
+//! `IFileDialogEvents` are accepted but never called (`OnFileOk` and the others), `IFileDialogCustomize` and `IFileDialog2` are not
+//! offered, saved properties (`IFileSaveDialog::SetProperties`, `ApplyProperties`) are accepted and ignored, and the picker's
+//! "System dialog" button counts as Cancel (there is no original dialog to hand over to).
 //!
 //! The class object is registered on its own MTA thread, so a modal `Show` never blocks the bar's window thread. It is registered
 //! only while the override in the registry points at this exe, and revoked as soon as the toggle is turned off.
@@ -24,10 +25,12 @@ use windows::{
         },
         UI::{
             Shell::{
-                Common::COMDLG_FILTERSPEC, FDAP, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-                FileOpenDialog, IEnumShellItems, IEnumShellItems_Impl, IFileDialogEvents, IFileDialog_Impl, IFileOpenDialog, IFileOpenDialog_Impl,
+                Common::COMDLG_FILTERSPEC, FDAP, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR, FOS_NOREADONLYRETURN, FOS_OVERWRITEPROMPT,
+                FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IEnumShellItems, IEnumShellItems_Impl, IFileDialogEvents,
+                IFileDialog_Impl, IFileOpenDialog, IFileOpenDialog_Impl, IFileOperationProgressSink, IFileSaveDialog, IFileSaveDialog_Impl,
                 IModalWindow_Impl, IShellItem, IShellItemArray, IShellItemArray_Impl, IShellItemFilter, SHCreateItemFromParsingName,
-                SIATTRIBFLAGS, SIGDN_FILESYSPATH, FILEOPENDIALOGOPTIONS, PropertiesSystem::GETPROPERTYSTOREFLAGS,
+                SIATTRIBFLAGS, SIGDN_FILESYSPATH, FILEOPENDIALOGOPTIONS,
+                PropertiesSystem::{GETPROPERTYSTOREFLAGS, IPropertyDescriptionList, IPropertyStore},
             },
             WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId},
         },
@@ -41,7 +44,8 @@ use winrust_ui::widgets::{
 
 /// `LocalServer32` of the override must be this program with this argument.
 pub const SERVER_ARG: &str = "--file-dialog-server";
-const CLSID_KEY: &str = r"HKCU\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\LocalServer32";
+const OPEN_KEY: &str = r"HKCU\Software\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\LocalServer32";
+const SAVE_KEY: &str = r"HKCU\Software\Classes\CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}\LocalServer32";
 /// A server started by COM leaves this long after its last dialog.
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(1);
@@ -62,13 +66,56 @@ pub fn override_active(value: Option<&str>, exe: &str) -> bool {
     value.is_some_and(|v| v.eq_ignore_ascii_case(&format!("\"{exe}\" {SERVER_ARG}")))
 }
 
-/// What kind of picker the dialog options ask for, and whether it takes several items.
-pub fn mode_for(options: u32) -> (Mode, bool) {
-    if options & FOS_PICKFOLDERS.0 != 0 {
+/// What kind of picker the dialog asks for, and whether it takes several items. A save dialog is always one name.
+pub fn mode_for(options: u32, save: bool) -> (Mode, bool) {
+    if save {
+        (Mode::Save, false)
+    } else if options & FOS_PICKFOLDERS.0 != 0 {
         (Mode::Folder, options & FOS_ALLOWMULTISELECT.0 != 0)
     } else {
         (Mode::Open, options & FOS_ALLOWMULTISELECT.0 != 0)
     }
+}
+
+/// The options a new dialog has before the application sets any: what the system's own dialogs start with.
+pub fn default_options(save: bool) -> u32 {
+    let common = FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+    (if save { common | FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN } else { common | FOS_FILEMUSTEXIST }).0
+}
+
+/// Only the file name of what the application put in the name box: never a folder from it.
+pub fn file_name_only(text: &str) -> Option<PathBuf> {
+    let name = text.trim().trim_matches('"').rsplit(['\\', '/']).next()?;
+    (!name.is_empty() && name.chars().count() <= 255 && !name.chars().any(|c| c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')))
+        .then(|| PathBuf::from(name))
+}
+
+/// A saved name without an extension gets the application's default one (`SetDefaultExtension`, with or without the dot).
+pub fn with_default_extension(path: PathBuf, default: &str) -> PathBuf {
+    let ext = default.trim().trim_start_matches('.');
+    if ext.is_empty() || path.extension().is_some() || ext.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))) {
+        return path;
+    }
+    let mut named = path;
+    named.set_extension(ext);
+    named
+}
+
+/// Whether choosing this name must first be confirmed: the dialog is to ask before replacing, and the file is there.
+pub fn must_confirm(options: u32, exists: bool) -> bool {
+    exists && options & FOS_OVERWRITEPROMPT.0 != 0
+}
+
+/// The question about replacing a file.
+pub fn overwrite_question(path: &Path) -> String {
+    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    format!("{name} already exists.\nDo you want to replace it?")
+}
+
+fn confirm_overwrite(path: &Path) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
+    let (text, title) = (winrust_common::wide(&overwrite_question(path)), winrust_common::wide("Confirm Save As"));
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) == IDYES }
 }
 
 /// A file type of `SetFileTypes` as the picker's filter: its name and the extensions of `*.txt;*.md`. None for all files.
@@ -85,6 +132,7 @@ pub fn outcome(choice: Choice, mode: Mode, multiple: bool) -> Option<Vec<PathBuf
     match choice {
         Choice::Open(paths) if mode == Mode::Open && !paths.is_empty() && (multiple || paths.len() == 1) => Some(paths),
         Choice::Folder(path) if mode == Mode::Folder => Some(vec![path]),
+        Choice::Save(path) if mode == Mode::Save => Some(vec![path]),
         _ => None,
     }
 }
@@ -115,22 +163,26 @@ struct State {
     folder: Option<PathBuf>,
     default_folder: Option<PathBuf>,
     name: String,
+    default_ext: String,
     paths: Vec<PathBuf>,
     next_cookie: u32,
+    save: bool,
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(save: bool) -> Self {
         Self {
-            options: (FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR).0,
+            options: default_options(save),
             title: String::new(),
             filters: Vec::new(),
             type_index: 1,
             folder: None,
             default_folder: None,
             name: String::new(),
+            default_ext: String::new(),
             paths: Vec::new(),
             next_cookie: 1,
+            save,
         }
     }
 }
@@ -143,7 +195,7 @@ struct OpenDialog {
 impl OpenDialog {
     fn new() -> Self {
         LIVE.fetch_add(1, Ordering::SeqCst);
-        Self { state: Mutex::new(State::new()) }
+        Self { state: Mutex::new(State::new(false)) }
     }
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -198,24 +250,40 @@ fn owner_info(owner: HWND) -> (String, Option<[i32; 4]>) {
     (app, over)
 }
 
-impl IModalWindow_Impl for OpenDialog_Impl {
-    fn Show(&self, hwndowner: HWND) -> Result<()> {
-        let (request, mode, multiple) = {
-            let s = self.state();
-            let (mode, multiple) = mode_for(s.options);
-            let selected = s.type_index.checked_sub(1).and_then(|i| s.filters.get(i as usize));
-            let (app, over) = owner_info(hwndowner);
-            let request = Assist {
-                mode,
-                app,
-                suggested: None,
-                filter: selected.and_then(|(name, spec)| filter_from(name, spec)),
-                over,
-                multiple,
-                start: s.folder.clone().or_else(|| s.default_folder.clone()),
-            };
-            (request, mode, multiple)
-        };
+#[implement(IFileSaveDialog)]
+struct SaveDialog {
+    state: Mutex<State>,
+}
+
+impl SaveDialog {
+    fn new() -> Self {
+        LIVE.fetch_add(1, Ordering::SeqCst);
+        Self { state: Mutex::new(State::new(true)) }
+    }
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for SaveDialog {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Runs the picker for a dialog and records what was chosen. Save: the default extension is added and replacing a file is asked first.
+fn show(state: &Mutex<State>, owner: HWND) -> Result<()> {
+    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
+    let (options, save, filters, type_index, start, default_ext, mut suggested) = {
+        let s = lock();
+        (s.options, s.save, s.filters.clone(), s.type_index, s.folder.clone().or_else(|| s.default_folder.clone()), s.default_ext.clone(),
+            if s.save { file_name_only(&s.name) } else { None })
+    };
+    let (mode, multiple) = mode_for(options, save);
+    let filter = type_index.checked_sub(1).and_then(|i| filters.get(i as usize)).and_then(|(name, spec)| filter_from(name, spec));
+    let (app, over) = owner_info(owner);
+    loop {
+        let request = Assist { mode, app: app.clone(), suggested: suggested.clone(), filter: filter.clone(), over, multiple, start: start.clone() };
         // The picker is a window with its own message loop: it gets a thread of its own, and this call waits for it.
         let choice = std::thread::Builder::new()
             .name("file-dialog-picker".into())
@@ -223,114 +291,134 @@ impl IModalWindow_Impl for OpenDialog_Impl {
             .map_err(|_| Error::from(E_FAIL))?
             .join()
             .map_err(|_| Error::from(E_FAIL))?;
-        match outcome(choice, mode, multiple) {
-            Some(paths) => {
-                self.state().paths = paths;
-                Ok(())
+        let Some(mut paths) = outcome(choice, mode, multiple) else {
+            lock().paths.clear();
+            return Err(cancelled());
+        };
+        if save {
+            let path = with_default_extension(paths.remove(0), &default_ext);
+            if must_confirm(options, path.exists()) && !confirm_overwrite(&path) {
+                // "No": back to the picker with that name, as the system dialog goes back to its own
+                suggested = path.file_name().map(PathBuf::from);
+                continue;
             }
-            None => {
-                self.state().paths.clear();
-                Err(cancelled())
-            }
+            paths = vec![path];
         }
+        lock().paths = paths;
+        return Ok(());
     }
 }
 
-impl IFileDialog_Impl for OpenDialog_Impl {
-    fn SetFileTypes(&self, cfiletypes: u32, rgfilterspec: *const COMDLG_FILTERSPEC) -> Result<()> {
-        if rgfilterspec.is_null() || cfiletypes > 256 {
-            return Err(E_INVALIDARG.into());
+/// What both dialogs have in common: the modal window and the `IFileDialog` methods.
+macro_rules! file_dialog_impls {
+    ($imp:ident) => {
+impl IModalWindow_Impl for $imp {
+        fn Show(&self, hwndowner: HWND) -> Result<()> {
+            show(&self.state, hwndowner)
         }
-        let specs = unsafe { std::slice::from_raw_parts(rgfilterspec, cfiletypes as usize) };
-        self.state().filters = specs.iter().map(|s| (text_of(&PCWSTR(s.pszName.0)), text_of(&PCWSTR(s.pszSpec.0)))).collect();
-        Ok(())
     }
-    fn SetFileTypeIndex(&self, ifiletype: u32) -> Result<()> {
-        self.state().type_index = ifiletype.max(1);
-        Ok(())
+
+    impl IFileDialog_Impl for $imp {
+        fn SetFileTypes(&self, cfiletypes: u32, rgfilterspec: *const COMDLG_FILTERSPEC) -> Result<()> {
+            if rgfilterspec.is_null() || cfiletypes > 256 {
+                return Err(E_INVALIDARG.into());
+            }
+            let specs = unsafe { std::slice::from_raw_parts(rgfilterspec, cfiletypes as usize) };
+            self.state().filters = specs.iter().map(|s| (text_of(&PCWSTR(s.pszName.0)), text_of(&PCWSTR(s.pszSpec.0)))).collect();
+            Ok(())
+        }
+        fn SetFileTypeIndex(&self, ifiletype: u32) -> Result<()> {
+            self.state().type_index = ifiletype.max(1);
+            Ok(())
+        }
+        fn GetFileTypeIndex(&self) -> Result<u32> {
+            Ok(self.state().type_index)
+        }
+        fn Advise(&self, _pfde: Ref<IFileDialogEvents>) -> Result<u32> {
+            // accepted so the application goes on; its handlers are not called yet
+            let mut s = self.state();
+            let cookie = s.next_cookie;
+            s.next_cookie += 1;
+            Ok(cookie)
+        }
+        fn Unadvise(&self, _dwcookie: u32) -> Result<()> {
+            Ok(())
+        }
+        fn SetOptions(&self, fos: FILEOPENDIALOGOPTIONS) -> Result<()> {
+            self.state().options = fos.0;
+            Ok(())
+        }
+        fn GetOptions(&self) -> Result<FILEOPENDIALOGOPTIONS> {
+            Ok(FILEOPENDIALOGOPTIONS(self.state().options))
+        }
+        fn SetDefaultFolder(&self, psi: Ref<IShellItem>) -> Result<()> {
+            let path = item_path(psi.ok()?)?;
+            self.state().default_folder = Some(path);
+            Ok(())
+        }
+        fn SetFolder(&self, psi: Ref<IShellItem>) -> Result<()> {
+            let path = item_path(psi.ok()?)?;
+            self.state().folder = Some(path);
+            Ok(())
+        }
+        fn GetFolder(&self) -> Result<IShellItem> {
+            let s = self.state();
+            let folder = s.paths.first().and_then(|p| p.parent().map(Path::to_path_buf)).or_else(|| s.folder.clone()).or_else(|| s.default_folder.clone());
+            item_for(&folder.ok_or_else(|| Error::from(E_FAIL))?)
+        }
+        fn GetCurrentSelection(&self) -> Result<IShellItem> {
+            let path = self.state().paths.first().cloned().ok_or_else(|| Error::from(E_FAIL))?;
+            item_for(&path)
+        }
+        fn SetFileName(&self, pszname: &PCWSTR) -> Result<()> {
+            self.state().name = text_of(pszname);
+            Ok(())
+        }
+        fn GetFileName(&self) -> Result<PWSTR> {
+            let s = self.state();
+            let name = s.paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| s.name.clone());
+            co_string(&name)
+        }
+        fn SetTitle(&self, psztitle: &PCWSTR) -> Result<()> {
+            self.state().title = text_of(psztitle);
+            Ok(())
+        }
+        fn SetOkButtonLabel(&self, _psztext: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn SetFileNameLabel(&self, _pszlabel: &PCWSTR) -> Result<()> {
+            Ok(())
+        }
+        fn GetResult(&self) -> Result<IShellItem> {
+            // only after a successful Show; with several files this is the first
+            let path = self.state().paths.first().cloned().ok_or_else(|| Error::from(E_UNEXPECTED))?;
+            item_for(&path)
+        }
+        fn AddPlace(&self, _psi: Ref<IShellItem>, _fdap: FDAP) -> Result<()> {
+            Ok(())
+        }
+        fn SetDefaultExtension(&self, pszdefaultextension: &PCWSTR) -> Result<()> {
+            self.state().default_ext = text_of(pszdefaultextension);
+            Ok(())
+        }
+        fn Close(&self, _hr: HRESULT) -> Result<()> {
+            Ok(())
+        }
+        fn SetClientGuid(&self, _guid: *const GUID) -> Result<()> {
+            Ok(())
+        }
+        fn ClearClientData(&self) -> Result<()> {
+            Ok(())
+        }
+        fn SetFilter(&self, _pfilter: Ref<IShellItemFilter>) -> Result<()> {
+            Ok(())
+        }
     }
-    fn GetFileTypeIndex(&self) -> Result<u32> {
-        Ok(self.state().type_index)
-    }
-    fn Advise(&self, _pfde: Ref<IFileDialogEvents>) -> Result<u32> {
-        // accepted so the application goes on; its handlers are not called yet
-        let mut s = self.state();
-        let cookie = s.next_cookie;
-        s.next_cookie += 1;
-        Ok(cookie)
-    }
-    fn Unadvise(&self, _dwcookie: u32) -> Result<()> {
-        Ok(())
-    }
-    fn SetOptions(&self, fos: FILEOPENDIALOGOPTIONS) -> Result<()> {
-        self.state().options = fos.0;
-        Ok(())
-    }
-    fn GetOptions(&self) -> Result<FILEOPENDIALOGOPTIONS> {
-        Ok(FILEOPENDIALOGOPTIONS(self.state().options))
-    }
-    fn SetDefaultFolder(&self, psi: Ref<IShellItem>) -> Result<()> {
-        let path = item_path(psi.ok()?)?;
-        self.state().default_folder = Some(path);
-        Ok(())
-    }
-    fn SetFolder(&self, psi: Ref<IShellItem>) -> Result<()> {
-        let path = item_path(psi.ok()?)?;
-        self.state().folder = Some(path);
-        Ok(())
-    }
-    fn GetFolder(&self) -> Result<IShellItem> {
-        let s = self.state();
-        let folder = s.paths.first().and_then(|p| p.parent().map(Path::to_path_buf)).or_else(|| s.folder.clone()).or_else(|| s.default_folder.clone());
-        item_for(&folder.ok_or_else(|| Error::from(E_FAIL))?)
-    }
-    fn GetCurrentSelection(&self) -> Result<IShellItem> {
-        let path = self.state().paths.first().cloned().ok_or_else(|| Error::from(E_FAIL))?;
-        item_for(&path)
-    }
-    fn SetFileName(&self, pszname: &PCWSTR) -> Result<()> {
-        self.state().name = text_of(pszname);
-        Ok(())
-    }
-    fn GetFileName(&self) -> Result<PWSTR> {
-        let s = self.state();
-        let name = s.paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| s.name.clone());
-        co_string(&name)
-    }
-    fn SetTitle(&self, psztitle: &PCWSTR) -> Result<()> {
-        self.state().title = text_of(psztitle);
-        Ok(())
-    }
-    fn SetOkButtonLabel(&self, _psztext: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn SetFileNameLabel(&self, _pszlabel: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn GetResult(&self) -> Result<IShellItem> {
-        // only after a successful Show; with several files this is the first
-        let path = self.state().paths.first().cloned().ok_or_else(|| Error::from(E_UNEXPECTED))?;
-        item_for(&path)
-    }
-    fn AddPlace(&self, _psi: Ref<IShellItem>, _fdap: FDAP) -> Result<()> {
-        Ok(())
-    }
-    fn SetDefaultExtension(&self, _pszdefaultextension: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn Close(&self, _hr: HRESULT) -> Result<()> {
-        Ok(())
-    }
-    fn SetClientGuid(&self, _guid: *const GUID) -> Result<()> {
-        Ok(())
-    }
-    fn ClearClientData(&self) -> Result<()> {
-        Ok(())
-    }
-    fn SetFilter(&self, _pfilter: Ref<IShellItemFilter>) -> Result<()> {
-        Ok(())
-    }
+    };
 }
+
+file_dialog_impls!(OpenDialog_Impl);
+file_dialog_impls!(SaveDialog_Impl);
 
 impl IFileOpenDialog_Impl for OpenDialog_Impl {
     fn GetResults(&self) -> Result<IShellItemArray> {
@@ -342,6 +430,29 @@ impl IFileOpenDialog_Impl for OpenDialog_Impl {
     }
     fn GetSelectedItems(&self) -> Result<IShellItemArray> {
         self.GetResults()
+    }
+}
+
+impl IFileSaveDialog_Impl for SaveDialog_Impl {
+    fn SetSaveAsItem(&self, psi: Ref<IShellItem>) -> Result<()> {
+        // an existing item to save as: its name is proposed, its folder is where the picker starts
+        let path = item_path(psi.ok()?)?;
+        let mut s = self.state();
+        s.name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        s.folder = path.parent().map(Path::to_path_buf);
+        Ok(())
+    }
+    fn SetProperties(&self, _pstore: Ref<IPropertyStore>) -> Result<()> {
+        Ok(())
+    }
+    fn SetCollectedProperties(&self, _plist: Ref<IPropertyDescriptionList>, _fappenddefault: BOOL) -> Result<()> {
+        Ok(())
+    }
+    fn GetProperties(&self) -> Result<IPropertyStore> {
+        Err(E_NOTIMPL.into())
+    }
+    fn ApplyProperties(&self, _psi: Ref<IShellItem>, _pstore: Ref<IPropertyStore>, _hwnd: HWND, _psink: Ref<IFileOperationProgressSink>) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -423,7 +534,9 @@ impl IEnumShellItems_Impl for ItemEnum_Impl {
 // ---- the class object and its registration ---------------------------------------------------------------------------
 
 #[implement(IClassFactory)]
-struct Factory;
+struct Factory {
+    save: bool,
+}
 
 impl IClassFactory_Impl for Factory_Impl {
     fn CreateInstance(&self, punkouter: Ref<IUnknown>, riid: *const GUID, ppvobject: *mut *mut c_void) -> Result<()> {
@@ -434,8 +547,13 @@ impl IClassFactory_Impl for Factory_Impl {
         if !punkouter.is_null() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let dialog: IFileOpenDialog = OpenDialog::new().into();
-        unsafe { dialog.query(riid, ppvobject).ok() }
+        if self.save {
+            let dialog: IFileSaveDialog = SaveDialog::new().into();
+            unsafe { dialog.query(riid, ppvobject).ok() }
+        } else {
+            let dialog: IFileOpenDialog = OpenDialog::new().into();
+            unsafe { dialog.query(riid, ppvobject).ok() }
+        }
     }
     fn LockServer(&self, flock: BOOL) -> Result<()> {
         LOCKS.fetch_add(if flock.as_bool() { 1 } else { -1 }, Ordering::SeqCst);
@@ -443,12 +561,20 @@ impl IClassFactory_Impl for Factory_Impl {
     }
 }
 
-fn override_is_on(exe: &str) -> bool {
-    override_active(winrust_common::reg::get_text(CLSID_KEY, "").as_deref(), exe)
+fn override_is_on(key: &str, exe: &str) -> bool {
+    override_active(winrust_common::reg::get_text(key, "").as_deref(), exe)
 }
 
-/// Registers the class object while the override points here and revokes it when it does not. With `idle` it also returns once the
-/// override is gone, or nothing has used the server for that long (a server COM started for one dialog).
+/// One class served here: its CLSID, the registry key of its override, its factory and its registration while there is one.
+struct Served {
+    clsid: GUID,
+    key: &'static str,
+    factory: IClassFactory,
+    cookie: Option<u32>,
+}
+
+/// Registers each class object while its override points here and revokes it when it does not. With `idle` it also returns once no
+/// override is left, or nothing has used the server for that long (a server COM started for one dialog).
 fn serve(idle: Option<Duration>) {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = exe.to_string_lossy().into_owned();
@@ -457,33 +583,41 @@ fn serve(idle: Option<Duration>) {
             return;
         }
     }
-    let factory: IClassFactory = Factory.into();
-    let mut cookie: Option<u32> = None;
+    let mut served = [
+        Served { clsid: FileOpenDialog, key: OPEN_KEY, factory: Factory { save: false }.into(), cookie: None },
+        Served { clsid: FileSaveDialog, key: SAVE_KEY, factory: Factory { save: true }.into(), cookie: None },
+    ];
     let mut last_used = Instant::now();
     loop {
-        let on = override_is_on(&exe);
-        match (on, cookie) {
-            (true, None) => cookie = unsafe { CoRegisterClassObject(&FileOpenDialog, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE) }.ok(),
-            (false, Some(c)) => {
-                unsafe { let _ = CoRevokeClassObject(c); }
-                cookie = None;
+        let mut any = false;
+        for c in &mut served {
+            let on = override_is_on(c.key, &exe);
+            any |= on;
+            match (on, c.cookie) {
+                (true, None) => c.cookie = unsafe { CoRegisterClassObject(&c.clsid, &c.factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE) }.ok(),
+                (false, Some(cookie)) => {
+                    unsafe { let _ = CoRevokeClassObject(cookie); }
+                    c.cookie = None;
+                }
+                _ => {}
             }
-            _ => {}
         }
         if LIVE.load(Ordering::SeqCst) > 0 || LOCKS.load(Ordering::SeqCst) > 0 {
             last_used = Instant::now();
         }
         if let Some(limit) = idle {
-            if !on || last_used.elapsed() > limit {
+            if !any || last_used.elapsed() > limit {
                 break;
             }
         }
         std::thread::sleep(POLL);
     }
-    if let Some(c) = cookie {
-        unsafe { let _ = CoRevokeClassObject(c); }
+    for c in &mut served {
+        if let Some(cookie) = c.cookie.take() {
+            unsafe { let _ = CoRevokeClassObject(cookie); }
+        }
     }
-    drop(factory);
+    drop(served);
     unsafe { CoUninitialize() };
 }
 

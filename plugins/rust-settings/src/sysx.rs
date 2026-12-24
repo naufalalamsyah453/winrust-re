@@ -348,7 +348,7 @@ fn topbar_exe() -> std::path::PathBuf {
 /// Whether the WinRust file picker is currently registered as the `FileOpenDialog` COM server for this user.
 pub fn file_picker_installed() -> bool {
     let cmd = crate::picker_override::command_line(&topbar_exe().to_string_lossy());
-    crate::picker_override::is_installed(crate::picker_override::FILE_OPEN_DIALOG_CLSID, &cmd, |p, n| winrust_common::reg::get_text(p, n))
+    crate::picker_override::is_installed_all(&cmd, |p, n| winrust_common::reg::get_text(p, n))
 }
 
 /// Turns the file-picker override on or off. Relaunches this program elevated (Windows shows its own, visible UAC consent
@@ -364,9 +364,16 @@ pub fn set_file_picker_override(on: bool) -> bool {
 pub fn apply_file_picker_override(on: bool) -> bool {
     let cmd = crate::picker_override::command_line(&topbar_exe().to_string_lossy());
     if on {
-        crate::picker_override::install(crate::picker_override::FILE_OPEN_DIALOG_CLSID, &cmd, |p, n, v| winrust_common::reg::set_text(p, n, v))
+        crate::picker_override::install_all(&cmd, |p, n, v| winrust_common::reg::set_text(p, n, v), |p| winrust_common::reg::delete_key(p), tidy_clsid_key)
     } else {
-        crate::picker_override::uninstall(crate::picker_override::FILE_OPEN_DIALOG_CLSID, |p| winrust_common::reg::delete_key(p))
+        crate::picker_override::uninstall_all(|p| winrust_common::reg::delete_key(p), tidy_clsid_key)
+    }
+}
+
+/// Removes a per-user CLSID key only when nothing is left in it (no subkey, no default value): another program's entry stays.
+fn tidy_clsid_key(path: &str) {
+    if winrust_common::reg::subkeys(path).is_empty() && winrust_common::reg::get_text(path, "").is_none() {
+        winrust_common::reg::delete_key(path);
     }
 }
 
