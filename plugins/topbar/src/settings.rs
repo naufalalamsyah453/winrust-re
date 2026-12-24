@@ -37,13 +37,10 @@ fn release() -> &'static str {
     include_str!("../../../Cargo.toml").lines().find_map(|l| l.strip_prefix("version = \"")?.split('"').next()).unwrap_or("0")
 }
 
-/// The installed WinRust version: the one the updater wrote when it last swapped files, else this release's.
+/// The installed WinRust version: the newer of what the updater wrote when it last swapped files and this build's release.
 pub(crate) fn version() -> String {
     let file = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"WinRust\version.txt"));
-    file.and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|s| s.trim().trim_start_matches('v').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| release().to_string())
+    winrust_common::version::shown(file.and_then(|f| std::fs::read_to_string(f).ok()).as_deref(), release())
 }
 
 fn auto_update() -> Option<bool> {
