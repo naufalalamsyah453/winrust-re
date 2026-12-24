@@ -156,8 +156,6 @@ pub trait Os {
     fn restart_apps(&self) -> Vec<String>;
     /// Opens an address (a web page, a shell location, an ms-settings: page) the way the shell does.
     fn open_link(&self, target: &str);
-    /// `%ProgramFiles%\WinRust`, for the row that tells the user which folder to exclude if Windows Security flags WinRust.
-    fn winrust_folder(&self) -> String;
 
     // ---- the right-click menu
     /// The extensions programs have added to the right-click menu; None while they are still being read.
@@ -533,9 +531,6 @@ impl Os for Live {
     }
     fn open_link(&self, target: &str) {
         sysx::open_link(target);
-    }
-    fn winrust_folder(&self) -> String {
-        sysx::winrust_folder()
     }
     fn restart_now(&self) -> bool {
         wu::restart()

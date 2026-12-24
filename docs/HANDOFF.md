@@ -170,3 +170,7 @@ Belum dicoba di desktop (tidak ada Windows nyata di sandbox). `cargo check` untu
 Bug ditemukan lewat laporan user: toggle "WinRust file picker instead of the built-in one" (v0.8.50) menulis regedit dengan benar (UAC muncul, LocalServer32 ter-set), tapi dialog tetap native. Root cause: `plugins/rust-settings/src/sysx.rs::topbar_exe()` menghitung path sebagai `%ProgramFiles%\WinRust\topbar.exe` — path itu tidak pernah dipakai installer. `src/install/topbar.rs::bar_dir()` menaruh bar di `%ProgramFiles%\topbar\topbar.exe` (folder sendiri, bukan di bawah `WinRust\`). Akibatnya string yang ditulis ke registry tidak pernah cocok dengan `std::env::current_exe()` milik `topbar.exe` yang sedang jalan (dicek di `plugins/topbar/src/file_dialog_server.rs::override_is_on`), jadi `CoRegisterClassObject` tidak pernah dipanggil — tidak ada error, cuma diam-diam tidak aktif.
 
 Diperbaiki: `topbar_exe()` sekarang pakai `%ProgramFiles%\topbar\topbar.exe`. Belum dicoba ulang di desktop user setelah fix (perlu reinstall registry key: toggle off lalu on lagi, supaya LocalServer32 ditulis ulang dengan path yang benar).
+
+## Hapus baris "Exclude the WinRust folder" di About (24 Desember 2026)
+
+Diminta user: baris exclusions link (v0.8.48, diperbaiki v0.8.49) dihapus dari About. Dihapus beserta `Cmd::DefenderExclusions`, handler `open_link("windowsdefender://threatsettings")`, dan `winrust_folder()` (trait `Os`, impl `Live`/`Demo`, `sysx.rs`) karena sudah tidak dipakai di mana pun. Toggle file picker WinRust (0.8.50/0.8.51) tidak terpengaruh, tetap ada.
