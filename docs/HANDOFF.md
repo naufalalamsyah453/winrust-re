@@ -174,3 +174,13 @@ Diperbaiki: `topbar_exe()` sekarang pakai `%ProgramFiles%\topbar\topbar.exe`. Be
 ## Hapus baris "Exclude the WinRust folder" di About (24 Desember 2026)
 
 Diminta user: baris exclusions link (v0.8.48, diperbaiki v0.8.49) dihapus dari About. Dihapus beserta `Cmd::DefenderExclusions`, handler `open_link("windowsdefender://threatsettings")`, dan `winrust_folder()` (trait `Os`, impl `Live`/`Demo`, `sysx.rs`) karena sudah tidak dipakai di mana pun. Toggle file picker WinRust (0.8.50/0.8.51) tidak terpengaruh, tetap ada.
+
+## File picker: shim InprocServer32 (24 Desember 2026)
+
+Laporan user: toggle ON, dialog bawaan Windows masih "blink". Penyebab (dari kode, belum diukur di desktop): server COM bar didaftarkan hanya sebagai `CLSCTX_LOCAL_SERVER`; aplikasi yang memanggil `CoCreateInstance(FileOpenDialog, CLSCTX_INPROC_SERVER)` tidak pernah membaca `LocalServer32`, dan `GetOpenFileName` lama tidak lewat CLSID sama sekali.
+
+Ditambahkan: crate `plugins/dialog-shim` (cdylib `winrust_dialog_shim.dll`, `DllGetClassObject`/`DllCanUnloadNow`). Urutan di `CreateInstance`: (1) bar yang sedang jalan lewat `CoGetClassObject(LOCAL_SERVER)` — hanya bila proses `topbar.exe` ada (menghindari COM meluncurkan bar dan menggantung dialog), dilewati bila DLL dimuat di dalam bar sendiri; (2) `DllGetClassObject` milik `shell32.dll` sistem. Tidak ada panic (profil release = abort), tidak pernah unload.
+
+`picker_override.rs` menulis `InprocServer32` (+ `ThreadingModel=Both`) bila DLL ada di folder bar; tanpa DLL hanya `LocalServer32` (perilaku 0.8.51). Instalasi lama dapat DLL saat `update` (khusus: ditulis baru bila bar ada dan DLL belum ada), dan `bar_install` memindahkan DLL lama ke `.dll.old` sebelum menyalin (DLL yang sedang dimuat aplikasi bisa di-rename, tidak bisa ditimpa). `bar_uninstall` memanggil `picker_override_remove`: menghapus entri HKCU yang menunjuk ke topbar.exe, supaya dialog tidak rusak bila bar dihapus (sebelumnya `LocalServer32` bisa tertinggal).
+
+Batas / belum diverifikasi di Windows asli: aplikasi 32-bit (butuh DLL 32-bit + `WOW6432Node`), `GetOpenFileName` murni, marshaling `IFileDialog` antar proses (proxy/stub sistem), bar yang jalan elevated (task Highest) vs klien non-elevated (registrasi class object bisa terpisah per elevasi — kalau ya, langkah (1) gagal dan jatuh ke dialog sistem, tanpa error), dan HKCU milik admin lain bila UAC dijawab dengan akun admin berbeda. Soal "UAC tidak muncul": kode memanggil `runas`; Windows melewati prompt bila UAC "Never notify" atau Settings sudah elevated — belum terkonfirmasi di mesin user.

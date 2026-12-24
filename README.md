@@ -60,7 +60,12 @@
 | v0.8.50 | **Experimental, off by default:** a Settings switch ("WinRust file picker instead of the built-in one") that makes the WinRust picker answer the Open and Save dialogs of other applications through a per-user COM override (UAC prompt; nothing in Windows Security is touched). Not yet tried on a real desktop: if applications cannot open a file dialog after turning it on, turn the switch off in Settings. |
 | v0.8.51 | Fixed the switch above: it pointed the registry override at `%ProgramFiles%\WinRust\topbar.exe`, which does not exist — the bar installs at `%ProgramFiles%\topbar\topbar.exe`. The override now points at the right file, so the running bar's COM server actually matches it. |
 | v0.8.52 | Removed the "Exclude the WinRust folder" row from About (opened Windows Security's exclusions page). |
+| v0.8.53 | **Experimental:** the file-picker switch now also registers a small in-process DLL (`winrust_dialog_shim.dll`, next to the bar) so applications that ask for the dialog in-process — not only through a separate process — get the WinRust picker. It hands the request to the running bar and falls back to Windows' own dialog whenever it cannot. Removing WinRust now also removes the switch's registry entries. Not yet tried on a real desktop. |
 | Next | Desktop checks of the COM file picker (events, customization), P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.53
+
+**File picker: in-process applications.** `FileOpenDialog` / `FileSaveDialog` asked with `CLSCTX_INPROC_SERVER` never look at a `LocalServer32` entry, so those applications kept Windows' own dialog (the blink). The switch now also writes a per-user `InprocServer32` pointing at `winrust_dialog_shim.dll` (installed next to `topbar.exe`; an install from before it gets the file on the next update). The DLL never panics and never unloads; it asks the running bar for the dialog and, when the bar is not running or refuses, hands the request to `shell32.dll`'s own class factory. 32-bit applications are not covered. Uninstalling the bar removes the switch's registry entries, so no Open/Save dialog is left pointing at a missing file. The switch still asks for UAC and changes nothing in Windows Security.
 
 ### Changes in v0.8.52
 

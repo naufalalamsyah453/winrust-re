@@ -46,12 +46,21 @@ pub(crate) fn shells_run(script: &str) -> Result<(), String> {
 }
 
 pub(crate) fn bar_install() -> Result<(), String> {
-    with_payload(&["topbar.exe", "rs-du.exe", "reshell.exe", "rs-launcher.exe"], |d| {
+    with_payload(&["topbar.exe", "rs-du.exe", "reshell.exe", "rs-launcher.exe", crate::update::SHIM_DLL], |d| {
         let dst = bar_dir().join("topbar.exe");
         let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
         fs::create_dir_all(bar_dir()).map_err(|e| e.to_string())?;
         put(&d.join("rs-launcher.exe"), &bar_dir().join("winrust-run.exe"))?;
         put(&d.join("topbar.exe"), &dst)?;
+        // the file-picker shim: applications that have it loaded keep it locked, so the old copy is moved aside first (a loaded DLL can
+        // be renamed, not overwritten); a copy that still cannot be written is a warning, not a failed bar
+        let shim = bar_dir().join(crate::update::SHIM_DLL);
+        if shim.exists() {
+            let old = shim.with_extension("dll.old");
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(&shim, &old);
+        }
+        soft(t!("файловый диалог WinRust не обновлён", "the WinRust file dialog shim was not written", ja: "WinRust のファイルダイアログ用 DLL を書き込めませんでした", pt: "a DLL do seletor de arquivos do WinRust não foi gravada", zh: "WinRust 文件对话框组件未写入"), put(&d.join(crate::update::SHIM_DLL), &shim));
         fs::create_dir_all(tm_dir()).map_err(|e| e.to_string())?;
         put(&d.join("rs-du.exe"), &tm_dir().join("rs-du.exe"))?; // topbar menu "Чистильщик диска"
         let rsh = bar_dir().join("reshell.exe"); // Win+1/2/3 desktop hotkeys, no args = hotkeys
@@ -84,7 +93,31 @@ pub(crate) fn bar_install() -> Result<(), String> {
 /// of its desktops shown.
 const UNINSTALL_RESTORE: [&str; 2] = ["--restore", "--show-hidden"];
 
+/// The two system file dialogs the Settings switch can point at the bar (the same CLSIDs as `picker_override.rs` of rust-settings).
+const PICKER_CLSIDS: [&str; 2] = ["{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}", "{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}"];
+
+/// Takes the file-picker override back for the signed-in user: with the bar and its shim gone, an entry left in HKCU would make every
+/// application's Open and Save dialog fail. Only entries that point at the bar are touched; a CLSID key is removed when nothing else
+/// is under it.
+pub(crate) fn picker_override_remove() {
+    for clsid in PICKER_CLSIDS {
+        let base = format!(r"HKCU\Software\Classes\CLSID\{clsid}");
+        let ours = out("reg", &["query", &format!(r"{base}\LocalServer32"), "/ve"]).is_ok_and(|q| q.to_lowercase().contains("topbar.exe"));
+        if !ours {
+            continue;
+        }
+        for sub in ["LocalServer32", "InprocServer32"] {
+            let _ = run("reg", &["delete", &format!(r"{base}\{sub}"), "/f"]);
+        }
+        let prefix = format!(r"{}\", base.to_lowercase());
+        if out("reg", &["query", &base]).is_ok_and(|q| !q.lines().any(|l| l.trim().to_lowercase().starts_with(&prefix))) {
+            let _ = run("reg", &["delete", &base, "/f"]);
+        }
+    }
+}
+
 pub(crate) fn bar_uninstall() -> Result<(), String> {
+    picker_override_remove();
     let _ = run("reg", &["delete", RUN_KEY, "/v", "topbar", "/f"]);
     let _ = run("schtasks", &["/delete", "/tn", "topbar", "/f"]);
     let _ = run("reg", &["delete", RUN_KEY, "/v", "reshell", "/f"]);
