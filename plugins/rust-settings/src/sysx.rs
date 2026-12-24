@@ -340,9 +340,10 @@ pub fn auto_update_on(v: Option<u32>) -> bool {
     v != Some(0)
 }
 
-/// `%ProgramFiles%\WinRust\topbar.exe`, the process the file-picker override points the `FileOpenDialog` CLSID at.
+/// `%ProgramFiles%\topbar\topbar.exe` (the installer's own `bar_dir()`, `program_files().join("topbar")` — not under a `WinRust`
+/// subfolder), the process the file-picker override points the `FileOpenDialog`/`FileSaveDialog` CLSIDs at.
 fn topbar_exe() -> std::path::PathBuf {
-    std::env::var_os("ProgramFiles").map_or_else(|| r"C:\Program Files\WinRust\topbar.exe".into(), |p| std::path::PathBuf::from(p).join(r"WinRust\topbar.exe"))
+    std::env::var_os("ProgramFiles").map_or_else(|| r"C:\Program Files\topbar\topbar.exe".into(), |p| std::path::PathBuf::from(p).join(r"topbar\topbar.exe"))
 }
 
 /// Whether the WinRust file picker is currently registered as the `FileOpenDialog` COM server for this user.
