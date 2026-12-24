@@ -58,7 +58,12 @@
 | v0.8.48 | Settings → About has a row that opens Windows Security's own exclusions page, so you can add one yourself. WinRust never adds, reads or changes an exclusion itself. |
 | v0.8.49 | Fixed that row: the click did nothing (its link scheme was not allow-listed). Reworded it around WinRust specifically, and it now names the exact folder to add. |
 | v0.8.50 | **Experimental, off by default:** a Settings switch ("WinRust file picker instead of the built-in one") that makes the WinRust picker answer the Open and Save dialogs of other applications through a per-user COM override (UAC prompt; nothing in Windows Security is touched). Not yet tried on a real desktop: if applications cannot open a file dialog after turning it on, turn the switch off in Settings. |
+| v0.8.51 | Fixed the switch above: it pointed the registry override at `%ProgramFiles%\WinRust\topbar.exe`, which does not exist — the bar installs at `%ProgramFiles%\topbar\topbar.exe`. The override now points at the right file, so the running bar's COM server actually matches it. |
 | Next | Desktop checks of the COM file picker (events, customization), P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.51
+
+**Fix: the file-picker switch pointed at the wrong `topbar.exe`.** The 0.8.50 switch wrote its registry override as `%ProgramFiles%\WinRust\topbar.exe`, a path that is never used — the installer puts the bar at `%ProgramFiles%\topbar\topbar.exe` (`bar_dir()`). The override and the running bar's own path could therefore never match, so the bar's COM server never registered and dialogs stayed native, with no error shown. Fixed to use the real path.
 
 ### Changes in v0.8.49
 

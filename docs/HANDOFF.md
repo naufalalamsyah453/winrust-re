@@ -164,3 +164,9 @@ Risiko desain yang belum terbukti: registri hanya menaruh `LocalServer32` di HKC
 Catatan: `plugins/rust-settings/src/dialog_compat.rs` + `bin/winrust-dialog-compat.rs` (v0.8.37, sesi lain) adalah mekanisme berbeda — broker opt-in yang dipanggil eksplisit, bukan override CLSID sistem — dan secara eksplisit menyatakan "never a registered global COM server". Tidak tumpang tindih dengan fitur ini, tidak bisa dipakai menggantikannya.
 
 Belum dicoba di desktop (tidak ada Windows nyata di sandbox). `cargo check` untuk `topbar` dan `winrust-ui` (target Windows, -Zbuild-std) bersih; test COM murni (state dialog, array hasil, class factory) berjalan di CI Windows, aktivasi COM sebenarnya tidak diuji.
+
+## Fix: path topbar.exe salah di toggle file picker (24 Desember 2026)
+
+Bug ditemukan lewat laporan user: toggle "WinRust file picker instead of the built-in one" (v0.8.50) menulis regedit dengan benar (UAC muncul, LocalServer32 ter-set), tapi dialog tetap native. Root cause: `plugins/rust-settings/src/sysx.rs::topbar_exe()` menghitung path sebagai `%ProgramFiles%\WinRust\topbar.exe` — path itu tidak pernah dipakai installer. `src/install/topbar.rs::bar_dir()` menaruh bar di `%ProgramFiles%\topbar\topbar.exe` (folder sendiri, bukan di bawah `WinRust\`). Akibatnya string yang ditulis ke registry tidak pernah cocok dengan `std::env::current_exe()` milik `topbar.exe` yang sedang jalan (dicek di `plugins/topbar/src/file_dialog_server.rs::override_is_on`), jadi `CoRegisterClassObject` tidak pernah dipanggil — tidak ada error, cuma diam-diam tidak aktif.
+
+Diperbaiki: `topbar_exe()` sekarang pakai `%ProgramFiles%\topbar\topbar.exe`. Belum dicoba ulang di desktop user setelah fix (perlu reinstall registry key: toggle off lalu on lagi, supaya LocalServer32 ditulis ulang dengan path yang benar).
