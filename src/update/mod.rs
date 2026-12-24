@@ -29,6 +29,9 @@ fn self_exe() -> PathBuf {
 }
 
 /// Where a released file lives once installed (debloat.exe in two places). Names are the ones in payload.txt.
+/// The file-picker shim (`plugins/dialog-shim`), installed next to the bar.
+pub(crate) const SHIM_DLL: &str = "winrust_dialog_shim.dll";
+
 pub(crate) fn targets(name: &str) -> Vec<PathBuf> {
     let pf = program_files();
     match name {
@@ -38,7 +41,7 @@ pub(crate) fn targets(name: &str) -> Vec<PathBuf> {
         "Task manager.exe" => vec![tm_dir().join("rtaskmgr-win32.exe")],
         "rs-du.exe" => vec![tm_dir().join(name)],
         "debloat.exe" => vec![tm_dir().join(name), db_dir().join(name)],
-        "topbar.exe" | "reshell.exe" => vec![bar_dir().join(name)],
+        "topbar.exe" | "reshell.exe" | SHIM_DLL => vec![bar_dir().join(name)],
         "rust-explorer.exe" => vec![rx_dir().join(name), files_dir().join(FILES_EXE)], // and the copy that is the app alone
         "rs-shell.exe" => vec![rx_dir().join(name)],
         "winrust-firefox-host.exe" | "winrust-dialog-compat.exe" => vec![pf.join("rust-settings").join(name)],
@@ -285,6 +288,20 @@ fn from_self(work: &Path) -> Result<String, String> {
                 done.push(*name)
             }
             Err(e) => errs.push(e),
+        }
+    }
+    // an install from before the shim existed has the bar but not the shim: it gets the file once (a missing copy is otherwise "not
+    // installed" and left alone), written fresh, nothing there to swap
+    if let Some((_, bytes)) = PAYLOAD.iter().find(|(n, _)| *n == SHIM_DLL) {
+        let dll = bar_dir().join(SHIM_DLL);
+        if bar_dir().join("topbar.exe").is_file() && !dll.exists() {
+            match fs::write(&dll, bytes) {
+                Ok(()) => {
+                    SWAPPED.store(true, Ordering::Relaxed);
+                    done.push(SHIM_DLL);
+                }
+                Err(e) => errs.push(format!("{SHIM_DLL}: {e}")),
+            }
         }
     }
     let msg = if done.is_empty() { String::new() } else { tf!("{own}: обновлено {}", "{own}: updated {}", ja: "{own}: {} を更新しました", pt: "{own}: atualizado {}", zh: "{own}：已更新 {}", done.join(", ")) };

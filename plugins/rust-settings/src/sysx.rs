@@ -341,10 +341,17 @@ fn topbar_exe() -> std::path::PathBuf {
     std::env::var_os("ProgramFiles").map_or_else(|| r"C:\Program Files\topbar\topbar.exe".into(), |p| std::path::PathBuf::from(p).join(r"topbar\topbar.exe"))
 }
 
+/// The shim DLL next to `topbar.exe`, when it is installed there (an install older than the shim has none: then only `LocalServer32`
+/// is written, and applications that ask for the dialog in-process keep the system's).
+fn shim_dll() -> Option<String> {
+    let dll = topbar_exe().with_file_name("winrust_dialog_shim.dll");
+    dll.is_file().then(|| dll.to_string_lossy().into_owned())
+}
+
 /// Whether the WinRust file picker is currently registered as the `FileOpenDialog` COM server for this user.
 pub fn file_picker_installed() -> bool {
     let cmd = crate::picker_override::command_line(&topbar_exe().to_string_lossy());
-    crate::picker_override::is_installed_all(&cmd, |p, n| winrust_common::reg::get_text(p, n))
+    crate::picker_override::is_installed_all(&cmd, shim_dll().as_deref(), |p, n| winrust_common::reg::get_text(p, n))
 }
 
 /// Turns the file-picker override on or off. Relaunches this program elevated (Windows shows its own, visible UAC consent
@@ -360,7 +367,7 @@ pub fn set_file_picker_override(on: bool) -> bool {
 pub fn apply_file_picker_override(on: bool) -> bool {
     let cmd = crate::picker_override::command_line(&topbar_exe().to_string_lossy());
     if on {
-        crate::picker_override::install_all(&cmd, |p, n, v| winrust_common::reg::set_text(p, n, v), |p| winrust_common::reg::delete_key(p), tidy_clsid_key)
+        crate::picker_override::install_all(&cmd, shim_dll().as_deref(), |p, n, v| winrust_common::reg::set_text(p, n, v), |p| winrust_common::reg::delete_key(p), tidy_clsid_key)
     } else {
         crate::picker_override::uninstall_all(|p| winrust_common::reg::delete_key(p), tidy_clsid_key)
     }

@@ -1,6 +1,6 @@
 [package]
 name = "plugin-launcher"
-version = "0.8.52"
+version = "0.8.53"
 edition = "2024"
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
@@ -78,6 +78,7 @@ members = [
     "plugins/purge",
     "plugins/rust-settings",
     "plugins/rust-term",
+    "plugins/dialog-shim",
     "tools/winrust-sign",
 ]
 # Stays a separate project with its own target\ and Cargo.lock, because it needs panic = "unwind" (the profile below is

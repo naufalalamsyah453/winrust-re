@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-launcher"
-version = "0.8.52"
+version = "0.8.53"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
@@ -1137,6 +1137,14 @@ name = "winrust-common"
 version = "0.1.0"
 dependencies = [
  "windows-sys",
+]
+
+[[package]]
+name = "winrust-dialog-shim"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

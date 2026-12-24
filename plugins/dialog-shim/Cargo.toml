@@ -1,0 +1,17 @@
+[package]
+rust-version.workspace = true
+name = "winrust-dialog-shim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# The in-process half of the file-picker override (`InprocServer32` of the FileOpenDialog / FileSaveDialog CLSIDs in HKCU).
+# Applications that ask for the dialog `CLSCTX_INPROC_SERVER` never see the bar's `LocalServer32`; this DLL answers them and
+# hands the request to the running bar, or to the system's own dialog when it cannot.
+[lib]
+name = "winrust_dialog_shim"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp"] }
+windows-core = "0.62"
