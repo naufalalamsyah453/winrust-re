@@ -53,8 +53,9 @@ fn the_page_signature_notices_a_change() {
 #[test]
 fn the_source_files_of_the_window_never_call_the_system_but_through_os() {
     // the window's own files may name the types of the logic modules and use their pure helpers; every other call goes through `os()`
-    // (night_helper and night_cli are the entries of the processes `--nightlight` and `--nightset` start, not the window's)
-    const PURE: [&str; 11] = ["display::resolutions", "display::with_res", "display::rates_at", "display::snap", "wifi::reason_text", "ext::valid_proxy", "ext::valid_pac", "ext::night_helper", "ext::night_cli", "power::size", "net::speed_text"];
+    // (night_helper and night_cli are the entries of the processes `--nightlight` and `--nightset` start, not the window's; the same goes for
+    // apply_file_picker_override, the entry of the elevated child `--file-picker-install`/`--file-picker-uninstall` that shows no window)
+    const PURE: [&str; 12] = ["display::resolutions", "display::with_res", "display::rates_at", "display::snap", "wifi::reason_text", "ext::valid_proxy", "ext::valid_pac", "ext::night_helper", "ext::night_cli", "power::size", "net::speed_text", "sysx::apply_file_picker_override"];
     let modules = ["audio", "bt", "display", "ext", "menu", "net", "power", "sys", "sysx", "wifi", "wu"];
     for (file, text) in [("main.rs", include_str!("../main.rs")), ("page_rows.rs", include_str!("../page_rows.rs")), ("app.rs", include_str!("../app.rs")), ("app/fields.rs", include_str!("../app/fields.rs")), ("app/host.rs", include_str!("../app/host.rs")), ("app/pairing.rs", include_str!("../app/pairing.rs")), ("app/states.rs", include_str!("../app/states.rs")), ("draw.rs", include_str!("../draw.rs")), ("draw/parts.rs", include_str!("../draw/parts.rs")), ("draw/wu.rs", include_str!("../draw/wu.rs")), ("draw/pairing.rs", include_str!("../draw/pairing.rs")), ("search.rs", include_str!("../search.rs")), ("more.rs", include_str!("../more.rs")), ("menupage.rs", include_str!("../menupage.rs")), ("draw/menu.rs", include_str!("../draw/menu.rs"))] {
         for m in modules {

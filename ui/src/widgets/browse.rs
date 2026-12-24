@@ -39,6 +39,13 @@ pub struct Assist {
     pub over: Option<[i32; 4]>,
     /// The original Open dialog takes several files.
     pub multiple: bool,
+    /// The folder the application asked to start in, when there is one.
+    pub start: Option<PathBuf>,
+}
+
+/// The folder the picker opens in: the application's own choice when it exists, else the profile.
+fn start_dir(a: &Assist) -> PathBuf {
+    a.start.clone().filter(|p| p.is_dir()).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)).unwrap_or_default()
 }
 
 /// Assisted selection leaves the caller responsible for validation and confirmation.
@@ -96,7 +103,7 @@ impl App for Browser {
         if msg == READY && self.picker.is_none() {
             self.picker = Some(if let Some(a) = &self.assist {
                 let action = match a.mode { Mode::Open => "Open", Mode::Save => "Save as", Mode::Folder => "Select folder" };
-                let dir = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+                let dir = start_dir(a);
                 let mut groups: Vec<CompatFilter> = a.filter.clone().into_iter().collect();
                 groups.push(CompatFilter { label: "All files".into(), extensions: vec![] });
                 Picker::compatibility(a.mode, &dir, a.suggested.as_deref(), &format!("{action} for {}", a.app), groups, 0, "", a.multiple, cx)
@@ -122,6 +129,21 @@ impl App for Browser {
     fn text(&mut self,v:&str,cx:&mut Cx){if let Some(p)=&mut self.picker{p.text(v,cx);}}
     fn wheel(&mut self,_:Option<Id>,_:f32,dy:f32,_:Mods,cx:&mut Cx){if let Some(p)=&mut self.picker{p.wheel(dy,cx);}}
     fn wake(&mut self,cx:&mut Cx){if let Some(p)=&mut self.picker{p.poll(cx);}}
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    fn assist(start: Option<PathBuf>) -> Assist {
+        Assist { mode: Mode::Open, app: "x".into(), suggested: None, filter: None, over: None, multiple: false, start }
+    }
+    #[test]
+    fn the_applications_folder_is_used_only_when_it_exists() {
+        let here = std::env::temp_dir();
+        assert_eq!(start_dir(&assist(Some(here.clone()))), here);
+        assert_ne!(start_dir(&assist(Some(here.join("wr-no-such-folder")))), here.join("wr-no-such-folder"));
+        assert_eq!(start_dir(&assist(None)), std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default());
+    }
 }
 
 #[cfg(test)]

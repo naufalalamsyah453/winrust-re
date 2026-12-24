@@ -559,9 +559,9 @@ impl Os for Demo {
         self.with(|s| s.gauges[g as usize] = v);
     }
     fn flag(&self, f: &Flag) -> Option<bool> {
-        // Do not disturb starts off; everything else the demo does not know is allowed
+        // Do not disturb and the file-picker override start off; everything else the demo does not know is allowed
         // WinRust is not installed on the demo machine unless the state says so ("about-update")
-        self.with(|s| s.flags.get(&format!("{f:?}")).copied().or((*f != Flag::AutoUpdate).then_some(*f != Flag::Dnd)))
+        self.with(|s| s.flags.get(&format!("{f:?}")).copied().or((*f != Flag::AutoUpdate).then_some(!matches!(f, Flag::Dnd | Flag::FilePicker))))
     }
     fn flag_set(&self, f: &Flag, on: bool) -> bool {
         self.note(format!("flag_set {f:?} {on}"));
@@ -569,8 +569,9 @@ impl Os for Demo {
             if s.deny_admin && matches!(f, Flag::AutoTime | Flag::Access(_, Who::Pc)) {
                 return false;
             }
-            // the installer asks for administrator rights itself: a declined prompt changes nothing and is no error
-            if s.deny_admin && *f == Flag::AutoUpdate {
+            // the installer, and the file-picker override's elevation, ask for administrator rights themselves: a declined
+            // prompt changes nothing and is no error
+            if s.deny_admin && matches!(f, Flag::AutoUpdate | Flag::FilePicker) {
                 return true;
             }
             s.flags.insert(format!("{f:?}"), on);

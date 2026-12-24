@@ -48,6 +48,7 @@ mod more;
 mod net;
 mod os;
 mod page_rows;
+mod picker_override;
 mod pair;
 mod power;
 mod search;
@@ -971,6 +972,14 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--assoc-policy") {
         std::process::exit(if os::association_policy_cli(&args[1..]) { 0 } else { 1 });
+    }
+    // the elevated child `set_file_picker_override` relaunches into: does the registry write/remove and exits, no window
+    if let Some(on) = match args.first().map(String::as_str) {
+        Some("--file-picker-install") => Some(true),
+        Some("--file-picker-uninstall") => Some(false),
+        _ => None,
+    } {
+        std::process::exit(if sysx::apply_file_picker_override(on) { 0 } else { 1 });
     }
     if args.first().map(String::as_str) == Some("--nightlight") {
         return ext::night_helper(); // the colour filter's background process, see ext.rs

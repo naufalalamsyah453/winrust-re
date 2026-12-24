@@ -340,6 +340,67 @@ pub fn auto_update_on(v: Option<u32>) -> bool {
     v != Some(0)
 }
 
+/// `%ProgramFiles%\WinRust\topbar.exe`, the process the file-picker override points the `FileOpenDialog` CLSID at.
+fn topbar_exe() -> std::path::PathBuf {
+    std::env::var_os("ProgramFiles").map_or_else(|| r"C:\Program Files\WinRust\topbar.exe".into(), |p| std::path::PathBuf::from(p).join(r"WinRust\topbar.exe"))
+}
+
+/// Whether the WinRust file picker is currently registered as the `FileOpenDialog` COM server for this user.
+pub fn file_picker_installed() -> bool {
+    let cmd = crate::picker_override::command_line(&topbar_exe().to_string_lossy());
+    crate::picker_override::is_installed_all(&cmd, |p, n| winrust_common::reg::get_text(p, n))
+}
+
+/// Turns the file-picker override on or off. Relaunches this program elevated (Windows shows its own, visible UAC consent
+/// prompt — the only thing the user is asked to approve) so the registry write itself runs with administrator rights, even
+/// though an HKCU write would not strictly need them; waits for it to finish. true when the change was made.
+pub fn set_file_picker_override(on: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    run_elevated_visible(&exe, if on { "--file-picker-install" } else { "--file-picker-uninstall" })
+}
+
+/// Does the actual registry write/remove; called only from the elevated relaunch (see `set_file_picker_override` and
+/// `main.rs`'s `--file-picker-install`/`--file-picker-uninstall` handling). Not gated behind any Windows Security change.
+pub fn apply_file_picker_override(on: bool) -> bool {
+    let cmd = crate::picker_override::command_line(&topbar_exe().to_string_lossy());
+    if on {
+        crate::picker_override::install_all(&cmd, |p, n, v| winrust_common::reg::set_text(p, n, v), |p| winrust_common::reg::delete_key(p), tidy_clsid_key)
+    } else {
+        crate::picker_override::uninstall_all(|p| winrust_common::reg::delete_key(p), tidy_clsid_key)
+    }
+}
+
+/// Removes a per-user CLSID key only when nothing is left in it (no subkey, no default value): another program's entry stays.
+fn tidy_clsid_key(path: &str) {
+    if winrust_common::reg::subkeys(path).is_empty() && winrust_common::reg::get_text(path, "").is_none() {
+        winrust_common::reg::delete_key(path);
+    }
+}
+
+/// Like `run_elevated_hidden`, but shows Windows' own UAC prompt and the program's own window (no `SEE_MASK_FLAG_NO_UI`/`SW_HIDE`):
+/// used where the elevation itself is the disclosed consent step, not an invisible background action.
+fn run_elevated_visible(exe: &std::path::Path, args: &str) -> bool {
+    use windows_sys::Win32::{
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+        UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+    };
+    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(args));
+    // SAFETY: a zeroed structure with its size and NUL-terminated strings that outlive the call; the process handle is closed here.
+    unsafe {
+        let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
+        i.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        i.fMask = SEE_MASK_NOCLOSEPROCESS;
+        (i.lpVerb, i.lpFile, i.lpParameters, i.nShow) = (verb.as_ptr(), file.as_ptr(), params.as_ptr(), SW_SHOWNORMAL);
+        if ShellExecuteExW(&mut i) == 0 || i.hProcess.is_null() {
+            return false;
+        }
+        let mut code = 1u32;
+        let ended = WaitForSingleObject(i.hProcess, 60_000) == 0 && GetExitCodeProcess(i.hProcess, &mut code) != 0;
+        CloseHandle(i.hProcess);
+        ended && code == 0
+    }
+}
+
 /// Runs `exe` with administrator rights (Windows asks unless this window has them), without a window, and waits for it to end (a
 /// minute at most); true when it ran and ended with 0. A declined prompt is false, with no box of Windows about it.
 fn run_elevated_hidden(exe: &std::path::Path, args: &str) -> bool {
@@ -379,6 +440,7 @@ pub fn flag(f: &Flag) -> Option<bool> {
             let root = if *who == Who::Pc { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
             sys::string(root, &consent_key(*cap, who), "Value").map(|v| !v.eq_ignore_ascii_case("Deny"))
         }
+        Flag::FilePicker => Some(file_picker_installed()),
     }
 }
 
@@ -409,6 +471,8 @@ pub fn flag_set(f: &Flag, on: bool) -> bool {
             let root = if *who == Who::Pc { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
             set_string(root, &consent_key(*cap, who), "Value", if on { "Allow" } else { "Deny" })
         }
+        // declined/failed prompt: no error shown, the row reads the value again and the switch shows what is actually set
+        Flag::FilePicker => { set_file_picker_override(on); true }
     }
 }
 

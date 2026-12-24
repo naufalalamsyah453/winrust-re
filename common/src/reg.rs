@@ -45,6 +45,15 @@ pub fn set_dword(path: &str, name: &str, v: u32) -> bool {
     unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), REG_DWORD, b.as_ptr().cast(), 4) == 0 }
 }
 
+/// Writes a REG_SZ natively, creating the key when missing. true on success.
+pub fn set_text(path: &str, name: &str, v: &str) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = split(path) else { return false };
+    let b = w(v);
+    let bytes = b.len() * 2;
+    unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), REG_SZ, b.as_ptr().cast(), bytes as u32) == 0 }
+}
+
 /// Deletes a key with everything under it (the tests' temporary keys).
 pub fn delete_key(path: &str) {
     use windows_sys::Win32::System::Registry::RegDeleteTreeW;
