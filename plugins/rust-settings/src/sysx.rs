@@ -324,11 +324,6 @@ fn valid_id(id: &str) -> bool {
 /// Where the installer keeps WinRust's own settings for the whole PC.
 const WINRUST_UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinRust";
 
-/// `%ProgramFiles%\WinRust`, whether or not anything is installed there — the folder a user would add as a Windows Security
-/// exclusion if WinRust is flagged.
-pub fn winrust_folder() -> String {
-    std::env::var_os("ProgramFiles").map_or_else(|| r"C:\Program Files\WinRust".into(), |p| std::path::PathBuf::from(p).join("WinRust").display().to_string())
-}
 
 /// The installed WinRust.exe (the installer, which also takes `autoupdate on|off`), when it is there.
 fn winrust_exe() -> Option<std::path::PathBuf> {

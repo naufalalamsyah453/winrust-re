@@ -588,8 +588,6 @@ impl Settings {
                     }
                     Cmd::WuUninstall => o.open_link("shell:::{d450a8a1-9568-45c7-9c0e-b4f9fb4537bd}"),
                     Cmd::WuAdvanced => o.open_link("ms-settings:windowsupdate-options"),
-                    // opens Windows' own exclusions page; nothing is added or changed here, the user adds it there themselves
-                    Cmd::DefenderExclusions => o.open_link("windowsdefender://threatsettings"),
                     Cmd::NotifyMode(id, mode) => {
                         if !o.notify_set(&id, mode) {
                             self.say(denied(), cx);
