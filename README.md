@@ -57,7 +57,8 @@
 | v0.8.47 | Several files can be picked again: the picker waits for the dialog's file view before deciding. After a choice the original dialog stays out of sight until it closes (it only returns when it asks something, such as replacing a file). |
 | v0.8.48 | Settings → About has a row that opens Windows Security's own exclusions page, so you can add one yourself. WinRust never adds, reads or changes an exclusion itself. |
 | v0.8.49 | Fixed that row: the click did nothing (its link scheme was not allow-listed). Reworded it around WinRust specifically, and it now names the exact folder to add. |
-| Next | P3 and wider picker compatibility. Third-party notifications remain deferred. |
+| v0.8.50 | **Experimental, off by default:** a Settings switch ("WinRust file picker instead of the built-in one") that makes the WinRust picker answer the Open and Save dialogs of other applications through a per-user COM override (UAC prompt; nothing in Windows Security is touched). Not yet tried on a real desktop: if applications cannot open a file dialog after turning it on, turn the switch off in Settings. |
+| Next | Desktop checks of the COM file picker (events, customization), P3 and wider picker compatibility. Third-party notifications remain deferred. |
 
 ### Changes in v0.8.49
 
