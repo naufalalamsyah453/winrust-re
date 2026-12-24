@@ -712,11 +712,11 @@ fn computer_name_ex(kind: i32) -> String {
     if unsafe { GetComputerNameExW(kind, buf.as_mut_ptr(), &mut n) } == 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) }
 }
 
-/// WinRust's version as the bar's panel says it: the one the updater wrote when it last swapped files, else this release's.
+/// WinRust's version as the bar's panel says it: the newer of the one the updater wrote when it last swapped files and this release's.
 fn winrust_version() -> String {
     let file = std::env::var_os("ProgramFiles").map(|p| std::path::PathBuf::from(p).join(r"WinRust\version.txt"));
-    let release = include_str!("../../../Cargo.toml").lines().find_map(|l| l.strip_prefix("version = \"")?.split('"').next()).unwrap_or("0").to_string();
-    file.and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().trim_start_matches('v').to_string()).filter(|s| !s.is_empty()).unwrap_or(release)
+    let release = include_str!("../../../Cargo.toml").lines().find_map(|l| l.strip_prefix("version = \"")?.split('"').next()).unwrap_or("0");
+    winrust_common::version::shown(file.and_then(|f| std::fs::read_to_string(f).ok()).as_deref(), release)
 }
 
 pub fn about_info() -> AboutInfo {

@@ -61,7 +61,12 @@
 | v0.8.51 | Fixed the switch above: it pointed the registry override at `%ProgramFiles%\WinRust\topbar.exe`, which does not exist — the bar installs at `%ProgramFiles%\topbar\topbar.exe`. The override now points at the right file, so the running bar's COM server actually matches it. |
 | v0.8.52 | Removed the "Exclude the WinRust folder" row from About (opened Windows Security's exclusions page). |
 | v0.8.53 | **Experimental:** the file-picker switch now also registers a small in-process DLL (`winrust_dialog_shim.dll`, next to the bar) so applications that ask for the dialog in-process — not only through a separate process — get the WinRust picker. It hands the request to the running bar and falls back to Windows' own dialog whenever it cannot. Removing WinRust now also removes the switch's registry entries. Not yet tried on a real desktop. |
+| v0.8.54 | The version the bar's panel and Settings show is now the newer of the updater's `version.txt` and the build itself: installing a release by hand no longer leaves the old number on screen. |
 | Next | Desktop checks of the COM file picker (events, customization), P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.54
+
+The "Updates" row (bar panel) and About showed the version in `%ProgramFiles%\WinRust\version.txt`, which only the auto-updater writes. A release installed by hand put the new programs in and left the file behind, so the old number stayed on screen. The panels now show the newer of the file and their own build's release (`winrust_common::version::shown`, tested).
 
 ### Changes in v0.8.53
 
