@@ -17,7 +17,7 @@ pub fn key(path: &std::path::Path, layout: (i32, i32, i32, i32)) -> String {
 }
 
 /// Every monitor's rectangle, relative to the virtual screen's top-left (vx, vy).
-fn monitors(vx: i32, vy: i32) -> Vec<RECT> {
+pub(crate) fn monitors(vx: i32, vy: i32) -> Vec<RECT> {
     unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, lp: isize) -> i32 {
         unsafe { (*(lp as *mut Vec<RECT>)).push(*r) };
         1
@@ -52,6 +52,31 @@ pub fn load(file: &std::path::Path, vx: i32, vy: i32, cw: i32, ch: i32) -> isize
         SelectObject(sdc, o1); SelectObject(ddc, o2);
         DeleteDC(sdc); DeleteDC(ddc); ReleaseDC(std::ptr::null_mut(), screen); DeleteObject(src);
         dst as isize
+    }
+}
+
+/// A picture of the video wallpaper (top-down BGRA) drawn into `bmp`, a bitmap of the whole virtual screen (vx, vy, cw x ch): "fill" on
+/// each monitor on its own, like [`load`]. Few pixels move when the video is about the monitor's size, so that is the cheap copy;
+/// a mild reduction is smoothed (halftone); a big one (a 4K video on a 1080p monitor) is point-sampled, which costs a fraction.
+pub fn draw_frame(bmp: isize, f: &super::video::Frame, vx: i32, vy: i32, cw: i32, ch: i32) {
+    let mut bi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: f.w as i32, biHeight: -(f.h as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..unsafe { std::mem::zeroed() } };
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let ddc = CreateCompatibleDC(screen);
+        let old = SelectObject(ddc, bmp as _);
+        PatBlt(ddc, 0, 0, cw, ch, BLACKNESS);
+        let mut mons = monitors(vx, vy);
+        if mons.is_empty() { mons.push(RECT { left: 0, top: 0, right: cw, bottom: ch }); }
+        for m in mons {
+            let (mw, mh) = (m.right - m.left, m.bottom - m.top);
+            let (sx, sy, sw, sh) = fill_src(f.w as i32, f.h as i32, mw, mh);
+            SetStretchBltMode(ddc, if sw > mw && sw <= mw * 2 { HALFTONE } else { COLORONCOLOR });
+            StretchDIBits(ddc, m.left, m.top, mw, mh, sx, sy, sw, sh, f.bgra.as_ptr().cast(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        }
+        SelectObject(ddc, old);
+        DeleteDC(ddc);
+        ReleaseDC(std::ptr::null_mut(), screen);
     }
 }
 

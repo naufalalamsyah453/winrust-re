@@ -129,6 +129,33 @@ pub fn pick_wallpaper(owner: HWND) -> Result<bool, ()> {
     apply_wallpaper(&path).map(|_| true)
 }
 
+/// Asks for a video file with the system's dialog and makes it the video wallpaper, on. False: cancelled or nothing usable.
+pub fn pick_video(owner: HWND) -> bool {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+    let mut file = [0u16; 1024];
+    let filter: Vec<u16> = "Video\0*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm\0\0".encode_utf16().collect();
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file.as_mut_ptr();
+    ofn.nMaxFile = file.len() as u32;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return false;
+    }
+    let Some(n) = file.iter().position(|&c| c == 0) else { return false };
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&file[..n]));
+    if !path.is_file() {
+        return false;
+    }
+    let mut s = winrust_common::videowall::read();
+    s.path = Some(path);
+    s.on = true;
+    winrust_common::videowall::write(&s)
+}
+
 #[cfg(test)]
 mod wallpaper_tests {
     use super::*;

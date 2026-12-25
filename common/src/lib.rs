@@ -37,6 +37,7 @@ pub mod terminal;
 pub mod uninstall;
 pub mod update_progress;
 pub mod version;
+pub mod videowall;
 
 /// Console programs print the UI language, and Rust writes UTF-8: a console decodes those bytes with its output code page,
 /// which is 936 on a Chinese Windows, so every non-ASCII line would come out as noise. Switch this window's output code

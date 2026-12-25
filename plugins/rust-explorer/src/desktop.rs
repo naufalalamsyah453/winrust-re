@@ -7,7 +7,15 @@ thread_local! {
     /// The pictures laid out for the monitors lately (the file, its time and size, the layout; the bitmap), the newest last: going
     /// back to a desktop of the bar's own draws its picture at once.
     static WALLS: std::cell::RefCell<Vec<(String, isize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The video wallpaper, while one plays.
+    static VIDEO: std::cell::RefCell<Option<video::Player>> = const { std::cell::RefCell::new(None) };
+    /// The bitmap the video's pictures are drawn into (HBITMAP, w, h); the desktop paints it like any wallpaper.
+    static VIDEO_BMP: std::cell::Cell<(isize, i32, i32)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
+/// The decoder thread has a picture for the desktop.
+pub(crate) const WM_VIDEO_FRAME: u32 = WM_APP + 40;
+/// The timer that asks, once a second, whether the video is worth playing.
+pub(crate) const TIMER_VIDEO: usize = 8;
 /// How many laid-out pictures are kept (each is the size of every monitor together).
 const WALLS_KEPT: usize = 3;
 /// The virtual screen (every monitor): x, y, width, height. The desktop window covers it so each monitor gets its wallpaper.
@@ -25,6 +33,7 @@ pub(crate) fn place_desk_list(list: HWND) {
 /// the bar goes to one of its own desktops): that desktop's picture if the bar named one (`winrust_common::deskwall`), else the main
 /// background. A picture laid out lately is taken from `WALLS`; the oldest one beyond `WALLS_KEPT` is freed.
 pub(crate) fn reload_wall() {
+    if VIDEO.with_borrow(Option::is_some) { return; } // the video draws the wallpaper: its next picture is laid out for the monitors as they are
     let (vx, vy, cw, ch) = virt();
     let Some(path) = winrust_common::deskwall::read().or_else(wall::main_bmp) else {
         WALL.set((0, cw, ch));
@@ -49,6 +58,58 @@ pub(crate) fn reload_wall() {
         kept.last().map_or(0, |k| k.1)
     });
     WALL.set((bmp, cw, ch));
+}
+/// Settings changed the video wallpaper (or the desktop just started): the player is stopped and, when it is on and its file is
+/// there, started again. A desktop without a video goes back to its picture.
+pub(crate) fn video_reload(h: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{DeleteObject, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow};
+    let setting = winrust_common::videowall::read();
+    // stopping joins the thread: nothing of the old video is posted after this line
+    VIDEO.with_borrow_mut(|v| *v = None);
+    unsafe { KillTimer(h, TIMER_VIDEO) };
+    let Some(path) = setting.video() else {
+        let (bmp, ..) = VIDEO_BMP.replace((0, 0, 0));
+        if bmp != 0 {
+            reload_wall();
+            unsafe {
+                RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+                DeleteObject(bmp as _);
+            }
+        }
+        return;
+    };
+    let player = video::Player::start(path, setting.fps.value(), h, WM_VIDEO_FRAME);
+    VIDEO.with_borrow_mut(|v| *v = Some(player));
+    unsafe { SetTimer(h, TIMER_VIDEO, 1000, None) };
+    video_tick(h);
+}
+
+/// Every second: play only while somebody can see the desktop (`winrust_common::videowall::should_play`).
+pub(crate) fn video_tick(h: HWND) {
+    let env = video::env(h, desk::live());
+    let play = winrust_common::videowall::should_play(&env);
+    VIDEO.with_borrow(|v| if let Some(p) = v { p.set_paused(!play) });
+}
+
+/// A picture of the video is ready: it is laid out on the monitors and the desktop repaints.
+pub(crate) fn video_frame(h: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleBitmap, DeleteObject, GetDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, ReleaseDC, RedrawWindow};
+    let Some(frame) = VIDEO.with_borrow(|v| v.as_ref().and_then(video::Player::take)) else { return };
+    let (vx, vy, cw, ch) = virt();
+    let (mut bmp, bw, bh) = VIDEO_BMP.get();
+    unsafe {
+        if bmp == 0 || (bw, bh) != (cw, ch) {
+            if bmp != 0 { DeleteObject(bmp as _); }
+            let screen = GetDC(ptr::null_mut());
+            bmp = CreateCompatibleBitmap(screen, cw, ch) as isize;
+            ReleaseDC(ptr::null_mut(), screen);
+        }
+        if bmp == 0 { return; }
+        VIDEO_BMP.set((bmp, cw, ch));
+        wall::draw_frame(bmp, &frame, vx, vy, cw, ch);
+        WALL.set((bmp, cw, ch));
+        RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
 }
 /// The wallpaper changed (Settings, the Photo viewer): rs-shell, which owns the conversion, makes the new BMP off the UI
 /// thread (a second or two), then the window paints it (WM_WALL). Without rs-shell next to us nothing changes, as before.
@@ -338,6 +399,9 @@ mod view_tests {
 /// Wallpaper for the desktop window.
 pub(crate) mod wall;
 
+/// The video wallpaper: a decoder thread and the checks of when it is worth playing.
+pub(crate) mod video;
+
 /// The desktop's own logic: icons stay where the user puts them (positions saved per name), dropping one onto a folder
 /// icon moves it into the folder, and a host window for Wallpaper Engine (it draws behind the icons).
 pub(crate) mod desk;
@@ -383,6 +447,7 @@ pub(crate) unsafe fn setup_list(h: HWND, list: HWND, inst: HINSTANCE, fi: &mut S
                     // like explorer's desktop: wallpaper apps look for a SHELLDLL_DefView under Progman
                     CreateWindowExW(0, w("SHELLDLL_DefView").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
                     SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
+                    video_reload(h); // the built-in video wallpaper, if the user chose one
 }
 
 thread_local! {
