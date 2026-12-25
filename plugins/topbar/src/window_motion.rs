@@ -224,6 +224,56 @@ unsafe fn upload_pixels(w:i32,h:i32,pixels:&[u32],ctx:&ID3D11DeviceContext,surfa
     let ended=surface.EndDraw().is_ok();ctx.Flush();
     uploaded&&ended
 }
+#[link(name="user32")] unsafe extern "system"{fn PrintWindow(window:HWND,dc:HDC,flags:u32)->i32;}
+/// Where `rect` sits inside a picture of `base`, and whether it fits: the offset of its top-left corner.
+fn crop_origin(base:RECT,rect:RECT)->Option<(usize,usize)>{
+    if rect.left<base.left||rect.top<base.top||rect.right>base.right||rect.bottom>base.bottom{return None}
+    Some(((rect.left-base.left) as usize,(rect.top-base.top) as usize))
+}
+/// Copies the `w`x`h` block at (`ox`,`oy`) out of `src` (`sw` wide); None when it does not lie inside.
+fn crop(src:&[u32],sw:usize,ox:usize,oy:usize,w:usize,h:usize)->Option<Vec<u32>>{
+    if w==0||h==0||ox+w>sw||src.len()<sw*(oy+h){return None}
+    let mut out=Vec::with_capacity(w*h);
+    for y in 0..h{let at=(oy+y)*sw+ox;out.extend_from_slice(&src[at..at+w]);}
+    Some(out)
+}
+/// The window's own pixels, asked of the window itself (`PrintWindow`), not read off the screen: whatever lies over the window (another
+/// window, a tooltip, a menu) is not in them, so it does not freeze into the shrinking picture. `client_base` is the client area
+/// in screen coordinates for the bar's own self-drawn windows; any other window is printed whole and `rect` cut out of it. None when the
+/// window does not answer within 100 ms (the bar's thread must not wait for a hung program) or paints nothing into it.
+unsafe fn print_window(w:HWND,rect:RECT,client_base:Option<RECT>)->Option<Vec<u32>>{
+    let mut answer=0usize;
+    if SendMessageTimeoutW(w,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,100,&mut answer)==0{return None}
+    let(base,flags)=match client_base{
+        Some(c)=>(c,3u32), // PW_CLIENTONLY | PW_RENDERFULLCONTENT
+        None=>{let mut r:RECT=zeroed();if GetWindowRect(w,&mut r)==0{return None}(r,2u32)}
+    };
+    let(bw,bh)=bounds(base);
+    if bw<32||bh<32||bw>8192||bh>8192{return None}
+    let(ox,oy)=crop_origin(base,rect)?;
+    let(wd,ht)=bounds(rect);
+    let screen=GetDC(null_mut());
+    if screen.is_null(){return None}
+    let mem=CreateCompatibleDC(screen);
+    let mut info:BITMAPINFO=zeroed();
+    info.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>()as u32;
+    info.bmiHeader.biWidth=bw;info.bmiHeader.biHeight=-bh;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+    let mut bits=null_mut();
+    let dib=CreateDIBSection(screen,&info,DIB_RGB_COLORS,&mut bits,null_mut(),0);
+    let mut out=None;
+    if !mem.is_null()&&!dib.is_null()&&!bits.is_null(){
+        let old=SelectObject(mem,dib);
+        if PrintWindow(w,mem,flags)!=0{
+            let all=std::slice::from_raw_parts(bits as *const u32,(bw*bh) as usize);
+            out=crop(all,bw as usize,ox,oy,wd as usize,ht as usize);
+        }
+        SelectObject(mem,old);
+    }
+    if !dib.is_null(){DeleteObject(dib);}
+    if !mem.is_null(){DeleteDC(mem);}
+    ReleaseDC(null_mut(),screen);
+    out
+}
 unsafe fn capture(w:HWND)->Option<Picture>{
     if GetForegroundWindow()!=w||IsIconic(w)!=0{note("capture skipped: not visible foreground");return None}
     let mut affinity=0u32;if GetWindowDisplayAffinity(w,&mut affinity)!=0&&affinity!=0{return None}
@@ -238,7 +288,11 @@ unsafe fn capture(w:HWND)->Option<Picture>{
     // CAPTUREBLT includes composed/layered windows; the ordinary SRCCOPY
     // fallback used before could report success with only a black surface.
     let mut shot=winrust_ui::gfx::Surface::new();
-    let mut pixels=if shot.grab(rect.left,rect.top,wd,ht)&&usable_pixels(shot.pixels(),wd as usize,ht as usize){
+    // the window's own pixels first: a screen grab also takes whatever lies over the window and shrinks that along with it
+    let own=print_window(w,rect,own_client.then_some(orig)).filter(|p|usable_pixels(p,wd as usize,ht as usize));
+    let mut pixels=if let Some(p)=own{
+        note("capture: window pixels (PrintWindow)");p
+    }else if shot.grab(rect.left,rect.top,wd,ht)&&usable_pixels(shot.pixels(),wd as usize,ht as usize){
         note("capture: validated screen pixels");shot.pixels().to_vec()
     }else{
         let p=duplicate_pixels(rect,&ctx,&dev,&adapter)?;
@@ -417,6 +471,16 @@ mod tests{
         assert_eq!(previous_transition_policy(0,1),1);
         assert_eq!(previous_transition_policy(0,0),0);
         assert_eq!(previous_transition_policy(0x80070057u32 as i32,1),0);
+    }
+    #[test]fn the_window_is_cut_out_of_its_own_picture(){
+        let base=RECT{left:100,top:50,right:104,bottom:53}; // 4x3 picture of the whole window
+        let pic:Vec<u32>=(0..12).collect();
+        let rect=RECT{left:101,top:51,right:103,bottom:53}; // the visible frame inside it: 2x2 from (1,1)
+        assert_eq!(crop_origin(base,rect),Some((1,1)));
+        assert_eq!(crop(&pic,4,1,1,2,2),Some(vec![5,6,9,10]));
+        assert_eq!(crop_origin(base,RECT{left:99,top:50,right:103,bottom:53}),None,"a frame outside the picture is refused");
+        assert_eq!(crop(&pic,4,3,0,2,1),None,"a block past the right edge is refused");
+        assert_eq!(crop(&pic,4,0,2,4,2),None,"a block past the bottom is refused");
     }
     #[test]fn aspect_and_anchor_are_exact(){
         for (w,h) in [(1600,900),(400,1000),(1000,1000)]{

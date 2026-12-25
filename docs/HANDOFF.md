@@ -188,3 +188,11 @@ Batas / belum diverifikasi di Windows asli: aplikasi 32-bit (butuh DLL 32-bit + 
 ## Label versi basi di panel (24 Desember 2026)
 
 Laporan user: setelah mengunduh dan memasang 0.8.53 dengan tangan, baris "Updates" tetap "v0.8.50". Penyebab: `topbar/src/settings.rs::version()` dan `rust-settings/src/sysx.rs::winrust_version()` memilih `%ProgramFiles%\WinRust\version.txt` bila ada, dan file itu hanya ditulis updater otomatis (`update::check`); pemasangan manual tidak menyentuhnya. Diperbaiki: `winrust_common::version::shown(file, release)` mengambil yang lebih baru (dibandingkan sebagai angka). Binary yang terpasang tidak terpengaruh; ini hanya teks. Label baru benar mulai 0.8.54 (binary 0.8.53 masih memakai logika lama).
+
+## Animasi Start menu + perbaikan minimize (25 Desember 2026)
+
+Laporan user: animasi minimize/restore dari taskbar membekukan isi yang menimpa jendela (jendela lain di atasnya ikut mengecil). Penyebab (dari kode): `window_motion.rs::capture` mengambil tangkapan layar, jadi semua yang menutupi jendela ikut terpotret. Perbaikan: `print_window()` memakai `PrintWindow` (PW_RENDERFULLCONTENT; PW_CLIENTONLY untuk jendela klien-gambar-sendiri milik bar), dengan probe hang 100 ms lewat `SendMessageTimeoutW`; hasil kosong/hitam jatuh ke tangkapan lama lalu DXGI. Belum dicoba di desktop: aplikasi GPU/UWP tertentu bisa tetap mengembalikan gambar hitam (lalu jatuh ke jalur lama, yaitu perilaku lama).
+
+Start menu: `StartMotion {Zoom, Slide}` di `common/src/style.rs` (`start-motion.txt`, default Zoom, ikut `reset_all`), baris Seg "Start menu animation" di Settings (id 1080). Slide: panel naik dari tepi bawah (340 ms) dan turun saat tutup (240 ms) dengan opasitas penuh; veil yang memudar. Rumus offset diuji di `slide_tests`. Belum dicoba di desktop (jarak, kesan gerak, tabrakan dengan panel lain).
+
+Live wallpaper bawaan (decode Media Foundation, 15/24/30 fps, jeda saat tertutup/terkunci/hemat baterai) BELUM dikerjakan di rilis ini: butuh sesi sendiri dan tidak bisa diuji di sandbox Linux.

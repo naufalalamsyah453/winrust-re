@@ -53,12 +53,14 @@ impl Content for StartPanel {
 
     /// `veilIn`: the veil fades in over .2 s; what stands on it zooms in by itself (see `draw`).
     fn entry(&self) -> Entry {
-        Entry { from: Pose { opacity: 0.0, dx: 0.0, dy: 0.0, k: 1.0, clip: None }, dur: 200, ease: EASE, origin: Origin::Frac(0.5, 0.5) }
+        // sliding: the veil takes as long as the menu does, so it does not stand ready before what rides on it
+        let dur = if style::start_motion() == style::StartMotion::Slide { 300 } else { 200 };
+        Entry { from: Pose { opacity: 0.0, dx: 0.0, dy: 0.0, k: 1.0, clip: None }, dur, ease: EASE, origin: Origin::Frac(0.5, 0.5) }
     }
 
     /// `zoomOut`: gone in .16 s.
     fn exit(&self) -> Exit {
-        Exit { to: Pose { opacity: 0.0, dx: 0.0, dy: 0.0, k: 1.0, clip: None }, dur: 160, ease: EXIT, origin: Origin::Frac(0.5, 0.5) }
+        Exit { to: Pose { opacity: 0.0, dx: 0.0, dy: 0.0, k: 1.0, clip: None }, dur: style::start_motion().close_ms(), ease: EXIT, origin: Origin::Frac(0.5, 0.5) }
     }
 
     fn size(&mut self, _g: &mut Gfx) -> (f32, f32) {
@@ -164,12 +166,21 @@ impl Content for StartPanel {
         }
         self.fresh = false;
         let accent = Rgba::colorref(pal().accent);
-        // `zoomIn`: what stands on the veil comes from 1.045 to its size in .28 s; `zoomOut`: it goes to 1.035 in .16 s
-        let (dur, _) = anim::timing(style::anim(), 280, 0);
+        // `zoomIn`: what stands on the veil comes from 1.045 to its size in .28 s; `zoomOut`: it goes to 1.035 in .16 s.
+        // Slide: it rises from the bottom edge of the screen to its place in .34 s and sinks back in .24 s, at full opacity (the veil
+        // is what fades), so it reads as a surface that moves, not one that dissolves.
+        let motion = style::start_motion();
+        let (dur, _) = anim::timing(style::anim(), motion.open_ms(), 0);
         let e = if dur == 0 { 1.0 } else { SNAP.ease((f.age as f32 / dur as f32).min(1.0)) };
-        let out = if f.leaving > 0 { EXIT.ease((f.leaving as f32 / 160.0).min(1.0)) } else { 0.0 };
+        let out = if f.leaving > 0 { EXIT.ease((f.leaving as f32 / motion.close_ms() as f32).min(1.0)) } else { 0.0 };
         let a = self.lay.area;
-        c.faded(e * (1.0 - out), |c| c.transformed(a.cx(), a.cy(), 1.045 - 0.045 * e + 0.035 * out, 0.0, 0.0, |c| self.draw_body(c, f, accent)));
+        match motion {
+            style::StartMotion::Zoom => c.faded(e * (1.0 - out), |c| c.transformed(a.cx(), a.cy(), 1.045 - 0.045 * e + 0.035 * out, 0.0, 0.0, |c| self.draw_body(c, f, accent))),
+            style::StartMotion::Slide => {
+                let below = slide_offset(a.y, a.h, e, out);
+                c.transformed(a.cx(), a.cy(), 1.0, 0.0, below, |c| self.draw_body(c, f, accent));
+            }
+        }
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<i32> {
@@ -772,4 +783,30 @@ impl StartPanel {
 pub(super) fn open_str(what: &str) {
     // SAFETY: `open` hands the path to the shell.
     unsafe { crate::open(&crate::wide(what)) };
+}
+
+/// How far down (in px) the sliding menu stands: the whole way from `area_top` to the bottom of the screen at the start of the opening
+/// (`open` 0) and at the end of the closing (`out` 1), none at rest. `h` is the menu's area height.
+fn slide_offset(area_top: f32, h: f32, open: f32, out: f32) -> f32 {
+    let travel = area_top + h; // the area's top edge down to the bottom of the screen and past it
+    travel * ((1.0 - open) + out).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod slide_tests {
+    use super::slide_offset;
+
+    #[test]
+    fn rests_in_place_open_and_leaves_through_the_bottom() {
+        assert_eq!(slide_offset(40.0, 900.0, 1.0, 0.0), 0.0);
+        assert_eq!(slide_offset(40.0, 900.0, 0.0, 0.0), 940.0);
+        assert_eq!(slide_offset(40.0, 900.0, 1.0, 1.0), 940.0);
+        assert_eq!(slide_offset(40.0, 900.0, 1.0, 0.5), 470.0);
+    }
+
+    #[test]
+    fn never_overshoots() {
+        assert_eq!(slide_offset(40.0, 900.0, 1.2, 0.0), 0.0);
+        assert_eq!(slide_offset(40.0, 900.0, 0.0, 1.0), 940.0);
+    }
 }

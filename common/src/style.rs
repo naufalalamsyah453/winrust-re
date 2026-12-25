@@ -258,6 +258,54 @@ static ACCENT: Choice = Choice::new("accent.txt");
 static ALL_BARS: Choice = Choice::new("all-bars.txt");
 static APPS_ON: Choice = Choice::new("apps-on.txt");
 static OTHER_BARS: Choice = Choice::new("other-bars.txt");
+static START_MOTION: Choice = Choice::new("start-motion.txt");
+
+/// How the Start menu comes and goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StartMotion {
+    /// What it has always done: the veil fades and what stands on it zooms in a little.
+    #[default]
+    Zoom,
+    /// The menu slides up from the bottom of the screen, and back down when it closes.
+    Slide,
+}
+
+impl StartMotion {
+    pub const ALL: [StartMotion; 2] = [StartMotion::Zoom, StartMotion::Slide];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StartMotion::Zoom => "zoom",
+            StartMotion::Slide => "slide",
+        }
+    }
+    /// Unknown or empty text is `Zoom`.
+    pub fn parse(s: &str) -> StartMotion {
+        StartMotion::ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(s.trim())).unwrap_or_default()
+    }
+    /// How long the opening takes, in ms, before the interface-animation setting scales it.
+    pub fn open_ms(self) -> u32 {
+        match self {
+            StartMotion::Zoom => 280,
+            StartMotion::Slide => 340,
+        }
+    }
+    /// How long the closing takes, in ms.
+    pub fn close_ms(self) -> u32 {
+        match self {
+            StartMotion::Zoom => 160,
+            StartMotion::Slide => 240,
+        }
+    }
+}
+
+pub fn start_motion() -> StartMotion {
+    StartMotion::ALL[START_MOTION.get(|s| StartMotion::parse(s) as usize)]
+}
+
+pub fn set_start_motion(m: StartMotion) {
+    START_MOTION.set(m as usize, m.name());
+}
 
 /// A bar on every monitor, not just the primary one (on unless the file says `off`).
 pub fn bar_on_all_displays() -> bool {
@@ -368,6 +416,7 @@ pub fn reload() {
     ACCENT.forget();
     ANIM.forget();
     WINDOW_MOTION.forget();
+    START_MOTION.forget();
     MODE.forget();
 }
 
@@ -1106,6 +1155,7 @@ pub fn reset_all() {
     set_bar_size(1);
     set_app_icon(0);
     set_window_motion(WindowMotion::Off);
+    set_start_motion(StartMotion::Zoom);
     set_autohide(AutoHide::Off);
     set_align_left(false);
     set_start_left(false);

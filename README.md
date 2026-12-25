@@ -61,8 +61,14 @@
 | v0.8.51 | Fixed the switch above: it pointed the registry override at `%ProgramFiles%\WinRust\topbar.exe`, which does not exist — the bar installs at `%ProgramFiles%\topbar\topbar.exe`. The override now points at the right file, so the running bar's COM server actually matches it. |
 | v0.8.52 | Removed the "Exclude the WinRust folder" row from About (opened Windows Security's exclusions page). |
 | v0.8.53 | **Experimental:** the file-picker switch now also registers a small in-process DLL (`winrust_dialog_shim.dll`, next to the bar) so applications that ask for the dialog in-process — not only through a separate process — get the WinRust picker. It hands the request to the running bar and falls back to Windows' own dialog whenever it cannot. Removing WinRust now also removes the switch's registry entries. Not yet tried on a real desktop. |
+| v0.8.55 | Start menu animation option (Zoom / Slide up from the bottom and back down). Minimize / restore animation now draws the window itself (`PrintWindow`), so windows lying on top of it no longer get frozen into the shrinking picture. |
 | v0.8.54 | The version the bar's panel and Settings show is now the newer of the updater's `version.txt` and the build itself: installing a release by hand no longer leaves the old number on screen. |
 | Next | Desktop checks of the COM file picker (events, customization), P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.55
+
+- **Start menu animation** (Settings → Animations → "Start menu animation"): *Zoom* (default, unchanged) or *Slide up*: the menu rises from the bottom edge on open and sinks back on close. Respects the interface-animation setting (Off = no motion).
+- **Minimize / restore animation**: the window's picture is now taken with `PrintWindow` from the window itself, falling back to the previous screen grab only if that gives an empty picture. Other windows on top of it are no longer part of the shrinking image.
 
 ### Changes in v0.8.54
 

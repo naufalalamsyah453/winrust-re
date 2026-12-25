@@ -106,7 +106,7 @@ fn every_setting_of_the_old_pages_is_on_a_page() {
     assert_eq!(buttons.items.iter().filter(|it| (START_LAYOUT..START_LAYOUT + 2).contains(&it.id)).count(), 2);
     assert_eq!(on(Page::Widgets)[..5], [ISLAND, ISLAND_SHAPE, ISLAND_FOLD, BEHAVIOR + 8, BEHAVIOR + 9]); // the island; processor, memory; then the graph and the other monitors' tray
     assert_eq!((on(Page::Widgets).len(), on(Page::Widgets)[6]), (7, BEHAVIOR + 11));
-    assert_eq!(on(Page::Windows), [BEHAVIOR + 4, EDGE_SNAP, ASSIST, TILE_MODE, TILE_KEY, TILE, BEHAVIOR + 3, BEHAVIOR + 5, BEHAVIOR + 6, BEHAVIOR + 18, BEHAVIOR + 19, CAPTION_STYLE, ANIM, WINDOW_MOTION, TRANSFER_ENGINE]); // + 18: never combine, + 19: End process
+    assert_eq!(on(Page::Windows), [BEHAVIOR + 4, EDGE_SNAP, ASSIST, TILE_MODE, TILE_KEY, TILE, BEHAVIOR + 3, BEHAVIOR + 5, BEHAVIOR + 6, BEHAVIOR + 18, BEHAVIOR + 19, CAPTION_STYLE, ANIM, WINDOW_MOTION, START_MOTION, TRANSFER_ENGINE]); // + 18: never combine, + 19: End process
     assert_eq!(on(Page::Keys), [ALT_SPACE, 0, 0, BEHAVIOR + 7, EMOJI_KEY, EMOJI_CLICK, EMOJI_GIF, SHOT_COPY, SHOT_NOTIFY, REC_RES, REC_BITRATE, REC_INTERNAL, REC_NOTIFY]); // Ctrl+Shift+Esc and Win+V are the installer's
     assert_eq!(on(Page::System), [0,0,0,0,FILE_ASSIST]);
     assert_eq!(on(Page::Help), [OPEN_LOG, RESTART, GO_RESET]);
@@ -213,11 +213,25 @@ fn new_transfer_and_motion_settings_are_selectable_and_searchable() {
     let mut g = gfx();
     let mut p = panel(Page::Windows, 0);
     p.size(&mut g);
-    for (base,n) in [(WINDOW_MOTION,3),(TRANSFER_ENGINE,2)] {
+    for (base,n) in [(WINDOW_MOTION,3),(START_MOTION,2),(TRANSFER_ENGINE,2)] {
         assert_eq!(p.items.iter().filter(|it| (base..base+n).contains(&it.id)).count(), n as usize);
     }
     assert!(ids(&p.found("Minimize / restore animation")).contains(&WINDOW_MOTION));
     assert!(ids(&p.found("Copy engine")).contains(&TRANSFER_ENGINE));
+    assert!(ids(&p.found("Start menu animation")).contains(&START_MOTION));
+}
+
+#[test]
+fn the_start_menu_motion_is_named_parsed_and_timed() {
+    use winrust_common::style::StartMotion;
+    assert_eq!(StartMotion::ALL.map(StartMotion::name), ["zoom", "slide"]);
+    for m in StartMotion::ALL { assert_eq!(StartMotion::parse(m.name()), m); }
+    assert_eq!(StartMotion::parse(" SLIDE\n"), StartMotion::Slide);
+    assert_eq!(StartMotion::parse(""), StartMotion::Zoom, "an empty file means the old zoom");
+    assert_eq!(StartMotion::parse("fly"), StartMotion::Zoom);
+    // the slide takes a little longer than the zoom, and closes faster than it opens
+    assert!(StartMotion::Slide.open_ms() > StartMotion::Zoom.open_ms());
+    for m in StartMotion::ALL { assert!(m.close_ms() < m.open_ms()); }
 }
 
 #[test]
