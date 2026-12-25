@@ -1,0 +1,71 @@
+# Pictures for the introduction video: every WinRust window draws one frame of itself from demo data (see scripts/promo-shots.py).
+# Run by hand: gh workflow run promo-shots.yml --ref main
+# Result: the artifact `winrust-promo-shots` (winrust-promo-shots.zip). With `publish_branch` the zip and the PNG frames are also
+# pushed to the throwaway branch `promo-shots-output`, for anyone who cannot download artifacts. Nothing here is released.
+name: promo-shots
+on:
+  workflow_dispatch:
+    inputs:
+      publish_branch:
+        description: "Also push the zip and frames to the branch promo-shots-output"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  shots:
+    runs-on: windows-latest
+    permissions:
+      contents: write # only used by the optional last step
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            plugins/rust-search
+      - name: Build all (plugins, payload, installer)
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+      - name: Build the installer window example
+        run: cargo build --release -p plugin-launcher --example installer-ui
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Pillow
+        run: python -m pip install pillow
+      - name: Render the pictures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          python scripts\promo-shots.py --out promo-out --keep promo-out\frames 2>&1 | Tee-Object -FilePath promo.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # the log of a run is not always at hand: put the end of the output into an annotation too
+            $tail = (Get-Content promo.log -Tail 40) -join "`n"
+            $tail = $tail.Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+            Write-Host "::error title=promo-shots failed (exit $code)::$tail"
+            exit $code
+          }
+          Get-ChildItem promo-out -Recurse -File | ForEach-Object { "{0}  {1:N0} bytes" -f $_.FullName.Substring((Get-Location).Path.Length + 1), $_.Length }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winrust-promo-shots
+          path: promo-out/winrust-promo-shots.zip
+      - name: Publish to promo-shots-output (optional)
+        if: ${{ inputs.publish_branch }}
+        shell: pwsh
+        run: |
+          git config user.name "naufalalamsyah453"
+          git config user.email "naufalalamsyah453@gmail.com"
+          $out = Join-Path $env:RUNNER_TEMP "promo-branch"
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Copy-Item promo-out\winrust-promo-shots.zip $out
+          Copy-Item promo-out\frames\* $out -Recurse
+          Push-Location $out
+          git init -q -b promo-shots-output
+          git add -A
+          git commit -q -m "Promo shots from run ${{ github.run_id }}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" promo-shots-output
+          Pop-Location
