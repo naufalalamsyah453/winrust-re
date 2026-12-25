@@ -427,11 +427,6 @@ pub(crate) fn personal_rows() -> Vec<Group> {
     let o = os();
     vec![
         Group::new(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景")).note(o.wallpaper_name()).extra(Extra::Walls(wall_tiles())),
-        Group::new(t!("Видеообои", "Video wallpaper", ja: "動画の壁紙", pt: "Plano de fundo em vídeo", zh: "视频壁纸")).rows(vec![
-            Line::new(Row::Flag(t!("Видеообои на рабочем столе", "Video on the desktop", ja: "デスクトップで動画を再生", pt: "Vídeo na área de trabalho", zh: "在桌面上播放视频").into(), more::Flag::VideoWall)).key("video-wall").subtitle(t!("Останавливаются при полноэкранной программе, окне во весь экран, блокировке и экономии заряда", "Stops for a full-screen program, a maximized window, the lock screen and Battery Saver")),
-            Line::new(Row::Item(t!("Видеофайл", "Video file", ja: "動画ファイル", pt: "Arquivo de vídeo", zh: "视频文件").into(), match o.video_file() { v if v.is_empty() => t!("Не выбран", "None chosen").to_string(), v => v }, Cmd::VideoFile)).key("video-file").subtitle(t!("MP4, MKV, WebM… короткий ролик в цикле; аппаратное декодирование, если есть", "MP4, MKV, WebM… a short loop; decoded by the graphics card when it can")),
-            Line::new(Row::Cycle(more::opt_label(more::Opt::VideoFps).into(), String::new, Op::Opt(more::Opt::VideoFps))).key("video-fps"),
-        ]),
         Group::new(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观")).rows(vec![
             Line::new(toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题"), PERSONALIZE, "AppsUseLightTheme", 0, 1)).subtitle(t!("Это окно, файловый менеджер, диспетчер задач", "This window, the file manager, Task Manager")),
             Line::new(toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题"), PERSONALIZE, "SystemUsesLightTheme", 0, 1)).subtitle(t!("Панель, Пуск и уведомления", "The bar, Start and notifications")),
@@ -444,6 +439,11 @@ pub(crate) fn personal_rows() -> Vec<Group> {
             },
         ]),
         Group::new(t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言")).rows(vec![Line::new(Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言").into(), lang_text, Op::UiLang))]),
+        Group::new(t!("Видеообои", "Video wallpaper", ja: "動画の壁紙", pt: "Plano de fundo em vídeo", zh: "视频壁纸")).rows(vec![
+            Line::new(Row::Flag(t!("Видеообои на рабочем столе", "Video on the desktop", ja: "デスクトップで動画を再生", pt: "Vídeo na área de trabalho", zh: "在桌面上播放视频").into(), more::Flag::VideoWall)).key("video-wall").subtitle(t!("Останавливаются при полноэкранной программе, окне во весь экран, блокировке и экономии заряда", "Stops for a full-screen program, a maximized window, the lock screen and Battery Saver")),
+            Line::new(Row::Item(t!("Видеофайл", "Video file", ja: "動画ファイル", pt: "Arquivo de vídeo", zh: "视频文件").into(), match o.video_file() { v if v.is_empty() => t!("Не выбран", "None chosen").to_string(), v => v }, Cmd::VideoFile)).key("video-file").subtitle(t!("MP4, MKV, WebM… короткий ролик в цикле; аппаратное декодирование, если есть", "MP4, MKV, WebM… a short loop; decoded by the graphics card when it can")),
+            Line::new(Row::Cycle(more::opt_label(more::Opt::VideoFps).into(), String::new, Op::Opt(more::Opt::VideoFps))).key("video-fps"),
+        ]),
     ]
 }
 
