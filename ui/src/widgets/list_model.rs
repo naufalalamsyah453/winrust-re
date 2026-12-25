@@ -245,11 +245,19 @@ impl Columns {
     /// The edge between column `i` and the next moved by `dx`: left of the flex column it is the column's own width; right of it
     /// (or at it) the flex column gives and takes, so the edge follows the pointer by the next column giving way.
     pub fn resize_edge(&mut self, i: usize, dx: f32) {
-        if i < self.flex {
+        if i < self.flex || self.flex_pinned() && i != self.flex {
             self.resize(i, dx);
         } else {
             self.resize(i + 1, -dx);
         }
+    }
+    /// The flex column is held at its minimum (a narrow window): it cannot give or take, so an edge right of it would move by the
+    /// next column's width while it stood still under the pointer. Only known with `room`.
+    #[must_use]
+    pub fn flex_pinned(&self) -> bool {
+        let Some(fx) = self.cols.get(self.flex) else { return false };
+        let fixed: f32 = self.cols.iter().enumerate().filter(|(i, _)| *i != self.flex).map(|(_, c)| c.w).sum();
+        self.room > 0.0 && self.room - fixed <= fx.min
     }
     /// The pointer took hold of the grip on the right edge of column `i` at window x `x`.
     pub fn grip_down(&mut self, i: usize, x: f32) {
@@ -283,7 +291,8 @@ impl Columns {
             top = top.min(self.room - others - fx.min);
         }
         if let Some(c) = self.cols.get_mut(col) {
-            c.w = (c.w + dx).min(top).max(c.min);
+            // the limit stops growing; a column already past it (a narrow window) may still get narrower
+            c.w = (c.w + dx).min(top.max(c.w)).max(c.min);
         }
     }
     pub fn sort_by(&mut self, col: usize) {
@@ -414,6 +423,24 @@ mod tests {
         c.room = 3000.0;
         c.resize_edge(0, 5000.0);
         assert_eq!(c.cols[0].w, 900.0);
+    }
+
+    #[test]
+    fn edges_in_a_narrow_table_resize_the_column_left_of_them() {
+        let col = |w, min| Col { title: String::new(), w, min, align_right: false };
+        // Name (flex, 120 at least), Date 152, Type 128, Size 84 in a table 400 wide: Name is held at its minimum
+        let mut c = Columns::new(vec![col(0.0, 120.0), col(152.0, 90.0), col(128.0, 80.0), col(84.0, 60.0)]);
+        c.room = 400.0;
+        assert!(c.flex_pinned());
+        // the edge after Date moves left: Date itself gets narrower (not Type), and Name takes what it gave
+        c.resize_edge(1, -30.0);
+        assert_eq!((c.cols[1].w, c.cols[2].w), (122.0, 128.0));
+        assert!(c.flex_pinned(), "still narrower than Name's minimum, so still pinned");
+        // wide enough: the flex column gives and takes again, the next column changes
+        c.room = 900.0;
+        assert!(!c.flex_pinned());
+        c.resize_edge(1, 10.0);
+        assert_eq!((c.cols[1].w, c.cols[2].w), (122.0, 118.0));
     }
 
     #[test]
