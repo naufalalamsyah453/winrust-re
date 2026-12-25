@@ -175,6 +175,8 @@ pub enum Cmd {
     BtUnpair(String),
     BtScan,
     Wallpaper,
+    /// The video wallpaper's file: a click opens the file dialog.
+    VideoFile,
     /// A notifying app of the Notifications page: a click unfolds its three ways.
     NotifyApp(String),
     /// App id, way (0 banner, 1 only in the centre, 2 off).

@@ -496,6 +496,11 @@ fn draw_preview(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, d: &Dc<'_>) {
     c.ring(r, 12.0, 1.0, Rgba::white(0.08));
 }
 
+/// The paths of `assets/logo.svg` scaled from its 1254 units to the 24 of [`Canvas::glyph`].
+const LOGO_PANE_TOP: &str = "M6.239 6.01H10.22C10.718 6.01 11.1 6.411 11.1 6.89V10.947C11.1 11.426 10.718 11.809 10.239 11.809H6.086C5.435 11.809 4.9 11.273 4.9 10.622V7.311C4.9 6.584 5.512 6.01 6.239 6.01Z";
+const LOGO_PANE_BOTTOM: &str = "M6.048 12.565H10.239C10.718 12.565 11.12 12.957 11.12 13.435L11.1 17.684C11.1 18.163 10.718 18.555 10.22 18.555H6.239C5.512 18.555 4.919 17.99 4.919 17.244V13.703C4.919 13.072 5.416 12.565 6.048 12.565Z";
+const LOGO_R: &str = "M12.632 6H16.727C17.129 6 17.435 6.201 17.799 6.565L19.617 8.536C19.789 8.727 19.789 8.957 19.617 9.148L16.459 12.383L19.541 15.598C19.694 15.751 19.694 15.962 19.541 16.115L17.761 17.99C17.416 18.354 17.11 18.545 16.708 18.545H12.632C12.134 18.545 11.78 18.163 11.78 17.684V12.871H12.344C12.746 12.88 13.014 13.014 13.321 13.34L14.852 15.043C15.234 15.483 15.617 15.722 16.153 15.722H16.689V14.498H16.287C16.019 14.488 15.847 14.392 15.656 14.201L14.316 12.766C14.086 12.517 14.086 12.134 14.335 11.866L15.656 10.469C15.847 10.258 16.019 10.172 16.325 10.172H16.66V8.938H16.134C15.598 8.938 15.273 9.148 14.89 9.55L13.321 11.158C12.976 11.522 12.689 11.675 12.211 11.675H11.77V6.852C11.77 6.373 12.153 6 12.632 6Z";
+
 fn draw_hero(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, when: &str, d: &Dc<'_>) {
     c.fill(r, 18.0, Rgba::white(0.04));
     c.radial(r, 18.0, (r.x, r.y), (r.w * 1.2, r.h * 0.9), d.accent.fade(0.2), 0.6);
@@ -503,14 +508,15 @@ fn draw_hero(c: &mut Canvas<'_>, f: &mut Frame<'_>, r: Rect, when: &str, d: &Dc<
     // the logo tile
     let logo = Rect::new(r.x + 18.0, r.y + 20.0, 56.0, 56.0);
     c.outside(logo, 16.0, |c| c.shadow(logo, 16.0, 8.0, 20.0, Rgba::css(0, 0, 0, 0.35)));
-    c.gradient(logo, 16.0, Rgba::css(35, 37, 46, 1.0), Rgba::css(23, 24, 30, 1.0));
+    // the owner's logo (assets/logo.svg, 1254 units drawn into a 24 unit square): navy tile, two teal panes, the pale R
+    c.gradient(logo, 16.0, Rgba::css(1, 8, 86, 1.0), Rgba::css(1, 31, 219, 1.0));
     c.ring(logo, 16.0, 1.0, Rgba::white(0.08));
-    let (lx, ly) = (logo.cx() - 12.0 * 32.0 / 24.0, logo.cy() - 12.0 * 32.0 / 24.0);
-    let k = 32.0 / 24.0;
-    for (i, (sx, sy)) in [(2.0, 2.0), (2.0, 13.0)].into_iter().enumerate() {
-        c.fill(Rect::new(lx + sx * k, ly + sy * k, 9.0 * k, 9.0 * k), 2.2 * k, d.accent.fade(if i == 0 { 1.0 } else { 0.7 }));
+    let at = (logo.cx(), logo.cy());
+    let size = logo.w * 1254.0 / 1179.0; // the tile of the svg covers 1179 of its 1254 units
+    for d in [LOGO_PANE_TOP, LOGO_PANE_BOTTOM] {
+        c.glyph(d, at, size, Rgba::css(6, 249, 206, 1.0));
     }
-    c.icon("M14.5 4.5h3.2a3.2 3.2 0 0 1 0 6.4h-3.2zM14.5 10.9l5.4 9.6M14.5 4.5v16", (logo.cx(), logo.cy()), 32.0, 2.2, INK, 0.0);
+    c.glyph(LOGO_R, at, size, Rgba::css(186, 249, 211, 1.0));
     c.text("WinRust REfork", Rect::new(r.x + 88.0, r.y + 26.5, 150.0, 15.0), SMALL, SOFT, Align::Start);
     c.text(&d.version, Rect::new(r.x + 88.0, r.y + 45.5, 150.0, 24.0), Font::new(24.0, 600).tracking(-0.02).tabular(), INK, Align::Start);
     // the status chip

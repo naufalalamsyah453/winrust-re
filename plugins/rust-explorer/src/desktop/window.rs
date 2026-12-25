@@ -477,6 +477,10 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
             InvalidateRect(h, ptr::null(), 1);
             return 0;
         }
+        if m == winrust_common::videowall::msg() {
+            video_reload(h); // Settings turned the video wallpaper on or off, or changed its file or rate
+            return 0;
+        }
         if m == winrust_common::deskwall::msg() {
             // the bar went to one of its own desktops (or changed one's picture): draw what it named, or the main background
             use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow};
@@ -499,6 +503,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 // the bar may run elevated, we do not: what its menu for files chose must not be dropped (UIPI)
                 ChangeWindowMessageFilterEx(h, winrust_common::filemenu::act_msg(), MSGFLT_ALLOW, ptr::null_mut());
                 ChangeWindowMessageFilterEx(h, winrust_common::deskwall::msg(), MSGFLT_ALLOW, ptr::null_mut()); // the bar's desktops' pictures
+                ChangeWindowMessageFilterEx(h, winrust_common::videowall::msg(), MSGFLT_ALLOW, ptr::null_mut()); // Settings' video wallpaper
                 let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | LVS_ICON | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | LVS_NOSCROLL, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
                 put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
                 let mut fi: SHFILEINFOW = std::mem::zeroed();
@@ -729,11 +734,13 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 if tick.is_multiple_of(15) { desk_changed(h); }
                 0
             }
+            WM_VIDEO_FRAME => { video_frame(h); 0 }
+            WM_TIMER if wp == TIMER_VIDEO => { video_tick(h); 0 }
             WM_BIN => { bin_known(); 0 }
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE => { power::ask(); 0 }
-            WM_DESTROY => { DESK_WATCH.set(Vec::new()); desktop::stop_resident(); PostQuitMessage(0); 0 }
+            WM_DESTROY => { VIDEO.with_borrow_mut(|v| *v = None); DESK_WATCH.set(Vec::new()); desktop::stop_resident(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }

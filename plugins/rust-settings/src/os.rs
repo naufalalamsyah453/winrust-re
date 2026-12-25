@@ -217,6 +217,10 @@ pub trait Os {
     /// Starts Defender's quick scan off the window's thread; `done` says it ended.
     fn quick_scan(&self, done: Ping);
     fn open_security(&self);
+    /// The video wallpaper's file name for the row's value (empty: none chosen).
+    fn video_file(&self) -> String { String::new() }
+    /// Asks for a video file and makes it the video wallpaper (and turns it on); false when nothing was chosen.
+    fn video_pick(&self, _owner: isize) -> bool { false }
     fn administration(&self) -> bool { false }
     fn fonts(&self) -> bool { false }
     fn layouts(&self) -> Vec<Layout>;
@@ -666,6 +670,12 @@ impl Os for Live {
     }
     fn open_security(&self) {
         sysx::open_security();
+    }
+    fn video_file(&self) -> String {
+        sysx::video_file()
+    }
+    fn video_pick(&self, owner: isize) -> bool {
+        sys::pick_video(hw(owner))
     }
     fn layouts(&self) -> Vec<Layout> {
         sysx::layouts()

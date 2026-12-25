@@ -541,6 +541,9 @@ pub unsafe fn spawn_workerw(h: HWND) {
     WORKERW.set(ww as isize);
 }
 
+/// A live wallpaper of another program is showing through the icon list.
+pub fn live() -> bool { LIVE.get() }
+
 /// Every couple of seconds: a wallpaper window inside WorkerW = live mode on, none = back to the picture.
 pub unsafe fn check_live(list: HWND) {
     let ww = WORKERW.get() as HWND;
