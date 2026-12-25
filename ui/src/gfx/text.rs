@@ -64,9 +64,15 @@ impl Font {
 static INTER: &[u8] = include_bytes!("../../fonts/InterVariable.ttf");
 const INTER_FAMILY: &str = "Inter Variable";
 
-/// Android's emoji, built in: the emoji of Unicode 15.1 from Noto Color Emoji (SIL OFL 1.1, `fonts/NotoColorEmoji-LICENSE.txt`), without
-/// the skin-tone variants. Text set in this family (see [`Font::family`]) is drawn with it, in colour.
-static EMOJI: &[u8] = include_bytes!("../../fonts/NotoColorEmoji.ttf");
+/// Android's emoji: Noto Color Emoji (SIL OFL 1.1) without the skin-tone variants, 4.4 MB. It is NOT built into this crate: every program
+/// of the shell links it, and one copy each made the installer three times as large. The program that draws emoji (the bar's picker)
+/// hands it over with [`set_emoji_font`] before its first window; the others draw emoji with the system's own font.
+static EMOJI: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+
+/// Gives the font data for text set in [`EMOJI_FAMILY`]; call it once, before the first window is made.
+pub fn set_emoji_font(data: &'static [u8]) {
+    let _ = EMOJI.set(data);
+}
 /// The family name of the built-in emoji font.
 pub const EMOJI_FAMILY: &str = "Noto Color Emoji";
 
@@ -231,7 +237,8 @@ pub(super) fn emoji(dw: &IDWriteFactory) -> Option<IDWriteFontCollection2> {
         let f6 = dw.cast::<IDWriteFactory6>().ok()?;
         let loader = f6.CreateInMemoryFontFileLoader().ok()?;
         f6.RegisterFontFileLoader(&loader).ok()?;
-        let file = loader.CreateInMemoryFontFileReference(&f6, EMOJI.as_ptr().cast(), EMOJI.len() as u32, None::<&IUnknown>).ok()?;
+        let data = EMOJI.get().copied().filter(|d| !d.is_empty())?;
+        let file = loader.CreateInMemoryFontFileReference(&f6, data.as_ptr().cast(), data.len() as u32, None::<&IUnknown>).ok()?;
         let builder = f6.CreateFontSetBuilder().ok()?;
         let from_memory: &IDWriteFontSetBuilder1 = &builder;
         from_memory.AddFontFile(&file).ok()?;
@@ -362,6 +369,7 @@ mod emoji_font_tests {
     fn the_built_in_emoji_font_loads_and_names_its_family() {
         // SAFETY: a DirectWrite factory of this test's own.
         unsafe {
+            set_emoji_font(include_bytes!("../../../plugins/topbar/fonts/NotoColorEmoji.ttf"));
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
             let Some(coll) = emoji(&dw) else {
                 assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "the CI runner loads fonts from memory");

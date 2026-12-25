@@ -221,6 +221,8 @@ pub trait Os {
     fn video_file(&self) -> String { String::new() }
     /// Asks for a video file and makes it the video wallpaper (and turns it on); false when nothing was chosen.
     fn video_pick(&self, _owner: isize) -> bool { false }
+    /// Opens the trimmer and preview for the chosen video wallpaper (its own window); false when it could not start.
+    fn video_trim(&self) -> bool { false }
     fn administration(&self) -> bool { false }
     fn fonts(&self) -> bool { false }
     fn layouts(&self) -> Vec<Layout>;
@@ -676,6 +678,11 @@ impl Os for Live {
     }
     fn video_pick(&self, owner: isize) -> bool {
         sys::pick_video(hw(owner))
+    }
+    fn video_trim(&self) -> bool {
+        let Some(pf) = std::env::var_os("ProgramFiles") else { return false };
+        let exe = std::path::PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe");
+        exe.is_file() && winrust_common::proc::spawn_as_user(&exe, &["--wallpaper-video".into()]).is_ok()
     }
     fn layouts(&self) -> Vec<Layout> {
         sysx::layouts()

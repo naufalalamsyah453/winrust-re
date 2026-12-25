@@ -57,6 +57,7 @@
 | v0.8.47 | Several files can be picked again: the picker waits for the dialog's file view before deciding. After a choice the original dialog stays out of sight until it closes (it only returns when it asks something, such as replacing a file). |
 | v0.8.48 | Settings → About has a row that opens Windows Security's own exclusions page, so you can add one yourself. WinRust never adds, reads or changes an exclusion itself. |
 | v0.8.49 | Fixed that row: the click did nothing (its link scheme was not allow-listed). Reworded it around WinRust specifically, and it now names the exact folder to add. |
+| v0.8.60 | Installer back to its old size (the emoji font was copied into every program since v0.8.43; now only the top bar carries it). Video wallpaper: trim and preview window, errors shown and logged. "Open in folder" also covers the `explore` verb. |
 | v0.8.59 | "Open with" window redone: a short list of apps (name and path), Browse…, Enter / double click to open, and a switch "Always use this app for .ext files" (kept in WinRust only; Windows' file associations are not touched). |
 | v0.8.58 | Built-in video wallpaper (Settings → Personalization): a short loop decoded by the graphics card, 15 / 24 / 30 pictures a second, paused when a full-screen program or maximized window covers the desktop, the PC is locked or Battery Saver is on. |
 | v0.8.57 | The Updates card in Settings draws the WinRust REfork logo of the README (navy tile, teal panes, pale R) instead of the old blue squares with an R. |
@@ -68,6 +69,12 @@
 | v0.8.55 | Start menu animation option (Zoom / Slide up from the bottom and back down). Minimize / restore animation now draws the window itself (`PrintWindow`), so windows lying on top of it no longer get frozen into the shrinking picture. |
 | v0.8.54 | The version the bar's panel and Settings show is now the newer of the updater's `version.txt` and the build itself: installing a release by hand no longer leaves the old number on screen. |
 | Next | Desktop checks of the COM file picker (events, customization), P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.60
+
+- **Installer size.** `WinRust.exe` grew from about 30 MB to about 107 MB at v0.8.43: the 4.4 MB colour emoji font was embedded in the shared UI crate, so each of the ~16 programs that use it carried its own copy, and the installer carries all of them. The font now lives in the top bar only (`plugins/topbar/fonts`); other programs use the system "Segoe UI Emoji" font for emoji.
+- **Video wallpaper.** New "Trim and preview" window (opens after choosing a file, or from Settings): a picture, a timeline with start and end handles, Preview/Pause, Whole video, Save. Only the chosen part loops. A video that cannot be decoded now says why in that window and in `%LOCALAPPDATA%\WinRust\video-wallpaper.log`.
+- **Open in folder.** The folder handler now also covers the `explore` verb of Directory, Folder and Drive, and `update` rewrites the verbs when the folder handler is WinRust's. Programs that start `explorer.exe /select,…` themselves still reach Windows Explorer.
 
 ### Changes in v0.8.59
 

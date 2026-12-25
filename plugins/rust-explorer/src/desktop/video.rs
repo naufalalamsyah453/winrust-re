@@ -52,10 +52,11 @@ pub struct Player {
 
 impl Player {
     /// Starts decoding `path`, delivering at most `fps` pictures a second to the window `hwnd` as the message `msg`.
-    pub fn start(path: &std::path::Path, fps: u32, hwnd: HWND, msg: u32) -> Player {
+    /// `start_ms` and `end_ms` (0: the end) are the part of the video that loops.
+    pub fn start(path: &std::path::Path, fps: u32, hwnd: HWND, msg: u32, start_ms: u64, end_ms: u64) -> Player {
         let shared = Arc::new(Shared { stop: AtomicBool::new(false), pause: AtomicBool::new(false), posted: AtomicBool::new(false), frame: Mutex::new(None), hwnd: hwnd as isize, msg });
         let (sh, p) = (shared.clone(), path.to_path_buf());
-        let thread = std::thread::Builder::new().name("video-wallpaper".into()).spawn(move || run(&sh, &p, fps.clamp(1, 60))).ok();
+        let thread = std::thread::Builder::new().name("video-wallpaper".into()).spawn(move || run(&sh, &p, fps.clamp(1, 60), ms_to_100ns(start_ms), ms_to_100ns(end_ms))).ok();
         Player { shared, thread }
     }
 
@@ -110,10 +111,15 @@ pub fn env(own: HWND, other_live: bool) -> Env {
     }
 }
 
+/// Milliseconds as Media Foundation's 100 ns units.
+fn ms_to_100ns(ms: u64) -> i64 {
+    i64::try_from(ms.saturating_mul(10_000)).unwrap_or(i64::MAX)
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // the thread
 
-fn run(sh: &Shared, path: &std::path::Path, fps: u32) {
+fn run(sh: &Shared, path: &std::path::Path, fps: u32, start: i64, end: i64) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     // SAFETY: plain calls for this thread; every MFStartup is balanced below.
     unsafe {
@@ -125,10 +131,17 @@ fn run(sh: &Shared, path: &std::path::Path, fps: u32) {
     }
     // hardware first; software when the reader does not open or never gives a picture
     for hardware in [true, false] {
-        let Some(mut src) = Source::open(path, hardware) else { continue };
-        if play(sh, &mut src, fps) == Ended::Stopped {
+        let mut src = match Source::open(path, hardware) {
+            Ok(s) => s,
+            Err(e) => {
+                winrust_common::videowall::log(&format!("{} ({}): {e}", path.display(), if hardware { "hardware" } else { "software" }));
+                continue;
+            }
+        };
+        if play(sh, &mut src, fps, start, end) == Ended::Stopped {
             break;
         }
+        winrust_common::videowall::log(&format!("{} ({}): no picture could be read", path.display(), if hardware { "hardware" } else { "software" }));
     }
     // SAFETY: balances the MFStartup above.
     unsafe {
@@ -155,33 +168,37 @@ struct Source {
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 impl Source {
-    fn open(path: &std::path::Path, hardware: bool) -> Option<Source> {
+    /// Opens `path`; the error says which step failed (it goes to the log and to the trimmer's window).
+    fn open(path: &std::path::Path, hardware: bool) -> Result<Source, String> {
+        fn step<T>(what: &str, r: windows::core::Result<T>) -> Result<T, String> {
+            r.map_err(|e| format!("{what}: {e}"))
+        }
         let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
         // SAFETY: COM objects made here, every pointer is to a local that outlives its call.
         unsafe {
             let mut attrs = None;
-            MFCreateAttributes(&mut attrs, 4).ok()?;
-            let attrs = attrs?;
+            step("attributes", MFCreateAttributes(&mut attrs, 4))?;
+            let attrs = attrs.ok_or("attributes: none")?;
             let mut device = None;
             if hardware {
-                let (dev, manager) = d3d_manager()?;
-                attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager).ok()?;
-                attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).ok()?;
-                attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).ok()?;
+                let (dev, manager) = d3d_manager().ok_or("no Direct3D 11 video device")?;
+                step("device manager", attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager))?;
+                step("hardware transforms", attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1))?;
+                step("video processing", attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1))?;
                 device = Some((dev, manager));
             } else {
-                attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).ok()?;
+                step("video processing", attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1))?;
             }
-            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs).ok()?;
+            let reader = step("open the file", MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs))?;
             let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false); // no sound
-            let ty = MFCreateMediaType().ok()?;
-            ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
-            ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
-            reader.SetCurrentMediaType(VIDEO, None, &ty).ok()?;
-            reader.SetStreamSelection(VIDEO, true).ok()?;
+            let ty = step("media type", MFCreateMediaType())?;
+            step("media type", ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video))?;
+            step("media type", ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32))?;
+            step("convert to RGB (no decoder for this video?)", reader.SetCurrentMediaType(VIDEO, None, &ty))?;
+            step("select the video", reader.SetStreamSelection(VIDEO, true))?;
             let mut s = Source { reader, w: 0, h: 0, stride: 0, _device: device };
-            s.refresh()?;
-            Some(s)
+            s.refresh().ok_or("the picture size is not known")?;
+            Ok(s)
         }
     }
 
@@ -201,14 +218,26 @@ impl Source {
         Some(())
     }
 
-    fn rewind(&self) {
-        // SAFETY: a VT_I8 time of 0 is the start; the variant lives through the call.
+    /// Goes to `at` (100 ns units).
+    fn seek(&self, at: i64) {
+        // SAFETY: a VT_I8 time; the variant lives through the call.
         unsafe {
             let mut pos = PROPVARIANT::default();
             let inner = &mut *pos.Anonymous.Anonymous;
             inner.vt = VT_I8;
-            inner.Anonymous.hVal = 0;
+            inner.Anonymous.hVal = at.max(0);
             let _ = self.reader.SetCurrentPosition(&GUID::zeroed(), &pos);
+        }
+    }
+
+    /// The video's length in milliseconds, 0 when it is not known.
+    fn duration_ms(&self) -> u64 {
+        // SAFETY: reads a presentation attribute into a local variant.
+        unsafe {
+            self.reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .ok()
+                .map_or(0, |v| u64::try_from(v.Anonymous.Anonymous.Anonymous.uhVal).unwrap_or(0) / 10_000)
         }
     }
 }
@@ -229,12 +258,15 @@ fn d3d_manager() -> Option<(ID3D11Device, IMFDXGIDeviceManager)> {
     }
 }
 
-fn play(sh: &Shared, src: &mut Source, fps: u32) -> Ended {
+fn play(sh: &Shared, src: &mut Source, fps: u32, start: i64, end: i64) -> Ended {
     let interval = Duration::from_micros(1_000_000 / u64::from(fps));
     let (mut clock, mut clock_ts) = (Instant::now(), None::<i64>);
     let mut last_sent: Option<Instant> = None;
     let mut got_any = false;
     let mut misses = 0;
+    if start > 0 {
+        src.seek(start);
+    }
     loop {
         if sh.stop.load(Ordering::Relaxed) {
             return Ended::Stopped;
@@ -254,7 +286,7 @@ fn play(sh: &Shared, src: &mut Source, fps: u32) -> Ended {
             if !got_any {
                 return Ended::Failed;
             }
-            src.rewind();
+            src.seek(start);
             clock_ts = None;
             continue;
         }
@@ -268,6 +300,12 @@ fn play(sh: &Shared, src: &mut Source, fps: u32) -> Ended {
             }
             continue;
         };
+        // the loop's end (the trimmed part): back to its start
+        if end > 0 && at >= end {
+            src.seek(start);
+            clock_ts = None;
+            continue;
+        }
         // keep the video's own pace: a picture is shown when its time stamp comes up on a clock started at the first one
         let base = *clock_ts.get_or_insert_with(|| {
             clock = Instant::now();
@@ -351,4 +389,58 @@ fn copy(sample: &IMFSample, src: &Source) -> Option<Frame> {
         }
     }
     Some(Frame { w: src.w, h: src.h, bgra })
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the trimmer's window: a picture at a time, on the caller's thread (software decoding: a preview needs no GPU)
+
+/// An open video for the trimmer window.
+pub struct Preview {
+    src: Source,
+    pub duration_ms: u64,
+}
+
+impl Preview {
+    /// Opens `path`; the error is a short English line naming the step that failed.
+    pub fn open(path: &std::path::Path) -> Result<Preview, String> {
+        // SAFETY: COM and Media Foundation for this thread; both are counted, so another user of them is not disturbed, and they stay up
+        // for the life of the window (the process ends with it).
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED); // an apartment that is already set up is fine
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("Media Foundation: {e}"))?;
+        }
+        let src = Source::open(path, false)?;
+        let duration_ms = src.duration_ms();
+        Ok(Preview { src, duration_ms })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.src.w, self.src.h)
+    }
+
+    /// The picture at `ms` (the first one at or after it), with the time it really has.
+    pub fn at(&mut self, ms: u64) -> Option<(u64, Frame)> {
+        self.src.seek(ms_to_100ns(ms));
+        self.next()
+    }
+
+    /// The next picture and its time in milliseconds; None at the end of the video or when it cannot be read.
+    pub fn next(&mut self) -> Option<(u64, Frame)> {
+        for _ in 0..50 {
+            let (mut flags, mut at, mut sample) = (0u32, 0i64, None);
+            // SAFETY: out-parameters are locals.
+            unsafe { self.src.reader.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut at), Some(&mut sample)).ok()? };
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return None;
+            }
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                self.src.refresh()?;
+            }
+            if let Some(sample) = sample {
+                let frame = copy(&sample, &self.src)?;
+                return Some((u64::try_from(at).unwrap_or(0) / 10_000, frame));
+            }
+        }
+        None
+    }
 }

@@ -56,6 +56,9 @@ pub struct Setting {
     pub on: bool,
     pub fps: Fps,
     pub path: Option<PathBuf>,
+    /// The part of the video that loops, in milliseconds: from `start_ms` to `end_ms`; an `end_ms` of 0 is the end of the video.
+    pub start_ms: u64,
+    pub end_ms: u64,
 }
 
 impl Setting {
@@ -70,6 +73,8 @@ impl Setting {
                 "on" => s.on = v == "1",
                 "fps" => s.fps = Fps::parse(v),
                 "path" if !v.is_empty() => s.path = Some(PathBuf::from(v)),
+                "start" => s.start_ms = v.parse().unwrap_or(0),
+                "end" => s.end_ms = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -78,7 +83,7 @@ impl Setting {
 
     #[must_use]
     pub fn text(&self) -> String {
-        format!("on={}\r\nfps={}\r\npath={}\r\n", u8::from(self.on), self.fps.value(), self.path.as_deref().map_or(String::new(), |p| p.display().to_string()))
+        format!("on={}\r\nfps={}\r\npath={}\r\nstart={}\r\nend={}\r\n", u8::from(self.on), self.fps.value(), self.path.as_deref().map_or(String::new(), |p| p.display().to_string()), self.start_ms, self.end_ms)
     }
 
     /// What the player is to play now: the file, when the wallpaper is on and the file is there.
@@ -86,6 +91,14 @@ impl Setting {
     pub fn video(&self) -> Option<&Path> {
         self.path.as_deref().filter(|p| self.on && p.is_file())
     }
+}
+
+/// A line in `%LOCALAPPDATA%\WinRust\video-wallpaper.log` (kept under 64 KB: the old half is dropped): why a video did not play.
+pub fn log(line: &str) {
+    let p = file().with_extension("log");
+    let old = std::fs::read_to_string(&p).unwrap_or_default();
+    let keep = if old.len() > 64 * 1024 { old.get(old.len() / 2..).unwrap_or("") } else { old.as_str() };
+    let _ = std::fs::write(&p, format!("{keep}{line}\r\n"));
 }
 
 #[must_use]
@@ -141,10 +154,11 @@ mod tests {
 
     #[test]
     fn the_setting_round_trips_and_odd_input_is_the_default() {
-        let s = Setting { on: true, fps: Fps::F30, path: Some(PathBuf::from(r"C:\Videos\loop.mp4")) };
+        let s = Setting { on: true, fps: Fps::F30, path: Some(PathBuf::from(r"C:\Videos\loop.mp4")), start_ms: 1500, end_ms: 9000 };
         assert_eq!(Setting::parse(&s.text()), s);
         assert_eq!(Setting::parse(""), Setting::default());
         assert_eq!(Setting::parse("fps=60\r\nnonsense\r\non=yes"), Setting::default(), "60 is not an option, `yes` is not 1");
+        assert_eq!((Setting::parse("start=2500\r\nend=oops").start_ms, Setting::parse("start=2500\r\nend=oops").end_ms), (2500, 0));
         assert_eq!(Setting::parse("path=C:\\a=b.mp4").path, Some(PathBuf::from("C:\\a=b.mp4")), "only the first = splits");
     }
 
@@ -157,7 +171,7 @@ mod tests {
 
     #[test]
     fn a_video_plays_only_when_on_and_there() {
-        let mut s = Setting { on: true, fps: Fps::F24, path: Some(std::env::temp_dir().join("winrust-no-such-video.mp4")) };
+        let mut s = Setting { on: true, path: Some(std::env::temp_dir().join("winrust-no-such-video.mp4")), ..Setting::default() };
         assert!(s.video().is_none(), "the file is not there");
         let f = std::env::temp_dir().join("winrust-videowall-test.mp4");
         std::fs::write(&f, [0u8; 4]).unwrap();

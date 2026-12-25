@@ -304,6 +304,10 @@ fn from_self(work: &Path) -> Result<String, String> {
             }
         }
     }
+    // folders go to rust-explorer for the verbs a newer version added (`explore`): written once more, nothing changes where they are there
+    if let Err(e) = crate::install::explorer::rx_folder_verbs_update() {
+        errs.push(format!("folder verbs: {e}"));
+    }
     let msg = if done.is_empty() { String::new() } else { tf!("{own}: обновлено {}", "{own}: updated {}", ja: "{own}: {} を更新しました", pt: "{own}: atualizado {}", zh: "{own}：已更新 {}", done.join(", ")) };
     if errs.is_empty() {
         let _ = fs::write(home().join("plugins.txt"), own); // failed files are retried on the next run
