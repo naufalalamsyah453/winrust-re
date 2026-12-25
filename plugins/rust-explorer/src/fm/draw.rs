@@ -570,6 +570,7 @@ impl Fm {
         }
         let list_area = if self.view == View::List {
             let head = Rect::new(area.x, area.y, area.w, HEAD_H);
+            self.cols.room = head.w - 28.0;
             columns(c, f, ID_COLS, head, &self.cols, 14.0);
             Rect::new(area.x, area.y + HEAD_H, area.w, area.h - HEAD_H)
         } else {
