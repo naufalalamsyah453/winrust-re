@@ -212,6 +212,14 @@ pub(crate) fn open_file(h: HWND, p: PathBuf, done: u32) {
         },
         None => p,
     };
+    // an app the user chose in "Open with" > "Always use this app" (WinRust's own list; Windows' associations are not touched)
+    if let Some(exe) = p.extension().and_then(|e| e.to_str()).and_then(winrust_common::openwith::get) {
+        // the normal session token, even if the file manager runs elevated
+        if winrust_common::proc::spawn_as_user(&exe, &[p.to_string_lossy().into_owned()]).is_ok() {
+            told(h as isize, done, asked, 33);
+            return;
+        }
+    }
     // not installed: the shell's own default, as for any other file
     if let Some(exe) = viewer_for(&p).and_then(tool) {
         let _ = std::process::Command::new(exe).arg(&p).spawn();
