@@ -57,6 +57,7 @@
 | v0.8.47 | Several files can be picked again: the picker waits for the dialog's file view before deciding. After a choice the original dialog stays out of sight until it closes (it only returns when it asks something, such as replacing a file). |
 | v0.8.48 | Settings → About has a row that opens Windows Security's own exclusions page, so you can add one yourself. WinRust never adds, reads or changes an exclusion itself. |
 | v0.8.49 | Fixed that row: the click did nothing (its link scheme was not allow-listed). Reworded it around WinRust specifically, and it now names the exact folder to add. |
+| v0.8.59 | "Open with" window redone: a short list of apps (name and path), Browse…, Enter / double click to open, and a switch "Always use this app for .ext files" (kept in WinRust only; Windows' file associations are not touched). |
 | v0.8.58 | Built-in video wallpaper (Settings → Personalization): a short loop decoded by the graphics card, 15 / 24 / 30 pictures a second, paused when a full-screen program or maximized window covers the desktop, the PC is locked or Battery Saver is on. |
 | v0.8.57 | The Updates card in Settings draws the WinRust REfork logo of the README (navy tile, teal panes, pale R) instead of the old blue squares with an R. |
 | v0.8.56 | File manager: dragging a column edge in a narrow window now resizes the column left of the edge instead of its neighbour. |
@@ -67,6 +68,11 @@
 | v0.8.55 | Start menu animation option (Zoom / Slide up from the bottom and back down). Minimize / restore animation now draws the window itself (`PrintWindow`), so windows lying on top of it no longer get frozen into the shrinking picture. |
 | v0.8.54 | The version the bar's panel and Settings show is now the newer of the updater's `version.txt` and the build itself: installing a release by hand no longer leaves the old number on screen. |
 | Next | Desktop checks of the COM file picker (events, customization), P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.59
+
+- **Open with / Choose another app**: no more path field and paging. One list of apps (name, with its path under it; wheel and arrow keys scroll), the one used before is selected first, double click or Enter opens. **Browse…** adds a program that is not on the list.
+- **Always use this app for .ext files**: a switch under the list. It is WinRust's own choice (`%LOCALAPPDATA%\WinRust\open-with.txt`) and is used when a file is opened from the file manager or the desktop. Windows' file associations are not changed (they are guarded by Windows and a shell program should not rewrite them). Opening with the switch off clears an earlier choice for that kind of file.
 
 ### Changes in v0.8.58
 

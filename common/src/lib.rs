@@ -12,6 +12,7 @@ use std::{
 pub mod crash;
 pub mod deskmenu;
 pub mod deskwall;
+pub mod openwith;
 pub mod desktop;
 pub mod disk;
 pub mod eco;
