@@ -228,3 +228,13 @@ Open in folder: `src/install/explorer.rs` kini menulis verb `explore` (Directory
 Video wallpaper: `Setting` punya `start_ms`/`end_ms` (0 = sampai akhir); `video.rs` mencari ke start dan mengulang saat waktu sampel mencapai end; `Source::open` mengembalikan `Result<_, String>` dengan langkah yang gagal, dicatat ke `video-wallpaper.log` (`videowall::log`). Jendela baru `plugins/rust-explorer/src/videotrim.rs` (`rust-explorer.exe --wallpaper-video`): gambar, timeline dengan handle start/end, Preview/Pause, Whole video, Save; error decode tampil di jendela. Settings: baris "Trim and preview" (`Cmd::VideoTrim`) dan jendela otomatis terbuka setelah memilih video.
 
 BELUM dicoba di desktop (sandbox Linux, hanya `cargo check`). Yang perlu dilihat: apakah video terpilih tampil di preview atau error apa yang muncul (log berisi langkah dan HRESULT), kecepatan scrub di timeline (seek software), serta apakah gambar tidak terbalik.
+
+## AutoPlay untuk drive removable, video wallpaper dihapus (26 Desember 2026)
+
+Permintaan user: drive removable apa pun langsung terbuka di WinRust Explorer, tidak lewat pop-up AutoPlay / jendela Explorer bawaan; fitur live wallpaper dihapus.
+
+AutoPlay: `src/install/explorer.rs::rx_autoplay` menulis (HKCU, hanya user yang masuk) handler `WinRustOpenFolder` di `...\Explorer\AutoplayHandlers\Handlers` (`InvokeProgID=WinRust.AutoplayFolder`, verb `open` menjalankan `rust-explorer.exe "%1"`), mendaftarkannya di `EventHandlers\<event>` dan memilihnya di `UserChosenExecuteHandlers\<event>` untuk `AUTOPLAY_EVENTS` (Mixed/Unknown content, musik, video, gambar, storage). Pilihan lama disimpan sekali di `HKCU\Software\WinRust\AutoplayBackup` dan dikembalikan saat uninstall (`rx_autoplay_remove`). Dipanggil dari `rx_install` dan dari hook update (`rx_folder_verbs_update`). Tidak menyentuh Defender atau asosiasi file.
+
+BELUM dicoba di Windows asli, dan nama event AutoPlay ditulis dari ingatan format registri Windows (nama yang tidak dikenal tidak berbahaya, hanya tidak berefek). Kalau pop-up AutoPlay masih muncul untuk jenis drive tertentu, lihat nama event di `HKLM\...\AutoplayHandlers\EventHandlers` dan tambahkan ke `AUTOPLAY_EVENTS`. Perangkat MTP/PTP (ponsel, kamera) tidak ditangani. Drive yang punya `autorun.inf` memakai event lain.
+
+Video wallpaper: `common/src/videowall.rs`, `rust-explorer/src/desktop/video.rs`, `videotrim.rs`, `wall::draw_frame`, pesan dan timer di desktop, grup "Video wallpaper" di Settings (`Flag::VideoWall`, `Opt::VideoFps`, `Cmd::VideoFile/VideoTrim`) dihapus; fitur Media Foundation/Direct3D di `plugins/rust-explorer/Cargo.toml` dikembalikan seperti sebelum v0.8.58. Deteksi program live wallpaper pihak ketiga (`desk::live`, timer 7) tetap ada.

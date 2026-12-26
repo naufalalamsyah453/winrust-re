@@ -57,6 +57,7 @@
 | v0.8.47 | Several files can be picked again: the picker waits for the dialog's file view before deciding. After a choice the original dialog stays out of sight until it closes (it only returns when it asks something, such as replacing a file). |
 | v0.8.48 | Settings → About has a row that opens Windows Security's own exclusions page, so you can add one yourself. WinRust never adds, reads or changes an exclusion itself. |
 | v0.8.49 | Fixed that row: the click did nothing (its link scheme was not allow-listed). Reworded it around WinRust specifically, and it now names the exact folder to add. |
+| v0.8.61 | Removable drives open straight in WinRust Explorer (AutoPlay action of the signed-in user); the built-in video wallpaper is removed. |
 | v0.8.60 | Installer back to its old size (the emoji font was copied into every program since v0.8.43; now only the top bar carries it). Video wallpaper: trim and preview window, errors shown and logged. "Open in folder" also covers the `explore` verb. |
 | v0.8.59 | "Open with" window redone: a short list of apps (name and path), Browse…, Enter / double click to open, and a switch "Always use this app for .ext files" (kept in WinRust only; Windows' file associations are not touched). |
 | v0.8.58 | Built-in video wallpaper (Settings → Personalization): a short loop decoded by the graphics card, 15 / 24 / 30 pictures a second, paused when a full-screen program or maximized window covers the desktop, the PC is locked or Battery Saver is on. |
@@ -69,6 +70,11 @@
 | v0.8.55 | Start menu animation option (Zoom / Slide up from the bottom and back down). Minimize / restore animation now draws the window itself (`PrintWindow`), so windows lying on top of it no longer get frozen into the shrinking picture. |
 | v0.8.54 | The version the bar's panel and Settings show is now the newer of the updater's `version.txt` and the build itself: installing a release by hand no longer leaves the old number on screen. |
 | Next | Desktop checks of the COM file picker (events, customization), P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.61
+
+- **Removable drives.** WinRust registers its own AutoPlay action for the signed-in user ("Open folder in WinRust Explorer") and chooses it for the events of a drive that was just plugged in, so a USB drive or card opens in WinRust Explorer at once, with no AutoPlay pop-up and no Windows Explorer window. What was chosen before is kept and put back on uninstall. `update all` applies it to an existing install. Phones and cameras that use MTP/PTP are not covered.
+- **Video wallpaper removed.** The built-in video wallpaper, its trimmer and its Settings group are gone (v0.8.58–v0.8.60). Wallpaper pictures and the detection of third-party live-wallpaper programs are unchanged; the old `video-wallpaper.txt` and `.log` in `%LOCALAPPDATA%\WinRust` are no longer used and can be deleted.
 
 ### Changes in v0.8.60
 
@@ -83,7 +89,6 @@
 
 ### Changes in v0.8.58
 
-- **Video wallpaper** (Settings → Personalization → Video wallpaper): choose a video file (MP4, MKV, WebM…), switch it on, pick 15, 24 or 30 pictures a second. It plays as a loop on the WinRust desktop, without sound.
   - Decoding runs on the graphics card's decoder when there is one (Media Foundation with a Direct3D 11 device); a PC without a usable decoder falls back to software decoding by itself.
   - It costs nothing while nobody can see it: it pauses for a full-screen program, a maximized window in front, the lock screen and Battery Saver, and while a live wallpaper of another program (Lively, Wallpaper Engine) is showing.
   - The reading thread runs below normal priority and only the chosen number of pictures a second reaches the desktop. A short, small loop (1080p, a few seconds) is the lightest choice.

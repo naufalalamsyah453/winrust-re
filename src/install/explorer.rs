@@ -28,6 +28,16 @@ pub(crate) const RX_FOLDERS: [&str; 6] = [
     r"HKCU\Software\Classes\Directory\shell\explore", r"HKCU\Software\Classes\Folder\shell\explore", r"HKCU\Software\Classes\Drive\shell\explore",
 ];
 
+const AUTOPLAY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers";
+const AUTOPLAY_BAK: &str = r"HKCU\Software\WinRust\AutoplayBackup";
+const AUTOPLAY_NAME: &str = "WinRustOpenFolder";
+const AUTOPLAY_CLASS: &str = r"HKCU\Software\Classes\WinRust.AutoplayFolder";
+/// What a drive that was just plugged in is for, as Windows' AutoPlay names it. For each of these the chosen action is ours, so a
+/// removable drive opens in rust-explorer at once and the AutoPlay pop-up (or Windows Explorer's own window) does not appear.
+pub(crate) const AUTOPLAY_EVENTS: [&str; 6] = [
+    "MixedContentOnArrival", "UnknownContentOnArrival", "PlayMusicFilesOnArrival", "PlayVideoFilesOnArrival", "ShowPicturesOnArrival", "StorageOnArrival",
+];
+
 // The original DWORDs are saved in the installer's HKLM state key before changing them.
 const RX_SVCS: [(&str, u32); 5] = [("PcaSvc", 4), ("InventorySvc", 4), ("lfsvc", 4), ("cbdhsvc", 4), ("DoSvc", 3)];
 const SPLIT_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control";
@@ -172,6 +182,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
         // while it is set, Windows ignores the command and uses Explorer's built-in handler.
         // Another file manager's verbs (Directory Opus, Total Commander) are exported first, once, and imported back on uninstall.
         rx_folder_verbs(&fm)?;
+        soft("AutoPlay for removable drives was not set", rx_autoplay(&fm));
         // A logon task starts the overlay right at sign-in; Explorer runs the Run key only after its own startup delay (~20 s of
         // plain Windows on screen). Limited run level: the shell side must never run elevated. Fallback: the Run key.
         let task = format!("{} Register-ScheduledTask -TaskName rs-overlay -Force -Action (New-ScheduledTaskAction -Execute '{}' -Argument '--overlay') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -Priority 4 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null", task_user(), sh.display());
@@ -224,11 +235,66 @@ pub(crate) fn rx_folder_verbs(fm: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The text of the value `name` under `key` (REG_SZ), None when it is not there.
+fn reg_text(key: &str, name: &str) -> Option<String> {
+    let o = out("reg", &["query", key, "/v", name]).ok()?;
+    let line = o.lines().find(|l| l.trim_start().starts_with(name))?;
+    let (_, v) = line.split_once("REG_SZ")?;
+    Some(v.trim().to_string())
+}
+
+/// WinRust Explorer as the AutoPlay action for removable drives: a handler of our own ("Open folder in WinRust Explorer", running
+/// `rust-explorer.exe <drive>`) and it chosen for each of [`AUTOPLAY_EVENTS`]. What the user had chosen before is kept once
+/// (`AUTOPLAY_BAK`) and put back on uninstall. Only the signed-in user's keys are written; AutoPlay stays as Windows has it otherwise.
+pub(crate) fn rx_autoplay(fm: &Path) -> Result<(), String> {
+    let exe = fm.display().to_string();
+    let cmd = format!(r"{AUTOPLAY_CLASS}\shell\open\command");
+    run("reg", &["add", &cmd, "/ve", "/t", "REG_SZ", "/d", &format!("\"{exe}\" \"%1\""), "/f"])?;
+    let h = format!(r"{AUTOPLAY}\Handlers\{AUTOPLAY_NAME}");
+    for (n, v) in [
+        ("Action", "Open folder in WinRust Explorer"),
+        ("Provider", "WinRust"),
+        ("InvokeProgID", "WinRust.AutoplayFolder"),
+        ("InvokeVerb", "open"),
+        ("DefaultIcon", &format!("{exe},0")),
+    ] {
+        run("reg", &["add", &h, "/v", n, "/t", "REG_SZ", "/d", v, "/f"])?;
+    }
+    for ev in AUTOPLAY_EVENTS {
+        let chosen = format!(r"{AUTOPLAY}\UserChosenExecuteHandlers");
+        let before = reg_text(&chosen, ev);
+        if before.as_deref() != Some(AUTOPLAY_NAME) && reg_text(AUTOPLAY_BAK, ev).is_none() {
+            // "-" stands for "nothing was chosen"
+            run("reg", &["add", AUTOPLAY_BAK, "/v", ev, "/t", "REG_SZ", "/d", before.as_deref().unwrap_or("-"), "/f"])?;
+        }
+        run("reg", &["add", &format!(r"{AUTOPLAY}\EventHandlers\{ev}"), "/v", AUTOPLAY_NAME, "/t", "REG_SZ", "/d", "", "/f"])?;
+        run("reg", &["add", &chosen, "/v", ev, "/t", "REG_SZ", "/d", AUTOPLAY_NAME, "/f"])?;
+    }
+    Ok(())
+}
+
+/// Uninstall: the AutoPlay choices that were ours go back to what they were; our handler and class are removed.
+fn rx_autoplay_remove() {
+    let chosen = format!(r"{AUTOPLAY}\UserChosenExecuteHandlers");
+    for ev in AUTOPLAY_EVENTS {
+        if reg_text(&chosen, ev).as_deref() == Some(AUTOPLAY_NAME) {
+            match reg_text(AUTOPLAY_BAK, ev).as_deref() {
+                Some(old) if old != "-" => { let _ = run("reg", &["add", &chosen, "/v", ev, "/t", "REG_SZ", "/d", old, "/f"]); }
+                _ => { let _ = run("reg", &["delete", &chosen, "/v", ev, "/f"]); }
+            }
+        }
+        let _ = run("reg", &["delete", &format!(r"{AUTOPLAY}\EventHandlers\{ev}"), "/v", AUTOPLAY_NAME, "/f"]);
+    }
+    let _ = run("reg", &["delete", &format!(r"{AUTOPLAY}\Handlers\{AUTOPLAY_NAME}"), "/f"]);
+    let _ = run("reg", &["delete", AUTOPLAY_CLASS, "/f"]);
+    let _ = run("reg", &["delete", AUTOPLAY_BAK, "/f"]);
+}
+
 /// After an update: the verbs a newer version added, for an install whose folders already go to rust-explorer.
 pub(crate) fn rx_folder_verbs_update() -> Result<(), String> {
     let fm = rx_dir().join("rust-explorer.exe");
     let open = out("reg", &["query", &format!(r"{}\command", RX_FOLDERS[0]), "/ve"]);
-    if fm.is_file() && is_our_folder_handler(open) { rx_folder_verbs(&fm) } else { Ok(()) }
+    if fm.is_file() && is_our_folder_handler(open) { rx_folder_verbs(&fm).and_then(|()| rx_autoplay(&fm)) } else { Ok(()) }
 }
 
 fn is_our_folder_handler(query: Result<String, String>) -> bool {
@@ -244,6 +310,7 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
     let _ = run("schtasks", &["/delete", "/tn", "rs-overlay", "/f"]);
     let _ = run("reg", &["delete", RX_SWITCH, "/f"]);
+    rx_autoplay_remove();
     let mut failed = Vec::new();
     for (i, k) in RX_FOLDERS.iter().enumerate() {
         let ours = is_our_folder_handler(out("reg", &["query", &format!(r"{k}\command"), "/ve"]));
@@ -283,7 +350,16 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
 
 #[cfg(test)]
 mod folder_tests {
-    use super::is_our_folder_handler;
+    use super::{AUTOPLAY_EVENTS, is_our_folder_handler};
+
+    #[test]
+    fn autoplay_events_are_unique_and_named_as_windows_names_them() {
+        let mut v = AUTOPLAY_EVENTS.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        assert_eq!(v.len(), AUTOPLAY_EVENTS.len());
+        assert!(AUTOPLAY_EVENTS.iter().all(|e| e.ends_with("OnArrival")));
+    }
 
     #[test]
     fn only_our_handler_is_removed() {
