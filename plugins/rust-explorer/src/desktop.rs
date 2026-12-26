@@ -78,7 +78,7 @@ pub(crate) fn video_reload(h: HWND) {
         }
         return;
     };
-    let player = video::Player::start(path, setting.fps.value(), h, WM_VIDEO_FRAME);
+    let player = video::Player::start(path, setting.fps.value(), h, WM_VIDEO_FRAME, setting.start_ms, setting.end_ms);
     VIDEO.with_borrow_mut(|v| *v = Some(player));
     unsafe { SetTimer(h, TIMER_VIDEO, 1000, None) };
     video_tick(h);

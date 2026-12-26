@@ -888,6 +888,8 @@ fn wicon(ic: HICON) -> windows::Win32::UI::WindowsAndMessaging::HICON {
 
 fn main() {
     winrust_common::crash::install("topbar"); // a panic leaves its message in %LOCALAPPDATA%\WinRust\crash.log before the abort
+    // the emoji picker's font (4.4 MB, SIL OFL: fonts/NotoColorEmoji-LICENSE.txt) lives in this exe only, not in every program of the shell
+    winrust_ui::gfx::set_emoji_font(include_bytes!("../fonts/NotoColorEmoji.ttf"));
     run();
     quit(0);
 }

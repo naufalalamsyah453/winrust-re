@@ -21,7 +21,12 @@ pub(crate) fn rx_dir() -> PathBuf {
 pub(crate) const RX_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-explorer";
 pub(crate) const WINLOGON_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
 pub(crate) const RX_SWITCH: &str = r"HKCU\Software\rs-shell";
-pub(crate) const RX_FOLDERS: [&str; 3] = [r"HKCU\Software\Classes\Directory\shell\open", r"HKCU\Software\Classes\Folder\shell\open", r"HKCU\Software\Classes\Drive\shell\open"];
+/// The verbs that open a folder or a drive: `open` (a double click, `ShellExecute(path)`, Win+R) and `explore` (`ShellExecute("explore", path)`,
+/// which "Open in Explorer" of other programs often asks for by name and which Windows answers with its own `explorer.exe /e,...`).
+pub(crate) const RX_FOLDERS: [&str; 6] = [
+    r"HKCU\Software\Classes\Directory\shell\open", r"HKCU\Software\Classes\Folder\shell\open", r"HKCU\Software\Classes\Drive\shell\open",
+    r"HKCU\Software\Classes\Directory\shell\explore", r"HKCU\Software\Classes\Folder\shell\explore", r"HKCU\Software\Classes\Drive\shell\explore",
+];
 
 // The original DWORDs are saved in the installer's HKLM state key before changing them.
 const RX_SVCS: [(&str, u32); 5] = [("PcaSvc", 4), ("InventorySvc", 4), ("lfsvc", 4), ("cbdhsvc", 4), ("DoSvc", 3)];
@@ -166,17 +171,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
         // folders and drives opened by other programs, the desktop, Win+R: rust-explorer. DelegateExecute is emptied on purpose:
         // while it is set, Windows ignores the command and uses Explorer's built-in handler.
         // Another file manager's verbs (Directory Opus, Total Commander) are exported first, once, and imported back on uninstall.
-        for (i, k) in RX_FOLDERS.iter().enumerate() {
-            let (bak, ours) = (rx_folders_bak(i), out("reg", &["query", &format!(r"{k}\command"), "/ve"]).is_ok_and(|c| c.to_lowercase().contains("rust-explorer")));
-            if !bak.is_file() && !ours && run("reg", &["query", k]).is_ok() {
-                run("reg", &["export", k, &bak.display().to_string(), "/y"])?;
-            }
-        }
-        for k in RX_FOLDERS {
-            let c = format!(r"{k}\command");
-            run("reg", &["add", &c, "/ve", "/t", "REG_SZ", "/d", &format!("\"{}\" \"%1\"", fm.display()), "/f"])?;
-            run("reg", &["add", &c, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f"])?;
-        }
+        rx_folder_verbs(&fm)?;
         // A logon task starts the overlay right at sign-in; Explorer runs the Run key only after its own startup delay (~20 s of
         // plain Windows on screen). Limited run level: the shell side must never run elevated. Fallback: the Run key.
         let task = format!("{} Register-ScheduledTask -TaskName rs-overlay -Force -Action (New-ScheduledTaskAction -Execute '{}' -Argument '--overlay') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -Priority 4 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null", task_user(), sh.display());
@@ -208,6 +203,32 @@ pub(crate) fn rx_install() -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+/// Points every verb of [`RX_FOLDERS`] at `fm`: another file manager's verbs (Directory Opus, Total Commander) are exported first, once,
+/// and imported back on uninstall. Safe to run again: a verb that is already ours is left as it is, so an update brings the verbs that
+/// a newer version added.
+pub(crate) fn rx_folder_verbs(fm: &Path) -> Result<(), String> {
+    for (i, k) in RX_FOLDERS.iter().enumerate() {
+        let (bak, ours) = (rx_folders_bak(i), out("reg", &["query", &format!(r"{k}\command"), "/ve"]).is_ok_and(|c| is_our_folder_handler(Ok(c))));
+        if !bak.is_file() && !ours && run("reg", &["query", k]).is_ok() {
+            run("reg", &["export", k, &bak.display().to_string(), "/y"])?;
+        }
+    }
+    for k in RX_FOLDERS {
+        let c = format!(r"{k}\command");
+        run("reg", &["add", &c, "/ve", "/t", "REG_SZ", "/d", &format!("\"{}\" \"%1\"", fm.display()), "/f"])?;
+        // DelegateExecute is emptied on purpose: while it is set, Windows ignores the command and uses Explorer's built-in handler.
+        run("reg", &["add", &c, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f"])?;
+    }
+    Ok(())
+}
+
+/// After an update: the verbs a newer version added, for an install whose folders already go to rust-explorer.
+pub(crate) fn rx_folder_verbs_update() -> Result<(), String> {
+    let fm = rx_dir().join("rust-explorer.exe");
+    let open = out("reg", &["query", &format!(r"{}\command", RX_FOLDERS[0]), "/ve"]);
+    if fm.is_file() && is_our_folder_handler(open) { rx_folder_verbs(&fm) } else { Ok(()) }
 }
 
 fn is_our_folder_handler(query: Result<String, String>) -> bool {

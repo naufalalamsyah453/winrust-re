@@ -571,6 +571,12 @@ impl Settings {
                         if o.video_pick(self.hwnd) {
                             self.say(t!("Видеообои выбраны", "Video wallpaper chosen"), cx);
                             self.read_page();
+                            o.video_trim(); // the trimmer shows the picture, or why the video cannot be played
+                        }
+                    }
+                    Cmd::VideoTrim => {
+                        if !o.video_trim() {
+                            self.say(t!("Не удалось открыть окно обрезки (нужен WinRust Explorer)", "Could not open the trimmer (it needs WinRust Explorer)"), cx);
                         }
                     }
                     Cmd::EmptyBin => {
@@ -954,7 +960,7 @@ impl Settings {
             (Row::Slider(..), P_MUTE) => line.mute.map_or(Do::Nothing, |(op, _)| Do::Op(op)),
             (Row::Item(_, _, Cmd::BtUnpair(_) | Cmd::NotifyApp(_)), P_BODY) => Do::Toggle,
             (Row::Item(_, _, Cmd::NotifyApp(id)), p) if p >= P_ACT => Do::Cmd(Cmd::NotifyMode(id.clone(), (p - P_ACT) as usize)),
-            (Row::Item(_, _, cmd @ (Cmd::PrivGo(_) | Cmd::Administration | Cmd::Fonts | Cmd::OpenSecurity | Cmd::VideoFile)), P_BODY) => Do::Cmd(cmd.clone()),
+            (Row::Item(_, _, cmd @ (Cmd::PrivGo(_) | Cmd::Administration | Cmd::Fonts | Cmd::OpenSecurity | Cmd::VideoFile | Cmd::VideoTrim)), P_BODY) => Do::Cmd(cmd.clone()),
             (Row::Item(_, _, cmd @ Cmd::BtUnpair(_)), P_ACT) => Do::Cmd(cmd.clone()),
             (Row::Upd(u), P_BODY) if matches!(u.mode, crate::wupage::UMode::Pick(_)) => Do::WuToggle(u.upd.id.clone(), !crate::wupage::selected(&u.upd)),
             (Row::Upd(u), P_CTL) if !u.upd.kb.is_empty() => Do::WuKb(u.upd.kb.clone()),
