@@ -68,8 +68,10 @@ pub const ID_DRIVE: Id = 310; // 310..350
 pub const ID_EJECT: Id = 350; // 350..390
 /// The sidebar's "Map network drive…" row, under the drives: opens WinRust's mapping dialog.
 pub const ID_MAPDRIVE: Id = 394;
-/// Opens the WPD browser, not a filesystem place or drop target.
-pub const ID_PORTABLE: Id = 393;
+/// The sidebar's portable devices (phones, cameras), under the drives: each opens the WPD browser inside that device; none is a
+/// filesystem place or drop target.
+pub const ID_DEVICE: Id = 600; // 600..616
+pub const MAX_DEVICES: usize = 16;
 /// The Recycle Bin of the sidebar.
 pub const ID_BIN: Id = 395;
 pub const ID_COLS: Id = 400; // 400..528: the header's titles and grips

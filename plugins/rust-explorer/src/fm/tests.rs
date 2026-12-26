@@ -1482,20 +1482,22 @@ fn map_network_drive_in_the_sidebar_asks_for_windows_dialog_and_goes_nowhere() {
 }
  
 #[test]
-fn portable_device_browser_opens_only_on_primary_click_and_is_not_a_path(){
+fn portable_device_opens_only_on_primary_click_and_is_not_a_path(){
     let mut t=T::new("folder");
     let dir=t.dir();
     let tabs=t.fm.tabs.len();
     t.fake.take_calls();
-    t.click(ID_PORTABLE,Button::Left);
-    assert_eq!(t.calls(),[format!("{:?}",Do::PortableDevices(PathBuf::from(dir.as_str())))]);
+    t.fm.places.devices=vec!["Pixel 8".into()];
+    t.click(ID_DEVICE,Button::Left);
+    assert_eq!(t.calls(),[format!("{:?}",Do::PortableDevice(PathBuf::from(dir.as_str()),"Pixel 8".into()))]);
     assert_eq!(t.dir(),dir);
     assert_eq!(t.fm.tabs.len(),tabs);
-    t.click(ID_PORTABLE,Button::Middle);
-    t.click(ID_PORTABLE,Button::Right);
+    t.click(ID_DEVICE,Button::Middle);
+    t.click(ID_DEVICE,Button::Right);
+    t.click(ID_DEVICE+1,Button::Left); // no such device
     assert!(t.calls().is_empty());
     assert!(t.menu.is_none());
-    assert!(ID_EJECT+40<=ID_PORTABLE&&ID_PORTABLE<ID_MAPDRIVE&&ID_MAPDRIVE<ID_BIN);
+    assert!(ID_EJECT+40<=ID_DEVICE&&ID_DEVICE+MAX_DEVICES as Id<=ID_LIST&&ID_JOB_SHOW<ID_DEVICE);
 }
 
 

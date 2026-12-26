@@ -57,6 +57,7 @@
 | v0.8.47 | Several files can be picked again: the picker waits for the dialog's file view before deciding. After a choice the original dialog stays out of sight until it closes (it only returns when it asks something, such as replacing a file). |
 | v0.8.48 | Settings → About has a row that opens Windows Security's own exclusions page, so you can add one yourself. WinRust never adds, reads or changes an exclusion itself. |
 | v0.8.49 | Fixed that row: the click did nothing (its link scheme was not allow-listed). Reworded it around WinRust specifically, and it now names the exact folder to add. |
+| v0.8.62 | Phones and cameras (MTP/PTP) are listed in the sidebar like drives and open straight inside; a short version of the desktop right-click menu (bar settings → "Desktop right-click menu"). |
 | v0.8.61 | Removable drives open straight in WinRust Explorer (AutoPlay action of the signed-in user); the built-in video wallpaper is removed. |
 | v0.8.60 | Installer back to its old size (the emoji font was copied into every program since v0.8.43; now only the top bar carries it). Video wallpaper: trim and preview window, errors shown and logged. "Open in folder" also covers the `explore` verb. |
 | v0.8.59 | "Open with" window redone: a short list of apps (name and path), Browse…, Enter / double click to open, and a switch "Always use this app for .ext files" (kept in WinRust only; Windows' file associations are not touched). |
@@ -70,6 +71,11 @@
 | v0.8.55 | Start menu animation option (Zoom / Slide up from the bottom and back down). Minimize / restore animation now draws the window itself (`PrintWindow`), so windows lying on top of it no longer get frozen into the shrinking picture. |
 | v0.8.54 | The version the bar's panel and Settings show is now the newer of the updater's `version.txt` and the build itself: installing a release by hand no longer leaves the old number on screen. |
 | Next | Desktop checks of the COM file picker (events, customization), P3 and wider picker compatibility. Third-party notifications remain deferred. |
+
+### Changes in v0.8.62
+
+- **Portable devices in the list.** A connected phone or camera now appears in the file manager's sidebar under the drives, with its name; a click opens the device browser already inside it. The old "Portable devices…" row is gone. Devices still have no drive letter, so they are not folders of This PC's list or of the address bar.
+- **Short desktop menu.** The bar's settings have "Desktop right-click menu: Full / Simple". Simple is one list of about 230 x 300 px (New folder, New text file, Paste, Refresh, Display settings, Personalize, Properties, Open terminal here) instead of the 300 x 600 box.
 
 ### Changes in v0.8.61
 

@@ -66,6 +66,8 @@ impl DriveInfo {
 pub struct Places {
     pub quick: Vec<Place>,
     pub drives: Vec<DriveInfo>,
+    /// Portable devices (phones and cameras that speak MTP/PTP) by name: they have no drive letter, each opens in the device browser.
+    pub devices: Vec<String>,
 }
 
 /// What a search found.
@@ -118,6 +120,8 @@ pub enum Do {
     MapDrive,
     /// Open the read-only WPD device browser; never navigate to a synthetic filesystem path.
     PortableDevices(PathBuf),
+    /// The same browser, already inside the device with this name.
+    PortableDevice(PathBuf, String),
     DisconnectDrive(PathBuf),
     /// "Run as administrator".
     RunAs(PathBuf),

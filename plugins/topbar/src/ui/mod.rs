@@ -11,6 +11,7 @@ pub mod alarms_panel;
 pub mod bar;
 pub mod cal_popup;
 pub mod desk_menu;
+pub mod desk_menu_simple;
 pub mod file_menu;
 pub mod icons;
 pub mod island;
