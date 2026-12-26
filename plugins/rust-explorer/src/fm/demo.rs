@@ -147,7 +147,7 @@ fn places(drives: Vec<DriveInfo>, pins: &[PathBuf]) -> Places {
     for q in pins {
         quick.push(Place { title: q.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), path: q.clone(), icon: IconKind::Folder(None), pinned: true });
     }
-    Places { quick, drives }
+    Places { quick, drives, devices: vec!["Pixel 8".into()] }
 }
 
 /// A made-up photograph: a soft gradient, so that the thumbnails of a state have something to show. `seed` picks the colours.

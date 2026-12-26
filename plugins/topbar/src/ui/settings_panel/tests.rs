@@ -256,3 +256,13 @@ fn the_update_line_names_the_phase_the_file_and_the_bytes() {
     assert!(i.contains("2 / 5") && i.contains("topbar.exe") && !i.contains("MB"), "{i}");
     assert!(super::progress_label(&p("done")).contains("0.8.44"));
 }
+
+#[test]
+fn the_desktop_menu_choice_reads_back_and_defaults_to_the_full_menu() {
+    use winrust_common::style::DeskMenu;
+    assert_eq!(DeskMenu::ALL.map(DeskMenu::name), ["full", "simple"]);
+    for m in DeskMenu::ALL { assert_eq!(DeskMenu::parse(m.name()), m); }
+    assert_eq!(DeskMenu::parse(" SIMPLE\n"), DeskMenu::Simple);
+    assert_eq!(DeskMenu::parse(""), DeskMenu::Full, "an empty file means the menu there always was");
+    assert_eq!(DeskMenu::parse("tiny"), DeskMenu::Full);
+}

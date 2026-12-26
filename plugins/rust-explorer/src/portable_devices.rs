@@ -309,6 +309,13 @@ fn discover()->WpdResult<Catalog>{
     Ok(Catalog{entries,partial:false})
 }
 
+/// The names of the portable devices that are connected now, for the sidebar (nothing is opened or read from them). Empty when the
+/// list cannot be made (a thread whose COM mode is another one, no device manager).
+pub(crate) fn names()->Vec<String>{
+    let Ok(_apartment)=ComApartment::new()else{return Vec::new()};
+    discover().map(|c|c.entries.into_iter().map(|e|e.name).collect()).unwrap_or_default()
+}
+
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct UploadFolder{id:Vec<u16>,parent:Vec<u16>,persistent:Vec<u16>,name:String}
 struct CreatedFolder{parent:UploadFolder,folder:UploadFolder}
@@ -1450,11 +1457,11 @@ struct DeviceDialog{
     hwnd:isize,owner:isize,tx:Option<Sender<Request>>,rx:Option<Receiver<Response>>,
     snapshot:Snapshot,page:usize,busy:bool,error:String,status:String,
     selecting:bool,selected:Vec<usize>,
-    near:Option<PathBuf>,picker:Option<Picker>,pick_source:Option<(u64,Vec<usize>,bool)>,pick_import:Option<(u64,ImportChoice)>,
+    near:Option<PathBuf>,open_device:Option<String>,picker:Option<Picker>,pick_source:Option<(u64,Vec<usize>,bool)>,pick_import:Option<(u64,ImportChoice)>,
     review:Option<CopyPreview>,import_review:Option<ImportPreview>,review_fitted:bool,review_page:usize,review_seen:Vec<bool>,progress:Option<Arc<TransferProgress>>,progress_import:bool,allow_close:bool,
 }
 impl DeviceDialog{
-    fn new()->Self{Self{hwnd:0,owner:0,tx:None,rx:None,snapshot:Snapshot::empty(),page:0,busy:false,error:String::new(),status:String::new(),selecting:false,selected:Vec::new(),near:None,picker:None,pick_source:None,pick_import:None,review:None,import_review:None,review_fitted:false,review_page:0,review_seen:Vec::new(),progress:None,progress_import:false,allow_close:false}}
+    fn new()->Self{Self{hwnd:0,owner:0,tx:None,rx:None,snapshot:Snapshot::empty(),page:0,busy:false,error:String::new(),status:String::new(),selecting:false,selected:Vec::new(),near:None,open_device:None,picker:None,pick_source:None,pick_import:None,review:None,import_review:None,review_fitted:false,review_page:0,review_seen:Vec::new(),progress:None,progress_import:false,allow_close:false}}
     fn start_worker(&mut self){
         let Some(guard)=Flag::acquire(&WORKER_ACTIVE)else{self.error="A previous device request is still running. Close and reopen when it has finished.".into();return};
         let (tx,commands)=mpsc::channel();
@@ -1604,6 +1611,10 @@ impl DeviceDialog{
                     Response::Listing(result)=>{
                         self.page=0;self.review=None;self.import_review=None;self.review_fitted=false;self.review_page=0;self.review_seen.clear();self.clear_selection();
                         match result{Ok(s)=>{self.snapshot=s;self.error.clear();},Err(e)=>{self.snapshot=Snapshot::empty();self.error=e;}}
+                        // opened from the sidebar's device row: the device list is only the way in, go inside the device named
+                        if let Some(index)=self.open_device.take().and_then(|n|self.snapshot.rows.iter().position(|r|r.kind==ObjectKind::Device&&r.name==n)){
+                            self.request(Request::Open{revision:self.snapshot.revision,index});
+                        }
                     }
                     Response::Review(result)=>match result{
                         Ok(preview)=>{self.review_seen=vec![false;preview.pages()];self.review_page=0;self.review=Some(preview);self.review_fitted=false;cx.focus(REVIEW_CANCEL);}
@@ -1927,12 +1938,12 @@ impl App for DeviceDialog{
     }
 }
 
-pub(crate) fn show(owner:isize,near:PathBuf){
+pub(crate) fn show(owner:isize,near:PathBuf,open_device:Option<String>){
     let Some(_guard)=Flag::acquire(&BROWSER_OPEN)else{
         crate::fm::live::post_boxed(owner,crate::fm::live::MSG_SAY,"Portable devices is already open.".to_owned());
         return
     };
-    let mut dialog=DeviceDialog::new();dialog.owner=owner;dialog.near=Some(near);
+    let mut dialog=DeviceDialog::new();dialog.owner=owner;dialog.near=Some(near);dialog.open_device=open_device;
     let _=run_window(Box::new(dialog),Options{class:"WinRustPortableDevices",size:(720.0,520.0),icon:0,place_file:None});
 }
 

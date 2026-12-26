@@ -567,8 +567,12 @@ impl App for Fm {
             ID_PC => {
                 if b == Button::Middle { self.tab_open(pc_dir(), cx) } else { self.go(pc_dir(), cx) }
             }
-            ID_PORTABLE => {
-                if b == Button::Left { self.be.run(self.hwnd, Do::PortableDevices(self.dir.clone())); }
+            i if (ID_DEVICE..ID_DEVICE + MAX_DEVICES as Id).contains(&i) => {
+                if b == Button::Left {
+                    if let Some(name) = self.places.devices.get((i - ID_DEVICE) as usize).cloned() {
+                        self.be.run(self.hwnd, Do::PortableDevice(self.dir.clone(), name));
+                    }
+                }
             }
             ID_MAPDRIVE => {
                 if b == Button::Left {

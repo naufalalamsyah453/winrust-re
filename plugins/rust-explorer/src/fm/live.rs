@@ -295,6 +295,13 @@ fn post(owner: isize, msg: u32) {
     winrust_ui::window::post(owner, msg, 0, 0);
 }
 
+/// The portable-device browser in a window of its own, inside the device `open` names when there is one.
+fn open_portable(owner: isize, near: PathBuf, open: Option<String>) {
+    if std::thread::Builder::new().name("portable-devices-window".into()).spawn(move || crate::portable_devices::show(owner, near, open)).is_err() {
+        post_boxed(owner, MSG_SAY, "Could not open the portable device browser.".to_owned());
+    }
+}
+
 pub fn run(owner: isize, d: Do) {
     let h = hw(owner);
     match d {
@@ -310,11 +317,8 @@ pub fn run(owner: isize, d: Do) {
         Do::DisconnectDrive(root) => {
             std::thread::spawn(move || crate::network_map::show_disconnect(owner,root));
         }
-        Do::PortableDevices(near) => {
-            if std::thread::Builder::new().name("portable-devices-window".into()).spawn(move||crate::portable_devices::show(owner,near)).is_err(){
-                post_boxed(owner,MSG_SAY,"Could not open the portable device browser.".to_owned());
-            }
-        }
+        Do::PortableDevices(near) => open_portable(owner, near, None),
+        Do::PortableDevice(near, name) => open_portable(owner, near, Some(name)),
         Do::MapDrive => {
             std::thread::spawn(move || crate::network_map::show(owner));
         }
@@ -541,7 +545,7 @@ pub fn places() -> Places {
     }
     // the rows of Quick access have ids 210 and up, and 300 is This PC: the 91st pin would open This PC and the next ones the drives
     quick.truncate(super::model::MAX_PLACES);
-    Places { quick, drives: drives() }
+    Places { quick, drives: drives(), devices: crate::portable_devices::names() }
 }
 
 fn drives() -> Vec<DriveInfo> {

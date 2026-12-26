@@ -259,6 +259,7 @@ static ALL_BARS: Choice = Choice::new("all-bars.txt");
 static APPS_ON: Choice = Choice::new("apps-on.txt");
 static OTHER_BARS: Choice = Choice::new("other-bars.txt");
 static START_MOTION: Choice = Choice::new("start-motion.txt");
+static DESK_MENU: Choice = Choice::new("desk-menu.txt");
 
 /// How the Start menu comes and goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -305,6 +306,39 @@ pub fn start_motion() -> StartMotion {
 
 pub fn set_start_motion(m: StartMotion) {
     START_MOTION.set(m as usize, m.name());
+}
+
+/// How big the desktop's right-click menu is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DeskMenu {
+    /// The box with the tiles, the sort and size controls, the switches and the disk's bar.
+    #[default]
+    Full,
+    /// One short list: new folder, new text file, paste, refresh, the settings pages, properties.
+    Simple,
+}
+
+impl DeskMenu {
+    pub const ALL: [DeskMenu; 2] = [DeskMenu::Full, DeskMenu::Simple];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DeskMenu::Full => "full",
+            DeskMenu::Simple => "simple",
+        }
+    }
+    /// Unknown or empty text is `Full`.
+    pub fn parse(s: &str) -> DeskMenu {
+        DeskMenu::ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(s.trim())).unwrap_or_default()
+    }
+}
+
+pub fn desk_menu() -> DeskMenu {
+    DeskMenu::ALL[DESK_MENU.get(|s| DeskMenu::parse(s) as usize)]
+}
+
+pub fn set_desk_menu(m: DeskMenu) {
+    DESK_MENU.set(m as usize, m.name());
 }
 
 /// A bar on every monitor, not just the primary one (on unless the file says `off`).
@@ -1156,6 +1190,7 @@ pub fn reset_all() {
     set_app_icon(0);
     set_window_motion(WindowMotion::Off);
     set_start_motion(StartMotion::Zoom);
+    set_desk_menu(DeskMenu::Full);
     set_autohide(AutoHide::Off);
     set_align_left(false);
     set_start_left(false);

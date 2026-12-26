@@ -238,3 +238,13 @@ AutoPlay: `src/install/explorer.rs::rx_autoplay` menulis (HKCU, hanya user yang 
 BELUM dicoba di Windows asli, dan nama event AutoPlay ditulis dari ingatan format registri Windows (nama yang tidak dikenal tidak berbahaya, hanya tidak berefek). Kalau pop-up AutoPlay masih muncul untuk jenis drive tertentu, lihat nama event di `HKLM\...\AutoplayHandlers\EventHandlers` dan tambahkan ke `AUTOPLAY_EVENTS`. Perangkat MTP/PTP (ponsel, kamera) tidak ditangani. Drive yang punya `autorun.inf` memakai event lain.
 
 Video wallpaper: `common/src/videowall.rs`, `rust-explorer/src/desktop/video.rs`, `videotrim.rs`, `wall::draw_frame`, pesan dan timer di desktop, grup "Video wallpaper" di Settings (`Flag::VideoWall`, `Opt::VideoFps`, `Cmd::VideoFile/VideoTrim`) dihapus; fitur Media Foundation/Direct3D di `plugins/rust-explorer/Cargo.toml` dikembalikan seperti sebelum v0.8.58. Deteksi program live wallpaper pihak ketiga (`desk::live`, timer 7) tetap ada.
+
+## HP/MTP di sidebar dan menu desktop simple (26 Desember 2026)
+
+Permintaan user: perangkat removable termasuk HP (MTP) langsung masuk daftar, bukan lewat "Portable devices…"; menu klik-kanan desktop punya versi simple, tidak setinggi 600 px.
+
+Sidebar: `Places.devices` (nama) diisi `portable_devices::names()` (memakai `discover()` dengan apartemen COM sendiri; kosong bila gagal). `fm/draw.rs` menggambar satu baris per perangkat (`ID_DEVICE` 600..616, `MAX_DEVICES` 16) di bawah drive; klik kiri mengirim `Do::PortableDevice(near, name)`; `portable_devices::show(owner, near, open_device)` membuka jendela WPD lalu otomatis masuk ke perangkat bernama itu (`DeviceDialog.open_device`, dicocokkan dengan nama baris). Baris lama `ID_PORTABLE` dihapus. Dicocokkan lewat nama: dua perangkat dengan nama sama membuka yang pertama. Daftar dimuat ulang saat `WM_DEVICECHANGE` (0x0007).
+
+Menu desktop: `common/src/style.rs::DeskMenu {Full, Simple}` (`desk-menu.txt`, ikut `reset_all`), baris Seg "Desktop right-click menu" di panel pengaturan bar (`DESK_MENU = 1090`), `plugins/topbar/src/ui/desk_menu_simple.rs` (`SimpleDeskPanel`, 232 px lebar), dipilih di `menus.rs::desk_menu`.
+
+BELUM dicoba di desktop (sandbox hanya `cargo check`). Yang perlu dilihat: apakah HP muncul di sidebar saat mode "File transfer" aktif dan hilang saat dicabut; apakah jendela langsung masuk ke HP (HP harus tidak terkunci); posisi/animasi menu simple. Daftar "This PC" (isi folder) belum menampilkan perangkat.

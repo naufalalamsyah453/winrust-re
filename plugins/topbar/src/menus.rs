@@ -458,10 +458,11 @@ pub(crate) unsafe fn desk_menu(r: &winrust_common::deskmenu::Request) -> Option<
     }
     let disk = r.drive.and_then(|d| disk_of(d));
     let term = terminal_exe().is_some();
-    let (w, h) = DeskPanel::size_for(disk.is_some());
+    let simple = winrust_common::style::desk_menu() == winrust_common::style::DeskMenu::Simple;
+    let (w, h) = if simple { ui::desk_menu_simple::size_for(term) } else { DeskPanel::size_for(disk.is_some()) };
     let (at, corner) = ui::desk_menu::place(r.at, ((w * s).round() as i32, (h * s).round() as i32), room, (12.0 * s).round() as i32, s);
     let st = State { sort: r.sort, size: r.size, auto: r.auto, shown: r.shown, recording: snip::recording(), disk, term };
-    let content = DeskPanel::new(st, at, corner, ui::desk_menu::sub_left(at.0, room, s), |p| {
+    let choose = |p: DeskPick| {
         let later = |wp: usize| {
             thread::spawn(move || {
                 thread::sleep(std::time::Duration::from_millis(160));
@@ -475,10 +476,15 @@ pub(crate) unsafe fn desk_menu(r: &winrust_common::deskmenu::Request) -> Option<
             DeskPick::Record => later(3),
             DeskPick::Terminal => open_terminal(desktop_dir().as_deref()),
         }
-    });
+    };
+    let content: Box<dyn panel::Content> = if simple {
+        Box::new(ui::desk_menu_simple::SimpleDeskPanel::new(term, at, corner, choose))
+    } else {
+        Box::new(DeskPanel::new(st, at, corner, ui::desk_menu::sub_left(at.0, room, s), choose))
+    };
     let a = panel::Anchor { side: i18n::style::side(), button: (r.at.0, r.at.1, r.at.0 + 1, r.at.1 + 1), bar: bar.map_or((0, 0, 0, 0), |a| a.bar), screen: (m.right - m.left, m.bottom - m.top), origin: (m.left, m.top) };
     OPEN.set("desk");
-    Some((Box::new(content), a))
+    Some((content, a))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

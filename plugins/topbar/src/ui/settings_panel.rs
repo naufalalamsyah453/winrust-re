@@ -141,6 +141,7 @@ const START_HOME: i32 = 960;
 const CAPTION_STYLE: i32 = 1030;
 const WINDOW_MOTION: i32 = 1040;
 const START_MOTION: i32 = 1080; // + 0 zoom, 1 slide up
+const DESK_MENU: i32 = 1090; // + 0 full, 1 short list
 const TRANSFER_ENGINE: i32 = 1050;
 const SETTINGS_SCROLL: i32 = 980;
 const SHOT_COPY: i32 = 990;
@@ -1000,7 +1001,7 @@ impl SettingsPanel {
                         label: t!("Движение интерфейса", "Interface motion", ja: "インターフェイスの動き", pt: "Movimento da interface", zh: "界面动效"),
                         opts: vec![t!("Полные", "Full", ja: "フル", pt: "Completas", zh: "完整"), t!("Короткие", "Reduced", ja: "控えめ", pt: "Reduzidas", zh: "精简"), t!("Выкл.", "Off", ja: "オフ", pt: "Desl.", zh: "关闭")],
                         cur: style::anim() as usize,
-                    }, R::Seg { base: WINDOW_MOTION, label: "Minimize / restore animation", opts: vec!["Off", "Screen center", "Taskbar icon"], cur: style::window_motion() as usize }, R::Seg { base: START_MOTION, label: "Start menu animation", opts: vec!["Zoom", "Slide up"], cur: style::start_motion() as usize }],
+                    }, R::Seg { base: WINDOW_MOTION, label: "Minimize / restore animation", opts: vec!["Off", "Screen center", "Taskbar icon"], cur: style::window_motion() as usize }, R::Seg { base: START_MOTION, label: "Start menu animation", opts: vec!["Zoom", "Slide up"], cur: style::start_motion() as usize }, R::Seg { base: DESK_MENU, label: "Desktop right-click menu", opts: vec!["Full", "Simple"], cur: style::desk_menu() as usize }],
                 },
                 Grp { title: "File transfer", rows: vec![R::Seg {base:TRANSFER_ENGINE,label:"Copy engine (experimental)",opts:vec!["Stable","Adaptive"],cur:usize::from(style::ADAPTIVE_TRANSFER.get())}] },
             ],
@@ -1759,6 +1760,7 @@ impl Content for SettingsPanel {
                 } else { self.say(cx,"Could not save window motion setting. Check WinRust folder permissions."); }
             }
             i if (START_MOTION..START_MOTION + 2).contains(&i) => style::set_start_motion(style::StartMotion::ALL[(i - START_MOTION) as usize]),
+            i if (DESK_MENU..DESK_MENU + 2).contains(&i) => style::set_desk_menu(style::DeskMenu::ALL[(i - DESK_MENU) as usize]),
             i if (TRANSFER_ENGINE..TRANSFER_ENGINE+2).contains(&i) => style::ADAPTIVE_TRANSFER.set(i==TRANSFER_ENGINE+1),
             ALT_SPACE => {
                 self.sys.search_key = !self.sys.search_key;
