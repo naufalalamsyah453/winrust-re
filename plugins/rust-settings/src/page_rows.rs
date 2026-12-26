@@ -439,12 +439,6 @@ pub(crate) fn personal_rows() -> Vec<Group> {
             },
         ]),
         Group::new(t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言")).rows(vec![Line::new(Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言").into(), lang_text, Op::UiLang))]),
-        Group::new(t!("Видеообои", "Video wallpaper", ja: "動画の壁紙", pt: "Plano de fundo em vídeo", zh: "视频壁纸")).rows(vec![
-            Line::new(Row::Flag(t!("Видеообои на рабочем столе", "Video on the desktop", ja: "デスクトップで動画を再生", pt: "Vídeo na área de trabalho", zh: "在桌面上播放视频").into(), more::Flag::VideoWall)).key("video-wall").subtitle(t!("Останавливаются при полноэкранной программе, окне во весь экран, блокировке и экономии заряда", "Stops for a full-screen program, a maximized window, the lock screen and Battery Saver")),
-            Line::new(Row::Item(t!("Видеофайл", "Video file", ja: "動画ファイル", pt: "Arquivo de vídeo", zh: "视频文件").into(), match o.video_file() { v if v.is_empty() => t!("Не выбран", "None chosen").to_string(), v => v }, Cmd::VideoFile)).key("video-file").subtitle(t!("MP4, MKV, WebM… короткий ролик в цикле; аппаратное декодирование, если есть", "MP4, MKV, WebM… a short loop; decoded by the graphics card when it can")),
-            Line::new(Row::Item(t!("Обрезка и просмотр", "Trim and preview", ja: "トリミングとプレビュー", pt: "Cortar e visualizar", zh: "裁剪和预览").into(), String::new(), Cmd::VideoTrim)).key("video-trim").subtitle(t!("Выберите отрезок для цикла и посмотрите его; здесь же видно, если файл не воспроизводится", "Pick the part that loops and watch it; it also says why a file cannot be played")),
-            Line::new(Row::Cycle(more::opt_label(more::Opt::VideoFps).into(), String::new, Op::Opt(more::Opt::VideoFps))).key("video-fps"),
-        ]),
     ]
 }
 

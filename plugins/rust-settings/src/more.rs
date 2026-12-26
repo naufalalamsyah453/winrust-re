@@ -86,8 +86,6 @@ pub enum Flag {
     /// The WinRust file picker in place of Windows' own, for this user. Changing it runs this program with administrator
     /// rights (Windows' own UAC prompt is the only consent asked for an ordinary per-user registry change).
     FilePicker,
-    /// The built-in video wallpaper on or off (`winrust_common::videowall`).
-    VideoWall,
 }
 
 /// A value picked from a short list.
@@ -109,15 +107,13 @@ pub enum Opt {
     Week,
     /// The time zone.
     Zone,
-    /// How many pictures a second the video wallpaper draws.
-    VideoFps,
 }
 
 impl Opt {
     /// Shown as a segmented control (the others are drop-downs).
     #[must_use]
     pub const fn segmented(self) -> bool {
-        matches!(self, Opt::Toast | Opt::LangKey | Opt::Hand | Opt::Clock | Opt::VideoFps)
+        matches!(self, Opt::Toast | Opt::LangKey | Opt::Hand | Opt::Clock)
     }
 }
 
@@ -390,7 +386,6 @@ pub fn opt_label(o: Opt) -> &'static str {
         Opt::Date => t!("Дата", "Date", ja: "日付", pt: "Data", zh: "日期"),
         Opt::Week => t!("Первый день недели", "First day of the week", ja: "週の最初の曜日", pt: "Primeiro dia da semana", zh: "每周的第一天"),
         Opt::Zone => t!("Часовой пояс", "Time zone", ja: "タイム ゾーン", pt: "Fuso horário", zh: "时区"),
-        Opt::VideoFps => t!("Кадров в секунду", "Frames per second", ja: "フレーム レート", pt: "Quadros por segundo", zh: "每秒帧数"),
     }
 }
 

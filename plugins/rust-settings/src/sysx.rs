@@ -228,10 +228,6 @@ pub fn opt_list(o: Opt) -> (Vec<String>, Option<usize>) {
             let cur = sys::string(hkcu, INTL, "iFirstDayOfWeek").unwrap_or_else(|| "0".into());
             (vec![t!("Понедельник", "Monday").into(), t!("Воскресенье", "Sunday").into(), t!("Суббота", "Saturday").into()], ["0", "6", "5"].iter().position(|&k| k == cur))
         }
-        Opt::VideoFps => {
-            let cur = winrust_common::videowall::read().fps;
-            (winrust_common::videowall::Fps::ALL.iter().map(|f| f.value().to_string()).collect(), winrust_common::videowall::Fps::ALL.iter().position(|&f| f == cur))
-        }
         Opt::Zone => {
             let (z, cur) = (zones(), zone_key());
             let at = cur.and_then(|c| z.iter().position(|(k, _)| *k == c));
@@ -243,11 +239,6 @@ pub fn opt_list(o: Opt) -> (Vec<String>, Option<usize>) {
 pub fn opt_set(o: Opt, i: usize) -> bool {
     let hkcu = HKEY_CURRENT_USER;
     match o {
-        Opt::VideoFps => winrust_common::videowall::Fps::ALL.get(i).is_some_and(|&fps| {
-            let mut s = winrust_common::videowall::read();
-            s.fps = fps;
-            winrust_common::videowall::write(&s)
-        }),
         Opt::Toast => TOAST_SECS.get(i).is_some_and(|&s| spi_set(SPI_SETMESSAGEDURATION, 0, s as usize)),
         Opt::LangKey => {
             let Some(v) = ["1", "2", "3"].get(i) else { return false };
@@ -453,7 +444,6 @@ pub fn flag(f: &Flag) -> Option<bool> {
             sys::string(root, &consent_key(*cap, who), "Value").map(|v| !v.eq_ignore_ascii_case("Deny"))
         }
         Flag::FilePicker => Some(file_picker_installed()),
-        Flag::VideoWall => Some(winrust_common::videowall::read().on),
     }
 }
 
@@ -486,11 +476,6 @@ pub fn flag_set(f: &Flag, on: bool) -> bool {
         }
         // declined/failed prompt: no error shown, the row reads the value again and the switch shows what is actually set
         Flag::FilePicker => { set_file_picker_override(on); true }
-        Flag::VideoWall => {
-            let mut s = winrust_common::videowall::read();
-            s.on = on;
-            winrust_common::videowall::write(&s)
-        }
     }
 }
 
@@ -932,8 +917,3 @@ pub fn open_link(target: &str) {
 }
 
 pub mod input;
-
-/// The video wallpaper's file name, for the row.
-pub fn video_file() -> String {
-    winrust_common::videowall::read().path.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
-}

@@ -44,7 +44,6 @@ mod watch; // a folder watcher: the window and the desktop list the folder again
 mod fm; // the file manager window (winrust-ui): tabs, toolbar, sidebar, table, preview
 mod rows; // a folder's rows: listing, order, date groups, the texts of the columns
 mod files; // open, run as administrator, properties, new, paste; files out of a .zip
-mod videotrim; // the video wallpaper's trimmer and preview (--wallpaper-video)
 mod filedialogs; // WinRust-owned Properties and Open with windows
 mod properties; // detailed filesystem property pages
 mod gate; // one start at a time for a file, and whether it is still starting
@@ -168,10 +167,6 @@ fn main() {
             filedialogs::run(mode == "--choose-app", PathBuf::from(path));
             return;
         }
-    }
-    if args.first().map(String::as_str) == Some("--wallpaper-video") {
-        videotrim::run();
-        return;
     }
     if args.first().map(String::as_str) == Some("--settings") {
         // the desktop's helper for a Windows Settings page: it must not be the desktop process, which the lend ends

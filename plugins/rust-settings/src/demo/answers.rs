@@ -532,7 +532,6 @@ impl Os for Demo {
             Opt::Clock => ["24-hour \u{b7} 21:30", "12-hour \u{b7} 9:30 PM"].map(String::from).to_vec(),
             Opt::Date => DATE_PATS.iter().map(|p| fmt_date(p, 2026, 11, 27)).collect(),
             Opt::Week => ["Monday", "Sunday", "Saturday"].map(String::from).to_vec(),
-            Opt::VideoFps => ["15", "24", "30"].map(String::from).to_vec(),
             Opt::Zone => ["(UTC+03:00) Istanbul", "(UTC+03:00) Moscow, St. Petersburg", "(UTC+05:00) Almaty", "(UTC+00:00) London", "(UTC\u{2212}05:00) New York"].map(String::from).to_vec(),
         };
         (list, Some(self.with(|s| s.opts.get(&format!("{o:?}")).copied().unwrap_or(0))))
@@ -559,7 +558,7 @@ impl Os for Demo {
     fn flag(&self, f: &Flag) -> Option<bool> {
         // Do not disturb and the file-picker override start off; everything else the demo does not know is allowed
         // WinRust is not installed on the demo machine unless the state says so ("about-update")
-        self.with(|s| s.flags.get(&format!("{f:?}")).copied().or((*f != Flag::AutoUpdate).then_some(!matches!(f, Flag::Dnd | Flag::FilePicker | Flag::VideoWall))))
+        self.with(|s| s.flags.get(&format!("{f:?}")).copied().or((*f != Flag::AutoUpdate).then_some(!matches!(f, Flag::Dnd | Flag::FilePicker))))
     }
     fn flag_set(&self, f: &Flag, on: bool) -> bool {
         self.note(format!("flag_set {f:?} {on}"));
